@@ -1,9 +1,9 @@
 //! Dynamic loop nesting is local to an evaluator. Task workers share the
 //! aggregate rows, never the parent's running clocks.
-use super::{Checked, Env, Eval, FunctionStats, Profile, Vm};
-use shiki_syntax::{Expr, ExprKind, Fallible, LoopForm, Span};
+use super::{Checked, Env, Eval, FunctionStats, Profile, Value, Vm};
+use shiki_syntax::{Expr, ExprKind, Fallible, Function, LoopForm, Span};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::Write,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -23,6 +23,9 @@ pub struct LoopStats {
     pub function: String,
     pub kind: &'static str,
     pub route: &'static str,
+    /// Whether a plain run compiles the loop with the function around it,
+    /// although the profile, which measures the function alone, walks it.
+    pub route_changed: bool,
     pub entries: u64,
     pub iterations: u64,
     pub inclusive: Duration,
@@ -52,19 +55,30 @@ pub(super) struct Recorder {
     rows: Arc<Mutex<Rows>>,
     stack: Vec<Active>,
     totals: fn() -> (u64, u64),
+    /// Whether a plain run compiles the function being run, or one that
+    /// called it.
+    pub(super) compiled: bool,
+    /// That of each function, by its first call.
+    functions: HashMap<usize, bool>,
 }
 
 impl Clone for Recorder {
     fn clone(&self) -> Self {
-        Self {
-            rows: self.rows.clone(),
-            stack: vec![],
-            totals: self.totals,
-        }
+        Self::new(self.rows.clone(), self.totals)
     }
 }
 
 impl Recorder {
+    fn new(rows: Arc<Mutex<Rows>>, totals: fn() -> (u64, u64)) -> Self {
+        Self {
+            rows,
+            stack: vec![],
+            totals,
+            compiled: false,
+            functions: HashMap::new(),
+        }
+    }
+
     pub(super) fn depth(&self) -> usize {
         self.stack.len()
     }
@@ -144,6 +158,7 @@ impl Recorder {
                 id
             })
         });
+        stats[id].route_changed |= self.compiled && route == "tree_walk";
         if !resuming {
             stats[id].entries += 1;
         }
@@ -219,11 +234,7 @@ impl Checked<'_> {
             profile: Some(Profile {
                 rows: Arc::clone(&functions),
                 totals,
-                loops: Some(Box::new(Recorder {
-                    rows: rows.clone(),
-                    stack: vec![],
-                    totals,
-                })),
+                loops: Some(Box::new(Recorder::new(rows.clone(), totals))),
             }),
             ..Default::default()
         };
@@ -264,6 +275,37 @@ impl Vm<'_> {
         self.control.profile.as_mut()?.loops.as_deref_mut()
     }
 
+    /// Note whether a plain run compiles `f`, and return what was noted for
+    /// its caller. The code is compiled for this answer only: a profile
+    /// evaluates `f` to time it.
+    pub(super) fn enter_compiled(&mut self, f: &Function, args: &[Value]) -> bool {
+        let key = std::ptr::from_ref(f) as usize;
+        let Some(recorder) = self.loop_recorder() else {
+            return false;
+        };
+        let outer = recorder.compiled;
+        if outer {
+            return true;
+        }
+        let known = recorder.functions.get(&key).copied();
+        let compiled = known.unwrap_or_else(|| {
+            self.cells.is_none()
+                && self.widgets.is_none()
+                && super::numeric::is_compiled(
+                    f,
+                    args,
+                    self.globals,
+                    &mut self.constants,
+                    &mut self.numeric_cache,
+                    self.depth,
+                )
+        });
+        let recorder = self.loop_recorder().unwrap();
+        recorder.functions.insert(key, compiled);
+        recorder.compiled = compiled;
+        outer
+    }
+
     #[inline(never)]
     pub(super) fn profiled_tree_loop(&mut self, expr: &Expr, env: &mut Env) -> Eval {
         self.loop_recorder().unwrap().enter_tree(expr, false);
@@ -299,6 +341,7 @@ mod tests {
         assert_eq!(functions.len(), profile.functions.len());
         for (span, row) in functions {
             assert_eq!(profile.functions[&span].calls, row.calls);
+            assert_eq!(profile.functions[&span].inlined_calls, row.inlined_calls);
         }
         for row in &profile.loops {
             let children: Duration = profile
@@ -314,6 +357,136 @@ mod tests {
             );
         }
         profile.loops
+    }
+
+    /// The routes, and the calls of each function with those inlined.
+    fn routes(src: &str) -> (Vec<LoopStats>, Vec<(String, u64, u64)>) {
+        let rows = profile(src);
+        let program = shiki_syntax::parse(src).unwrap();
+        let checked = crate::check(&program).unwrap();
+        let functions = checked
+            .profile(&mut std::io::sink(), &Default::default())
+            .unwrap();
+        let calls = functions
+            .into_values()
+            .map(|row| (row.name, row.calls, row.inlined_calls))
+            .collect();
+        (rows, calls)
+    }
+
+    #[test]
+    fn loops_that_call_helpers_keep_the_route_of_a_run() {
+        // The reproducer of #1160.
+        let (rows, calls) = routes(
+            r#"
+fn helper(x: F64) -> F64 { x * x + 1.0 }
+fn a_call(a: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<a.len() { s += helper(a[i]) }
+  s
+}
+fn b_inline(a: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<a.len() { s += a[i] * a[i] + 1.0 }
+  s
+}
+fn main() effects { Console } {
+  let a = Array.filled(100, 0.5)
+  println(a_call(a) == b_inline(a))
+}
+"#,
+        );
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(
+                (row.route, row.route_changed, row.iterations),
+                ("packed", false, 100)
+            );
+        }
+        let row = |name: &str, calls, inlined| (name.to_owned(), calls, inlined);
+        assert_eq!(
+            calls,
+            [
+                row("helper", 100, 100),
+                row("a_call", 1, 0),
+                row("b_inline", 1, 0),
+                row("main", 1, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn inlined_calls_are_counted_where_they_return() {
+        let source = |walk: &str| {
+            format!(
+                r#"
+struct P {{ n: Int }}
+impl P {{ fn next(self: Self) -> Int {{ self.n + 1 }} }}
+fn odd(n: Int) -> Bool {{ n % 2 == 1 }}
+fn half(n: Int) -> Result[Int, String] {{
+  if odd(n) {{ return Err("odd") }}
+  Ok(n / 2)
+}}
+fn quarter(n: Int) -> Result[Int, String] {{ Ok(half(half(n)?)?) }}
+fn sum(ns: Array[Int], p: P) -> Result[Int, String] {{
+  let mut s = 0
+  for n in ns {{
+    if n == 0 {{ continue }}
+    s += quarter(n).unwrap_or(p.next())
+    s += half(n)?
+    {walk}
+  }}
+  Ok(s)
+}}
+fn main() effects {{ Console }} {{
+  println((sum([0, 4, 0, 6, 8], P {{ n: 1 }}), sum([4, 3, 2], P {{ n: 1 }})))
+}}
+"#
+            )
+        };
+        let (packed, inlined) = routes(&source(""));
+        let (walked, called) = routes(&source("if false { let up = \"a\".to_upper() }"));
+        assert_eq!((packed[0].route, walked[0].route), ("packed", "tree_walk"));
+        assert!(called.iter().all(|row| row.2 == 0), "{called:?}");
+        let calls = |rows: Vec<(String, u64, u64)>| -> Vec<_> {
+            rows.into_iter().map(|row| (row.0, row.1)).collect()
+        };
+        assert!(inlined.iter().any(|row| row.0 == "odd" && row.2 == row.1));
+        assert_eq!(calls(inlined), calls(called));
+    }
+
+    #[test]
+    fn loops_a_run_packs_with_their_function_are_marked() {
+        let (rows, _) = routes(
+            r#"
+fn dfs(n: Int) -> Int {
+  if n == 0 { return 1 }
+  let mut sum = 0
+  for i in 0..<2 { sum += dfs(n - 1) }
+  sum
+}
+fn shown(n: Int) -> Int effects { Console } {
+  for i in 0..<n { println(i) }
+  n
+}
+fn main() effects { Console } {
+  for i in 0..<2 { println(dfs(2)) }
+  println(shown(1))
+}
+"#,
+        );
+        let marked: Vec<_> = rows
+            .iter()
+            .map(|row| (row.function.as_str(), row.route, row.route_changed))
+            .collect();
+        assert_eq!(
+            marked,
+            [
+                ("main", "tree_walk", false),
+                ("dfs", "tree_walk", true),
+                ("shown", "tree_walk", false)
+            ]
+        );
     }
 
     #[test]
@@ -555,11 +728,7 @@ fn main() effects { Console } {
             profile: Some(Profile {
                 rows: Default::default(),
                 totals: || (0, 0),
-                loops: Some(Box::new(Recorder {
-                    rows: rows.clone(),
-                    stack: vec![],
-                    totals: || (0, 0),
-                })),
+                loops: Some(Box::new(Recorder::new(rows.clone(), || (0, 0)))),
             }),
             ..Default::default()
         };

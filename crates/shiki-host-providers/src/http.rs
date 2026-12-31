@@ -1152,41 +1152,52 @@ pub async fn serve(
     .await;
 }
 
+// The clients of `Http` without TLS. `https.rs` wraps them for programs whose
+// addresses may name an HTTPS host.
+pub fn plain_get(args: &Args<'_>) -> Result<Work> {
+    let target = policy().target("Http.get", args.text(0)?)?;
+    let path = args.text(1)?;
+    if path.len() > LIMIT {
+        return Err("input exceeds 64 KiB".into());
+    }
+    if !path.starts_with('/') {
+        return Err("expected absolute path".into());
+    }
+    let path = self::target(path)?;
+    later(async move {
+        let stream = TcpStream::connect(target).await?;
+        get(Box::new(stream), target.to_string(), path).await
+    })
+}
+
+pub fn plain_request(args: &Args<'_>) -> Result<Work> {
+    let target = policy().target("Http.request", args.text(0)?)?;
+    let authority = target.to_string();
+    let request = outgoing_with_host(args, 1, &authority, false, true)?;
+    later(async move {
+        let stream = TcpStream::connect(target).await?;
+        Client::handshake(Box::new(stream), authority)
+            .await?
+            .send(request)
+            .await
+    })
+}
+
+pub fn plain_connect(args: &Args<'_>) -> Result<Work> {
+    let target = policy().target("Http.connect", args.text(0)?)?;
+    later(async move {
+        let stream = TcpStream::connect(target).await?;
+        let client = Client::handshake(Box::new(stream), target.to_string())
+            .await?
+            .with_allow_host();
+        Ok(Reply::handle(client))
+    })
+}
+
 entries! {
-    shiki_host_v2_http_get => |args| {
-        let target = policy().target("Http.get", args.text(0)?)?;
-        let path = args.text(1)?;
-        if path.len() > LIMIT {
-            return Err("input exceeds 64 KiB".into());
-        }
-        if !path.starts_with('/') {
-            return Err("expected absolute path".into());
-        }
-        let path = self::target(path)?;
-        later(async move {
-            let stream = TcpStream::connect(target).await?;
-            get(Box::new(stream), target.to_string(), path).await
-        })
-    };
-    shiki_host_v2_http_request => |args| {
-        let target = policy().target("Http.request", args.text(0)?)?;
-        let authority = target.to_string();
-        let request = outgoing_with_host(args, 1, &authority, false, true)?;
-        later(async move {
-            let stream = TcpStream::connect(target).await?;
-            Client::handshake(Box::new(stream), authority).await?.send(request).await
-        })
-    };
-    shiki_host_v2_http_connect => |args| {
-        let target = policy().target("Http.connect", args.text(0)?)?;
-        later(async move {
-            let stream = TcpStream::connect(target).await?;
-            let client = Client::handshake(Box::new(stream), target.to_string())
-                .await?
-                .with_allow_host();
-            Ok(Reply::handle(client))
-        })
-    };
+    shiki_host_v2_http_get => plain_get;
+    shiki_host_v2_http_request => plain_request;
+    shiki_host_v2_http_connect => plain_connect;
     shiki_host_v2_http_send => |args| {
         let client = args.resource::<Client>(0)?;
         let h2 = client.whole_uri()?;
@@ -1293,8 +1304,9 @@ entries! {
     };
     shiki_host_v2_http_stream_start => |args| {
         let client = args.resource::<Client>(0)?;
-        let limits = stream_limits(args, 4)?;
-        let (output, body) = body::channel(limits, None, None);
+        let (most, longest) = policy().stream_limits();
+        let (limits, length) = Limits::upload(args.number(4)?, args.number(5)?, most, longest)?;
+        let (output, body) = body::upload(limits, length);
         let request = build(args, 1, &client.authority, client.whole_uri()?, false, || {
             body::streams_body(args.text(1)?)?;
             Ok(body)

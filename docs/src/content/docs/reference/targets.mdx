@@ -209,7 +209,7 @@ shiki build handler.shiki --target wasip2 -o handler.wasm
 wasmtime serve -S cli=n --addr 127.0.0.1:8080 handler.wasm
 ```
 
-コマンドとソケット対応ハンドラーは外向きの持続接続 `Tcp.connect` に対応します。コマンドと HTTP ハンドラーのどちらでも `std.web` クライアント、HTTP 本文のストリーミングと SSE を使えます。HTTPS は `https_hosts` にホスト名を指定して完全一致で許可します。[HTTP と TCP の権限例](../http/) を参照してください。Preview 1 では通信操作は `SHK-B001` になります。
+コマンドとソケット対応ハンドラーは外向きの持続接続 `Tcp.connect` に対応します。コマンドと HTTP ハンドラーのどちらでも `std.web` クライアント、HTTP 本文のストリーミングと SSE を使えます。HTTPS は、[インタプリタや Native](../http/#ホスト名で許可する-https) と同じく `https_hosts` にホスト名を指定して完全一致で許可します。[HTTP と TCP の権限例](../http/) を参照してください。Preview 1 では通信操作は `SHK-B001` になります。
 
 外部への通信には `Async` と `Network` が必要です。`build` と `run` は `--policy` で許可した送信先をゲストに埋め込みます。変更後は再ビルドしてください。既定ではすべての送信先を拒否します。単独実行時はホスト側でも必要な機能を有効にします。HTTP・ソケット・名前解決をすべて使うコマンドの例は `wasmtime run -S http,inherit-network,allow-ip-name-lookup app.wasm` です。ネットワークへの包括的な権限は信頼できる成果物だけに与えてください。詳細は [ADR 0337](https://github.com/ks250206/shiki-lang/blob/main/specification/0337-wasi-http-and-sockets-components.md) を参照してください。
 

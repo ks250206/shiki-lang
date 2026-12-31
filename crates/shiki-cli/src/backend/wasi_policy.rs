@@ -135,21 +135,9 @@ fn hostname(name: &str) -> bool {
         })
 }
 
-/// ADR 0459. This is a lookup key, not the Host header. Exclude numeric
-/// final labels including alternate IPv4 spellings accepted by some resolvers.
-pub fn https_key(authority: &str) -> Option<String> {
-    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, "443"));
-    let last = host.rsplit('.').next()?.to_ascii_lowercase();
-    let number = port.parse::<u16>().ok()?;
-    (hostname(host)
-        && last.bytes().any(|c| c.is_ascii_alphabetic())
-        && !last
-            .strip_prefix("0x")
-            .is_some_and(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
-        && number != 0
-        && number.to_string() == port)
-        .then(|| format!("{}:{port}", host.to_ascii_lowercase()))
-}
+/// ADR 0459. This is a lookup key, not the Host header. Native programs and the
+/// interpreter match the same keys (ADR 0472).
+pub use shiki_interpreter::https_key;
 
 fn destinations(g: &Grants) -> Result<Network, String> {
     let mut net = Network {

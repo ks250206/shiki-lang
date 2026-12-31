@@ -1090,7 +1090,7 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Console
         let rows = report["functions"].as_array().unwrap();
         assert!(
             rows.iter()
-                .any(|r| r["function"] == "@::main" && r["status"] == "typed"),
+                .any(|r| r["function"] == "main" && r["status"] == "typed"),
             "{report}"
         );
         assert!(

@@ -5,6 +5,9 @@
   (global $body-serial (mut i64) (i64.const 0))
   (global $eof-serial (mut i64) (i64.const 0))
   (global $exchange (mut i64) (i64.const 0))
+  ;; #1128. The length of the upload that starts now, plus one. Zero for none,
+  ;; as in the row of the body.
+  (global $declared (mut i32) (i32.const 0))
   (func $body-index (param i64) (result i32)
     local.get 0 i32.wrap_i64 i32.const 31 i32.and)
   (func $body-current (param $key i64) (result i32)
@@ -18,7 +21,7 @@
     global.get $body-serial i64.const 1 i64.add global.set $body-serial
     global.get $body-serial i64.const 8 i64.shl
     local.get $i i32.const 128 i32.add i64.extend_i32_u i64.or global.set $b-key
-    i32.const 0 global.set $b-count i32.const 1 global.set $b-mode
+    i32.const 0 global.set $b-count i32.const 0 global.set $b-length i32.const 1 global.set $b-mode
     i64.const 0 global.set $b-by i32.const 1)
   ;; Prefer a free row. Only a full table evicts a reader, in EOF order.
   (func $body-new (result i32)
@@ -92,6 +95,7 @@
     global.get $b-by i64.eqz i32.eqz if i32.const 19 return end
     global.get $b-mode i32.const 4 i32.eq if local.get $src return end
     global.get $b-output if
+      call $body-short if call $body-drop i32.const 17 return end
       call $begin local.set $r
       global.get $b-output call $drop-out i32.const 0 global.set $b-output
       global.get $b-outgoing i32.const 0 i32.const 0 local.get $r call $out-finish
@@ -135,6 +139,35 @@
     local.get $opts i32.load if local.get $opts i32.load global.set $b-limit end
     local.get $opts i32.load offset=8 if local.get $opts i32.load offset=8 global.set $b-idle end
     local.get $s global.get $b-key i64.store offset=48 i32.const 0)
+  ;; Whether an upload has not reached the length it declared.
+  (func $body-short (result i32)
+    global.get $b-length i32.const 0 i32.ne
+    global.get $b-count i32.const 1 i32.add global.get $b-length i32.ne i32.and)
+  ;; Add content-length to the fields of the request, which the caller has
+  ;; checked. The program cannot name this field itself.
+  (func $declare (param $src i32)
+    (local $list i32) (local $n i32) (local $p i32) (local $value i32)
+    global.get $declared i32.eqz if return end
+    global.get $declared i32.const 1 i32.sub local.set $value
+    i32.const 0 global.set $declared
+    local.get $src i32.load offset=28 i32.const 4 i32.shl local.tee $n
+    i32.const 16 i32.add call $space local.tee $list
+    local.get $src i32.load offset=24 local.get $n memory.copy
+    local.get $src local.get $list i32.store offset=24
+    local.get $src local.get $src i32.load offset=28 i32.const 1 i32.add i32.store offset=28
+    local.get $list local.get $n i32.add local.set $list
+    i32.const 32 call $space local.tee $p i64.const 0x2d746e65746e6f63 i64.store
+    local.get $p i64.const 0x6874676e656c i64.store offset=8
+    local.get $list local.get $p i32.store
+    local.get $list i32.const 14 i32.store offset=4
+    local.get $p i32.const 32 i32.add local.tee $p local.set $n
+    loop $digit
+      local.get $p i32.const 1 i32.sub local.tee $p
+      local.get $value i32.const 10 i32.rem_u i32.const 48 i32.add i32.store8
+      local.get $value i32.const 10 i32.div_u local.tee $value br_if $digit
+    end
+    local.get $list local.get $p i32.store offset=8
+    local.get $list local.get $n local.get $p i32.sub i32.store offset=12)
   (func (export "shiki_Http.stream_send") (param $src i32) (param $s i32) (result i32)
     (local $status i32)
     local.get $src i32.const 40 i32.add local.get $s call $body-options local.tee $status if local.get $status return end
@@ -144,15 +177,28 @@
     call $monotonic global.get $body-head-ns i64.add global.set $b-by
     local.get $s call $body-save i32.const 3)
   (func (export "shiki_Http.stream_start") (param $src i32) (param $s i32) (result i32)
-    (local $status i32) (local $method i32) (local $n i32)
+    (local $status i32) (local $method i32) (local $n i32) (local $length i32)
+    ;; std.web packs the limit and the length plus one into one integer.
+    local.get $src i32.load offset=36 local.tee $length i32.const 0 i32.gt_s if
+      local.get $src i32.const 0 i32.store offset=36
+    else
+      i32.const 0 local.set $length
+    end
     local.get $src i32.const 32 i32.add local.get $s call $body-options local.tee $status if local.get $status return end
+    local.get $length global.get $b-limit i32.const 1 i32.add i32.gt_u if
+      local.get $s global.get $b-limit i32.store offset=40 i32.const 34 return
+    end
+    local.get $length global.set $b-length
     local.get $src i32.load offset=8 local.tee $method local.get $src i32.load offset=12 local.tee $n
     call $allowed-method i32.eqz if i32.const 32 return end
     local.get $n i32.const 3 i32.eq local.get $method i32.load8_u i32.const 71 i32.eq i32.and if i32.const 23 return end
     local.get $n i32.const 4 i32.eq local.get $method i32.load8_u i32.const 72 i32.eq i32.and if i32.const 24 return end
     local.get $src i64.const 0 i64.store offset=32
     local.get $s i32.const 2 i32.store offset=8
-    local.get $src local.get $s i32.const 9 i32.const 1 call $http local.tee $status i32.const 3 i32.ne if local.get $status return end
+    local.get $length global.set $declared
+    local.get $src local.get $s i32.const 9 i32.const 1 call $http local.set $status
+    i32.const 0 global.set $declared
+    local.get $status i32.const 3 i32.ne if local.get $status return end
     local.get $s i32.const 16 i32.store offset=8
     i32.const 2 global.set $b-mode local.get $s call $body-save i32.const 4)
   (func $body-claim (param $src i32) (param $s i32) (param $kind i32) (result i32)
@@ -166,6 +212,7 @@
     local.get $src local.get $s i32.const 17 call $body-claim local.tee $status if local.get $status return end
     global.get $b-mode i32.const 2 i32.ne global.get $b-mode i32.const 4 i32.ne i32.and if i32.const 22 return end
     global.get $b-output if
+      call $body-short if local.get $s call $abandon i32.const 17 return end
       local.get $s call $begin call $end-body i32.eqz if local.get $s call $abandon i32.const 17 return end
     end
     local.get $s i32.const 3 i32.store offset=4
@@ -181,6 +228,11 @@
     global.get $b-mode i32.const 4 i32.eq if i32.const 5 return end
     global.get $b-output i32.eqz if i32.const 20 return end
     global.get $b-count local.get $n i32.add global.set $b-count
+    global.get $b-length if
+      global.get $b-count global.get $b-length i32.ge_u if
+        global.get $b-length i32.const 1 i32.sub global.set $b-limit
+      end
+    end
     global.get $b-count global.get $b-limit i32.gt_u if local.get $s call $body-overflow return end
     local.get $s i32.const 1 i32.store offset=4
     call $body-commit i32.const 3)
@@ -231,6 +283,14 @@
     else
       local.get $kind i32.const 19 i32.eq if
         local.get $s local.get $r call $pump-out local.tee $status i32.const 5 i32.eq if
+          ;; HTTP/1.1 lets go of a body whose declared length it has. When
+          ;; every byte was taken, that is no failure.
+          global.get $b-length i32.const 0 i32.ne call $body-short i32.eqz i32.and
+          local.get $s i32.load offset=60 local.get $s i32.load offset=64 i32.eq i32.and if
+            i32.const 4 local.set $status
+          end
+        end
+        local.get $status i32.const 5 i32.eq if
           ;; Keep an early response available to finish_upload.
           global.get $b-future if
             local.get $s i32.const 12 i32.add call $take call $drop-out

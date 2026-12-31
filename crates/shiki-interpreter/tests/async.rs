@@ -1234,3 +1234,19 @@ mod wit;
 mod wit_fixed;
 #[path = "async/wit_flags.rs"]
 mod wit_flags;
+
+/// Issue #1125: an argument may read the variable that is also the receiver of
+/// an awaited, joined or timed async method.
+#[test]
+fn async_method_arguments_reuse_the_receiver() {
+    let program = parse(include_str!(
+        "../../shiki-cli/tests/fixtures/v0143/receiver.shiki"
+    ))
+    .unwrap();
+    let mut out = vec![];
+    check(&program).unwrap().run(&mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        include_str!("../../shiki-cli/tests/fixtures/v0143/receiver.txt")
+    );
+}

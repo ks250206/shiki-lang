@@ -103,7 +103,7 @@ parse_test.shiki:9:4: error[SHK-R011]: the test returned Err("not a number: x")
 1 test(s) passed, 1 failed: parses
 ```
 
-`--format json` では、失敗ごとに診断の JSON に `"test"` を加えた行を出力し、最後に要約を 1 行で出力します。要約には成功・失敗・スキップの件数と、テストごとの名前・ファイル・行・結果・所要時間を並べた `"tests"` が入ります。`"failed"` と `"failures"` は失敗があるときだけ出力します。
+`--format json` では、失敗ごとに診断の JSON に `"test"` を加えた行を標準エラーに出力し、最後に要約を標準出力に 1 行で出力します。要約には成功・失敗・スキップの件数と、テストごとの名前・ファイル・行・結果・所要時間を並べた `"tests"` が入ります。`"failed"` と `"failures"` は失敗があるときだけ出力します。
 
 ```json
 {"failed":1,"failures":["zero_input"],"passed":1,"schemaVersion":1,"skipped":0,"tests":[{"durationMs":0.073,"file":"arithmetic.shiki","line":4,"name":"negative_input","status":"passed"},{"durationMs":0.012,"file":"arithmetic.shiki","line":9,"name":"zero_input","status":"failed"}]}
@@ -119,7 +119,7 @@ shiki test . --filter account --timeout-ms 30000 --format json --junit results.x
 shiki test . --failed
 ```
 
-選択したケース用にディスパッチャーを 1 回だけリンクし、同じ実行ファイルをケース ID ごとに別の子プロセスで起動します。失敗しても後続のケースを実行し、実行開始後に Stage 0 で最初からやり直すことはありません。JSON は標準エラーに 1 行ずつ出力します。失敗の診断に続く最後の `summary` イベントの `tests` 配列には、宣言順の `test` イベントが入ります。実行したケースには所要時間、標準出力、標準エラーも含まれます。
+選択したケース用にディスパッチャーを 1 回だけリンクし、同じ実行ファイルをケース ID ごとに別の子プロセスで起動します。失敗しても後続のケースを実行し、実行開始後に Stage 0 で最初からやり直すことはありません。失敗の診断は標準エラーに 1 行ずつ出力し、最後の `summary` イベントは標準出力に出力します。`shiki test . --format json | jq .` のように集計だけを渡せます。`summary` の `tests` 配列には、宣言順の `test` イベントが入ります。実行したケースには所要時間、標準出力、標準エラーも含まれます。
 
 `--filter TEXT` は名前に `TEXT` を含むテストだけを実行し、残りはスキップとして数えます。どのテストにも一致しない場合は誤りとして終了コード `1` を返します。`--failed` は前回の `shiki test` で失敗したテストだけを実行します。失敗の記録はソースのディレクトリではなく、ユーザーのキャッシュ（`$XDG_CACHE_HOME/shiki/test-v1`、未設定なら `~/.cache/shiki/test-v1`、Windows では `%LOCALAPPDATA%\shiki\test-v1`）に、対象のファイルまたはディレクトリごとに保存します。`shiki.toml` のないディレクトリでも記録します。環境変数 `SHIKI_TEST_CACHE` を設定すると `$SHIKI_TEST_CACHE/test-v1` を使い、相対パス（たとえば `off`）を指定すると記録しません。記録がなければ何も実行しません。
 
@@ -230,6 +230,58 @@ async fn answers_in_time() effects { Async, Clock } {
   assert await fetch(21) == 42
 }
 ```
+
+## データベースや通信を使うテスト
+
+テストからホストの操作は使えません。たとえば `Db.query` は `Err("permission denied: Db.query")` を返します。必要な操作は `--policy` にポリシーを渡して許可します。読み方は `shiki run` と同じです。
+
+```shiki policy title="jobs.shiki"
+struct Job { name: String }
+
+@before_each
+async fn clear() effects { Async, Database } {
+  let cleared = await Db.execute("app", "clear", ())
+  assert cleared.is_ok()
+}
+
+@test
+async fn stores_a_job_once() effects { Async, Database } {
+  assert await Db.execute("app", "add", "mail") == Ok(1)
+  assert (await Db.execute("app", "add", "mail")).is_err()
+  let jobs: Result[Array[Job], String] = await Db.query("app", "all", ())
+  assert jobs == Ok([Job { name: "mail" }])
+}
+```
+
+```json title="test-policy.json"
+{
+  "databases": {
+    "app": {
+      "driver": "sqlite",
+      "path": "test.db",
+      "statements": {
+        "clear": "DELETE FROM job",
+        "add": "INSERT INTO job VALUES (?)",
+        "all": "SELECT name FROM job"
+      }
+    }
+  }
+}
+```
+
+```sh
+python3 -c 'import sqlite3; sqlite3.connect("test.db").execute("CREATE TABLE job (name TEXT PRIMARY KEY)")'
+shiki test jobs.shiki --policy test-policy.json
+```
+
+```text title="実行結果"
+1 test(s) passed
+```
+
+- テストは書いた順に 1 つずつ実行します。データベースやファイルに残した内容は次のテストからも見えるので、`@before_each` で空にしてください。テスト専用のデータベースを使います。
+- `Fs.create_temp_file` や `Fs.create_temp_dir` で作った一時項目は、`@before_each` で作ったものも含めて、そのテストの `@after_each` が終わるまで残ります。
+- `--workspace` では、すべてのメンバーに同じポリシーを使います。メンバーごとに変えるときは `-p NAME` で 1 つずつ実行します。
+- ポリシーを渡したテストはインタプリタで実行します。`--target jit` とは併用できません。`--filter`、`--failed`、`--watch`、`--junit` はそのまま使えます。
 
 ## カバレッジと CI 向けの出力
 

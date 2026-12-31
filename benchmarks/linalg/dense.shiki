@@ -1,0 +1,79 @@
+// Matrix products, factorizations and the two-dimensional FFT (ADR 0473).
+// shiki build benchmarks/linalg/dense.shiki --target native -o dense && ./dense
+import std.fft
+import std.linalg
+import std.numpy as np
+
+fn random(n: Int, seed: Int) -> Array[F64] {
+  let mut state = seed
+  let mut out = Array.filled(n, 0.0)
+  for i in 0..<n {
+    state = (state * 1103515245 + 12345) % 2147483648
+    out[i] = state.to_f64() / 1073741824.0 - 1.0
+  }
+  out
+}
+
+fn symmetric(n: Int) -> Array[F64] {
+  let mut a = random(n * n, 3)
+  for i in 0..<n {
+    for j in 0..<i { a[i * n + j] = a[j * n + i] }
+  }
+  a
+}
+
+async fn time(name: String, runs: Int, f: fn() -> Result[F64, String]) -> Result[Unit, String] effects { Async, Clock, Console } {
+  let mut times: Array[Int] = []
+  for _ in 0..<runs {
+    let start = await Clock.monotonic_nanos()?
+    let value = f()?
+    let stop = await Clock.monotonic_nanos()?
+    assert value.is_finite()
+    times = times.push(stop - start)
+  }
+  let sorted = times.sort_by_key(fn(x: Int) { x })
+  let ms = fn(x: Int) { (x.to_f64() / 1.0e6).to_fixed(3).unwrap() }
+  println(name + "  median " + ms(sorted[runs / 2]) + " ms  min " + ms(sorted[0]) + " ms")
+  Ok(())
+}
+
+async fn tensor[const N: Nat](a: Tensor[F64, N, N], b: Tensor[F64, N, N], runs: Int) -> Result[Unit, String] effects { Async, Clock, Console } {
+  await time("Tensor F64 matmul " + a.shape()[0].to_string(), runs, fn() { Ok(a.matmul(b).data()[0]) })
+}
+
+async fn tensor32[const N: Nat](a: Tensor[F32, N, N], b: Tensor[F32, N, N], runs: Int) -> Result[Unit, String] effects { Async, Clock, Console } {
+  await time("Tensor F32 matmul " + a.shape()[0].to_string(), runs, fn() { Ok(a.matmul(b).data()[0]) })
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  for n in [128, 256, 512] {
+    let x = np.array(random(n * n, 1), [n, n])?
+    let y = np.array(random(n * n, 2), [n, n])?
+    (await time("np.matmul " + n.to_string(), 7, fn() { Ok(np.matmul(x, y)?.at([0, 0])?) }))?
+    let a = linalg.from_flat(n, n, random(n * n, 1))?
+    let b = linalg.from_flat(n, n, random(n * n, 2))?
+    (await time("la.matmul " + n.to_string(), 7, fn() { Ok(a.matmul(b)?.get(0, 0).unwrap()) }))?
+  }
+  (await tensor(Tensor[F64, 128, 128](random(128 * 128, 1)), Tensor[F64, 128, 128](random(128 * 128, 2)), 9))?
+  (await tensor(Tensor[F64, 256, 256](random(256 * 256, 1)), Tensor[F64, 256, 256](random(256 * 256, 2)), 9))?
+  (await tensor(Tensor[F64, 512, 512](random(512 * 512, 1)), Tensor[F64, 512, 512](random(512 * 512, 2)), 7))?
+  (await tensor(Tensor[F64, 1024, 1024](random(1024 * 1024, 1)), Tensor[F64, 1024, 1024](random(1024 * 1024, 2)), 5))?
+  (await tensor32(Tensor[F32, 128, 128](random(128 * 128, 1)), Tensor[F32, 128, 128](random(128 * 128, 2)), 9))?
+  (await tensor32(Tensor[F32, 256, 256](random(256 * 256, 1)), Tensor[F32, 256, 256](random(256 * 256, 2)), 9))?
+  let n = 256
+  let a = linalg.from_flat(n, n, random(n * n, 1))?
+  let s = linalg.from_flat(n, n, symmetric(n))?
+  let rhs = random(n, 4)
+  (await time("la.qr 256", 7, fn() { Ok(linalg.qr(a)?.r.get(0, 0).unwrap()) }))?
+  (await time("la.eigh 256", 7, fn() { Ok(linalg.eigh(s)?.values[0]) }))?
+  (await time("la.eigvalsh 256", 7, fn() { Ok(linalg.eigvalsh(s)?[0]) }))?
+  (await time("la.solve 256", 7, fn() { Ok(linalg.solve(a, rhs)?[0]) }))?
+  (await time("la.inv 256", 7, fn() { Ok(linalg.inv(a)?.get(0, 0).unwrap()) }))?
+  for m in [100, 128, 512] {
+    let plane = np.array(random(m * m, 5), [m, m])?
+    let spectrum = fft.fft2_ndarray(plane)?
+    (await time("fft2_ndarray " + m.to_string(), 7, fn() { Ok(fft.fft2_ndarray(plane)?.data[0].real()) }))?
+    (await time("ifft2_ndarray " + m.to_string(), 7, fn() { Ok(fft.ifft2_ndarray(spectrum)?.at([0, 0])?) }))?
+  }
+  Ok(())
+}

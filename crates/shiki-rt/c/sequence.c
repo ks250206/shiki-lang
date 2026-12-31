@@ -5,7 +5,10 @@ enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_CONCAT, SEQ_JOIN, SEQ_PARSE_F64, SEQ_SPLIT, SEQ_REPLACE,
        SEQ_FFT, SEQ_IFFT, SEQ_RFFT, SEQ_IRFFT, SEQ_SORT_BY, SEQ_PAR_MAP, SEQ_PAR_PARTIALS,
        SEQ_PACK_INT, SEQ_PACK_REAL, SEQ_UNPACK_INT, SEQ_UNPACK_REAL,
-       SEQ_IS_MATCH, SEQ_FIND, SEQ_FIND_ALL, SEQ_REPLACE_ALL, SEQ_CRC32 };
+       SEQ_IS_MATCH, SEQ_FIND, SEQ_FIND_ALL, SEQ_REPLACE_ALL, SEQ_CRC32,
+       SEQ_MATMUL, SEQ_QR, SEQ_TRIDIAGONAL, SEQ_ROTATE, SEQ_LU, SEQ_SUBSTITUTE,
+       SEQ_FFT_AXES, SEQ_FFT_REAL, SEQ_REAL_PARTS,
+       SEQ_TREE_RANGE, SEQ_SPLITN, SEQ_REPLACEN, SEQ_TEXT_REVERSE };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -295,6 +298,35 @@ static int seq_tree(Frame *f, const Site *s, Slot root, size_t field) {
   return 1;
 }
 
+/* The nodes of a hashed WgTree between two keys: a slice of its ordered index,
+   found by two binary searches. */
+static int seq_tree_range(Frame *f, const Site *s, Slot root, Slot lo, Slot hi, int inclusive) {
+  if (!hashed(root)) return 0;
+  if (root.word && !seq_index(f->counts, root)) return -1;
+  size_t at[2] = {0, root.word ? root.u.len : 0};
+  const Rank *order = root.word ? tree_order(root) : NULL;
+  size_t n = at[1];
+  for (int k = 0; k < 2; ++k) {
+    // The first rank not before `lo`, then from there the first one past `hi`.
+    size_t l = at[0], r = n;
+    while (l < r) {
+      size_t mid = l + (r - l) / 2;
+      Slot key = ordered_field(root, order[mid], 0), bound = k ? hi : lo;
+      int64_t cmp;
+      if (key.kind == INTEGER && bound.kind == INTEGER)
+        cmp = (key.word > bound.word) - (key.word < bound.word);
+      else if (!value_compare(f->counts, key, bound, 1, &cmp)) return -1;
+      if (cmp < 0 || (k && inclusive && !cmp)) l = mid + 1;
+      else r = mid;
+    }
+    at[k] = l;
+  }
+  size_t len = at[1] - at[0];
+  f->slots[s->dst] = retain(f, (Slot){.kind = VARIANT, .word = len != 0, .owner = root.owner,
+                                      .ptr = order ? order + at[0] : NULL, .u.len = len});
+  return 1;
+}
+
 static Storage seq_layout(Slot v) {
   if (v.kind == BYTE_ARRAY) return int_lanes;
   return pair_storage(v) ? complex_lanes : simd_layout(v);
@@ -416,7 +448,13 @@ static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   return 1;
 }
 
-#if !defined(SHIKI_NO_SPLIT) || !defined(SHIKI_NO_REPLACE)
+#if defined(SHIKI_NO_SPLIT) && defined(SHIKI_NO_SPLITN)
+#define SEQ_NO_SPLIT
+#endif
+#if defined(SHIKI_NO_REPLACE) && defined(SHIKI_NO_REPLACEN)
+#define SEQ_NO_REPLACE
+#endif
+#if !defined(SEQ_NO_SPLIT) || !defined(SEQ_NO_REPLACE)
 // Valid UTF-8 needles can start only at scalar boundaries. The empty
 // needle visits every boundary, including both ends and the sole one of "".
 static size_t seq_match(Slot text, Slot sep, size_t *cursor) {
@@ -440,19 +478,32 @@ static size_t seq_match(Slot text, Slot sep, size_t *cursor) {
   return SIZE_MAX;
 }
 
-static size_t seq_matches(Slot text, Slot sep) {
-  if (!sep.u.len) return scalars(text.ptr, text.u.len) + 1;
+// The matches, but at most `limit`: the search ends at the last one.
+static size_t seq_matches(Slot text, Slot sep, size_t limit) {
+  if (!sep.u.len && limit == SIZE_MAX) return scalars(text.ptr, text.u.len) + 1;
   size_t cursor = 0, count = 0;
-  while (seq_match(text, sep, &cursor) != SIZE_MAX) ++count;
+  while (count < limit && seq_match(text, sep, &cursor) != SIZE_MAX) ++count;
   return count;
+}
+
+// Store `WgOk(value)`, taking over the reference to `value`.
+static int seq_ok(Frame *f, const Site *s, Slot value) {
+  Header *ok = allocate_fixed(f, 1);
+  if (!ok) { release(f, &value); return -1; }
+  ok->desc->name = "WgOk";
+  ok->fields[0] = value;
+  ok->depth = depth(value) + 1;
+  ok->len = 1;
+  f->slots[s->dst] = (Slot){.kind = VARIANT, .owner = ok, .ptr = ok->fields, .u.len = 1};
+  return 1;
 }
 #endif
 
-#ifndef SHIKI_NO_SPLIT
-static int seq_split(Frame *f, const Site *s, Slot text, Slot sep) {
+#ifndef SEQ_NO_SPLIT
+static int seq_split(Frame *f, const Site *s, Slot text, Slot sep, size_t limit, int checked) {
   Desc d;
   if (!element_desc(text, &d)) return 0;
-  size_t count = seq_matches(text, sep), cursor = 0, last = 0;
+  size_t count = seq_matches(text, sep, limit), cursor = 0, last = 0;
   Header *h = new_elements(f, d, count + 1);
   if (!h) return -1;
   View *parts = (View *)h->fields;
@@ -467,15 +518,16 @@ static int seq_split(Frame *f, const Site *s, Slot text, Slot sep) {
     parts[h->len++] = (View){v.owner, v.ptr, v.u.len};
     last = end + sep.u.len;
   }
+  if (checked) return seq_ok(f, s, array_view(h));
   f->slots[s->dst] = array_view(h);
   return 1;
 }
 #endif
 
-#ifndef SHIKI_NO_REPLACE
-static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to) {
+#ifndef SEQ_NO_REPLACE
+static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to, size_t limit) {
   enum { SEQ_TEXT_LIMIT = 16777216 };
-  size_t count = seq_matches(text, sep), cursor = 0, last = 0;
+  size_t count = seq_matches(text, sep, limit), cursor = 0, last = 0;
   size_t kept = text.u.len - count * sep.u.len;
   // Leave the precise (potentially wider than Int) diagnostic to WgFail.
   if (kept > SEQ_TEXT_LIMIT || (count && to.u.len > (SEQ_TEXT_LIMIT - kept) / count)) return 0;
@@ -501,15 +553,30 @@ static int seq_replace(Frame *f, const Site *s, Slot text, Slot sep, Slot to) {
     if (f->counts) f->counts->copy_bytes += n;
     result = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
   }
-  Header *ok = allocate_fixed(f, 1);
-  if (!ok) { release(f, &result); return -1; }
-  ok->desc->name = "WgOk";
-  ok->fields[0] = result;
-  ok->depth = ok->len = 1;
-  f->slots[s->dst] = (Slot){.kind = VARIANT, .owner = ok, .ptr = ok->fields, .u.len = 1};
-  return 1;
+  return seq_ok(f, s, result);
 }
 #endif
+
+/* The scalars of `text` in the opposite order, each with its own bytes. */
+static int seq_text_reverse(Frame *f, const Site *s, Slot text) {
+  size_t n = text.u.len;
+  if (n < 2) {
+    f->slots[s->dst] = retain(f, text);
+    return 1;
+  }
+  Header *h = allocate_text(f, n);
+  if (!h) return -1;
+  const unsigned char *p = text.ptr;
+  unsigned char *out = (unsigned char *)h->fields;
+  for (size_t i = 0; i < n;) {
+    size_t start = i++;
+    while (i < n && (p[i] & 0xc0) == 0x80) ++i;
+    for (size_t j = start; j < i; ++j) out[n - i + j - start] = p[j];
+  }
+  if (f->counts) f->counts->copy_bytes += n;
+  f->slots[s->dst] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
+  return 1;
+}
 
 #ifndef SHIKI_NO_JOIN
 static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
@@ -547,14 +614,29 @@ static int seq_join(Frame *f, const Site *s, Slot xs, Slot sep) {
 #endif
 
 #if !defined(SHIKI_COMPILER_NUMBERS) && !defined(SHIKI_NO_FFT)
-// Keep the operation order of complex_radix, including exact quarter
-// turns and inverse scaling before (not after) each butterfly.
-static void seq_radix2(double *x, size_t n, int inverse) {
-  double sign = inverse ? 1.0 : -1.0, scale = inverse ? 0.5 : 1.0;
+// The roots of unity of a forward transform of n = 2^b points, b > 0, as in
+// complex_radix with exact quarter turns. Stage `width` uses every
+// (n / width)-th one. The inverse negates the sines: fmSin is odd and fmCos is
+// even, bit for bit.
+static void seq_roots(double *roots, size_t n) {
+  for (size_t k = 0; k < n / 2; ++k) {
+    double angle = -1.0 * 6.283185307179586 * (double)k / (double)n;
+    roots[2*k] = !k ? 1 : 4*k == n ? 0 : fmCos(angle);
+    roots[2*k+1] = !k ? 0 : 4*k == n ? -1 : fmSin(angle);
+  }
+}
+static size_t seq_reversed(size_t n, size_t j) {
+  size_t bit = n / 2;
+  while (j >= bit && bit) { j -= bit; bit /= 2; }
+  return j + bit;
+}
+
+// Keep the operation order of complex_radix, including inverse scaling
+// before (not after) each butterfly.
+static void seq_radix2(double *x, size_t n, int inverse, const double *roots) {
+  double scale = inverse ? 0.5 : 1.0;
   for (size_t i = 1, j = 0; i < n; ++i) {
-    size_t bit = n / 2;
-    while (j >= bit) { j -= bit; bit /= 2; }
-    j += bit;
+    j = seq_reversed(n, j);
     if (i < j) {
       for (size_t k = 0; k < 2; ++k) {
         double t = x[2*i+k];
@@ -564,11 +646,11 @@ static void seq_radix2(double *x, size_t n, int inverse) {
     }
   }
   for (size_t width = 2; width <= n; width *= 2) {
-    for (size_t k = 0; k < width / 2; ++k) {
-      double angle = sign * 6.283185307179586 * (double)(k * (n / width)) / (double)n;
-      double wr = !k ? 1 : 4*k == width ? 0 : fmCos(angle);
-      double wi = !k ? 0 : 4*k == width ? sign : fmSin(angle);
-      for (size_t i = 2*k; i < 2*n; i += 2*width) {
+    size_t step = n / width;
+    for (size_t base = 0; base < 2*n; base += 2*width) {
+      for (size_t k = 0; k < width / 2; ++k) {
+        double wr = roots[2*k*step], wi = inverse && k ? -roots[2*k*step+1] : roots[2*k*step+1];
+        size_t i = base + 2*k;
         double ar = x[i] * scale, ai = x[i+1] * scale;
         double xr = x[i+width] * scale, xi = x[i+width+1] * scale;
         double br = wr*xr - wi*xi, bi = wr*xi + wi*xr;
@@ -586,9 +668,9 @@ static void seq_radix2(double *x, size_t n, int inverse) {
 static int seq_bluestein(Counts *counts, double *x, size_t n, int inverse) {
   size_t size = 1;
   while (size < 2*n) size *= 2;
-  double *a = rt_calloc(counts, 4*size, sizeof(double));
+  double *a = rt_calloc(counts, 5*size, sizeof(double));
   if (!a) return 0;
-  double *b = a + 2*size, sign = inverse ? 1.0 : -1.0, peak = 0;
+  double *b = a + 2*size, *roots = b + 2*size, sign = inverse ? 1.0 : -1.0, peak = 0;
   for (size_t i = 0; i < 2*n; ++i) if (fabs(x[i]) > peak) peak = fabs(x[i]);
   double scale = peak == 0 ? 1 : peak;
   for (size_t k = 0; k < n; ++k) {
@@ -603,14 +685,15 @@ static int seq_bluestein(Counts *counts, double *x, size_t n, int inverse) {
     a[i+1] = r*wi + im*wr;
     if (k) { b[2*size-i] = wr; b[2*size-i+1] = -wi; }
   }
-  seq_radix2(a, size, 0);
-  seq_radix2(b, size, 0);
+  seq_roots(roots, size);
+  seq_radix2(a, size, 0, roots);
+  seq_radix2(b, size, 0, roots);
   for (size_t i = 0; i < 2*size; i += 2) {
     double r = a[i]*b[i] - a[i+1]*b[i+1];
     a[i+1] = a[i]*b[i+1] + a[i+1]*b[i];
     a[i] = r;
   }
-  seq_radix2(a, size, 1);
+  seq_radix2(a, size, 1, roots);
   double divisor = inverse ? (double)n : 1;
   for (size_t i = 0; i < 2*n; i += 2) {
     double r = x[i]*a[i] - x[i+1]*a[i+1];
@@ -630,7 +713,7 @@ static int seq_fft(Frame *f, const Site *s, Slot xs, U op) {
   size_t n = restore ? (size_t)f->slots[s->ids[1]].word : xs.u.len;
   if (!n || n > 65536 || (restore && xs.u.len != n/2 + 1)) return 0;
   int half = real && f->slots[s->ids[1]].word;
-  double *x = rt_malloc(f->counts, 2*n*sizeof(double));
+  double *x = rt_malloc(f->counts, 3*n*sizeof(double)); // and the roots
   if (!x) return -1;
   int ok = 0;
   for (size_t i = 0; i < xs.u.len; ++i) {
@@ -645,8 +728,10 @@ static int seq_fft(Frame *f, const Site *s, Slot xs, U op) {
     x[2*i+1] = -x[2*(n-i)+1];
   }
   int inverse = restore || op == SEQ_IFFT;
-  if (!(n & (n-1))) seq_radix2(x, n, inverse);
-  else if (!seq_bluestein(f->counts, x, n, inverse)) { ok = -1; goto done; }
+  if (!(n & (n-1))) {
+    seq_roots(x + 2*n, n);
+    seq_radix2(x, n, inverse, x + 2*n);
+  } else if (!seq_bluestein(f->counts, x, n, inverse)) { ok = -1; goto done; }
   for (size_t i = 0; i < 2*n; ++i) if (!isfinite(x[i])) goto done;
   if (half) {
     x[1] = 0;
@@ -667,6 +752,358 @@ static int seq_fft(Frame *f, const Site *s, Slot xs, U op) {
   ok = 1;
 done:
   free(x);
+  return ok;
+}
+#endif
+
+#if !defined(SHIKI_COMPILER_NUMBERS) && !defined(SHIKI_NO_FFT) && !defined(SHIKI_NO_FFT_AXES)
+// Transforms along one axis of a packed volume (std.fft::transform_axes and
+// transform_real). SEQ_LINES lines run side by side in split form, so one
+// table of roots serves every line of the axis and each step is a loop over
+// independent lanes. Every lane rounds as complex_spectrum does.
+enum { SEQ_LINES = 8 };
+DENSE_INLINE void seq_stages_loops(double *re, double *im, size_t n, int inverse,
+                                   const double *roots) {
+  double scale = inverse ? 0.5 : 1.0;
+  for (size_t width = 2; width <= n; width *= 2) {
+    size_t half = width / 2, step = n / width;
+    for (size_t base = 0; base < n; base += width)
+      for (size_t k = 0; k < half; ++k) {
+        double wr = roots[2*k*step], wi = inverse && k ? -roots[2*k*step+1] : roots[2*k*step+1];
+        double *DENSE_RESTRICT ar = re + (base+k)*SEQ_LINES, *DENSE_RESTRICT ai = im + (base+k)*SEQ_LINES;
+        double *DENSE_RESTRICT br = ar + half*SEQ_LINES, *DENSE_RESTRICT bi = ai + half*SEQ_LINES;
+        for (size_t l = 0; l < SEQ_LINES; ++l) {
+          double pr = ar[l] * scale, pi = ai[l] * scale, qr = br[l] * scale, qi = bi[l] * scale;
+          double xr = wr*qr - wi*qi, xi = wr*qi + wi*qr;
+          ar[l] = pr + xr;
+          ai[l] = pi + xi;
+          br[l] = pr - xr;
+          bi[l] = pi - xi;
+        }
+      }
+  }
+}
+DENSE_CLONES(seq_stages, (double *re, double *im, size_t n, int inverse, const double *roots),
+             (re, im, n, inverse, roots))
+static void seq_lines_radix2(double *re, double *im, size_t n, int inverse, const double *roots) {
+  for (size_t i = 1, j = 0; i < n; ++i) {
+    j = seq_reversed(n, j);
+    for (size_t l = 0; i < j && l < SEQ_LINES; ++l) {
+      size_t p = i*SEQ_LINES + l, q = j*SEQ_LINES + l;
+      double x = re[p], y = im[p];
+      re[p] = re[q]; im[p] = im[q];
+      re[q] = x; im[q] = y;
+    }
+  }
+  seq_stages(re, im, n, inverse, roots);
+}
+
+// Everything that the lines of one axis share. For lengths other than a
+// power of two, `chirp` and the transformed `kernel` are those of
+// seq_bluestein, and lines are convolved in `size` points.
+typedef struct {
+  size_t n, size;
+  int inverse;
+  double *block, *roots, *chirp, *kernel, *re, *im;
+} SeqAxis;
+static int seq_axis_open(Counts *counts, SeqAxis *t, size_t n, int inverse) {
+  size_t size = 1;
+  while (size < n) size *= 2;
+  int direct = size == n;
+  if (!direct) size *= 2;
+  size_t extra = direct ? 0 : 2*n + 2*size;
+  *t = (SeqAxis){.n = n, .size = size, .inverse = inverse};
+  t->block = rt_malloc(counts, (size + extra + 2*size*SEQ_LINES) * sizeof(double));
+  if (!t->block) return 0;
+  t->re = t->block;
+  t->im = t->re + size*SEQ_LINES;
+  t->roots = t->im + size*SEQ_LINES;
+  seq_roots(t->roots, size);
+  if (direct) return 1;
+  t->chirp = t->roots + size;
+  t->kernel = t->chirp + 2*n;
+  double sign = inverse ? 1.0 : -1.0;
+  for (size_t i = 0; i < 2*size; ++i) t->kernel[i] = 0.0;
+  for (size_t k = 0; k < n; ++k) {
+    double theta = sign * 3.141592653589793 * (double)(k*k % (2*n)) / (double)n;
+    double wr = fmCos(theta), wi = fmSin(theta);
+    t->chirp[2*k] = wr;
+    t->chirp[2*k+1] = wi;
+    t->kernel[2*k] = wr;
+    t->kernel[2*k+1] = -wi;
+    if (k) { t->kernel[2*(size-k)] = wr; t->kernel[2*(size-k)+1] = -wi; }
+  }
+  seq_radix2(t->kernel, size, 0, t->roots);
+  return 1;
+}
+static void seq_axis_run(const SeqAxis *t) {
+  size_t n = t->n, size = t->size;
+  double *re = t->re, *im = t->im;
+  if (size == n) {
+    seq_lines_radix2(re, im, n, t->inverse, t->roots);
+    return;
+  }
+  double peak[SEQ_LINES] = {0}, scale[SEQ_LINES];
+  for (size_t i = 0; i < n*SEQ_LINES; ++i) {
+    double x = fabs(re[i]), y = fabs(im[i]), *p = peak + i % SEQ_LINES;
+    if (x > *p) *p = x;
+    if (y > *p) *p = y;
+  }
+  for (size_t l = 0; l < SEQ_LINES; ++l) scale[l] = peak[l] == 0 ? 1 : peak[l];
+  for (size_t k = 0; k < n; ++k) {
+    double wr = t->chirp[2*k], wi = t->chirp[2*k+1];
+    for (size_t l = 0; l < SEQ_LINES; ++l) {
+      size_t i = k*SEQ_LINES + l;
+      double x = re[i] / scale[l], y = im[i] / scale[l];
+      re[i] = x*wr - y*wi;
+      im[i] = x*wi + y*wr;
+    }
+  }
+  for (size_t i = n*SEQ_LINES; i < size*SEQ_LINES; ++i) re[i] = im[i] = 0.0;
+  seq_lines_radix2(re, im, size, 0, t->roots);
+  for (size_t k = 0; k < size; ++k) {
+    double hr = t->kernel[2*k], hi = t->kernel[2*k+1];
+    for (size_t l = 0; l < SEQ_LINES; ++l) {
+      size_t i = k*SEQ_LINES + l;
+      double x = re[i], y = im[i];
+      re[i] = x*hr - y*hi;
+      im[i] = x*hi + y*hr;
+    }
+  }
+  seq_lines_radix2(re, im, size, 1, t->roots);
+  double divisor = t->inverse ? (double)n : 1;
+  for (size_t k = 0; k < n; ++k) {
+    double wr = t->chirp[2*k], wi = t->chirp[2*k+1];
+    for (size_t l = 0; l < SEQ_LINES; ++l) {
+      size_t i = k*SEQ_LINES + l;
+      double x = re[i], y = im[i];
+      re[i] = (wr*x - wi*y) / divisor * scale[l];
+      im[i] = (wr*y + wi*x) / divisor * scale[l];
+      if (peak[l] == 0) { re[i] += 0.0; im[i] += 0.0; }
+    }
+  }
+}
+
+// Transform the lines of length n that step by `stride` numbers through
+// `total` interleaved complex numbers. 0 if out of memory.
+static int seq_axis(Counts *counts, double *x, size_t total, size_t n, size_t stride, int inverse) {
+  SeqAxis t;
+  if (!seq_axis_open(counts, &t, n, inverse)) return 0;
+  size_t lines = total / n, at[SEQ_LINES];
+  for (size_t first = 0; first < lines; first += SEQ_LINES) {
+    size_t used = lines - first < SEQ_LINES ? lines - first : SEQ_LINES;
+    for (size_t l = 0; l < used; ++l)
+      at[l] = 2 * ((first + l) / stride * n * stride + (first + l) % stride);
+    for (size_t k = 0; k < n; ++k)
+      for (size_t l = 0; l < SEQ_LINES; ++l) {
+        t.re[k*SEQ_LINES + l] = l < used ? x[at[l] + 2*k*stride] : 0.0;
+        t.im[k*SEQ_LINES + l] = l < used ? x[at[l] + 2*k*stride + 1] : 0.0;
+      }
+    seq_axis_run(&t);
+    for (size_t k = 0; k < n; ++k)
+      for (size_t l = 0; l < used; ++l) {
+        x[at[l] + 2*k*stride] = t.re[k*SEQ_LINES + l];
+        x[at[l] + 2*k*stride + 1] = t.im[k*SEQ_LINES + l];
+      }
+  }
+  free(t.block);
+  return 1;
+}
+// Rows of n reals to the bins 0 ..= n / 2 of each.
+static int seq_axis_real(Counts *counts, double *out, const double *x, size_t rows, size_t n) {
+  SeqAxis t;
+  if (!seq_axis_open(counts, &t, n, 0)) return 0;
+  size_t half = n/2 + 1;
+  for (size_t first = 0; first < rows; first += SEQ_LINES) {
+    size_t used = rows - first < SEQ_LINES ? rows - first : SEQ_LINES;
+    for (size_t k = 0; k < n; ++k)
+      for (size_t l = 0; l < SEQ_LINES; ++l) {
+        t.re[k*SEQ_LINES + l] = l < used ? x[(first+l)*n + k] : 0.0;
+        t.im[k*SEQ_LINES + l] = 0.0;
+      }
+    seq_axis_run(&t);
+    for (size_t l = 0; l < used; ++l) {
+      double *row = out + 2*(first+l)*half;
+      for (size_t k = 0; k < half; ++k) {
+        row[2*k] = t.re[k*SEQ_LINES + l];
+        row[2*k+1] = t.im[k*SEQ_LINES + l];
+      }
+    }
+    // As rfft, but only after its check for a non-finite result.
+    for (size_t l = 0; l < used; ++l) {
+      double *row = out + 2*(first+l)*half;
+      if (row[1] - row[1] == 0) row[1] = 0;
+      if (!(n & 1) && row[n+1] - row[n+1] == 0) row[n+1] = 0;
+    }
+  }
+  free(t.block);
+  return 1;
+}
+
+// Shapes, non-finite numbers and tape-backed data that the portable body
+// rejects or differentiates are left to it.
+static int seq_fft_axes(Frame *f, const Site *s, Slot shape, Slot xs, U op) {
+  int real = op == SEQ_FFT_REAL, inverse = !real && f->slots[s->ids[3]].word;
+  size_t rank = shape.u.len, dims[3], total = 1;
+  if (f->chunk->tape || shape.kind != ARRAY || xs.kind != ARRAY || rank < 1 || rank > 3) return 0;
+  for (size_t i = 0; i < rank; ++i) {
+    int64_t d = array_item(shape, i).word;
+    if (d < 1 || d > 65536 || total > 1048576 / (size_t)d) return 0;
+    dims[i] = (size_t)d;
+    total *= dims[i];
+  }
+  if (xs.u.len != total || (!real && !pair_storage(xs)) ||
+      (real && !(real_storage(xs) && !single_lanes(xs.owner)))) return 0;
+  size_t w = dims[rank-1], half = w/2 + 1, bins = real ? total/w*half : total;
+  double *work = NULL;
+  if (real) {
+    work = rt_malloc(f->counts, 2*bins*sizeof(double));
+    if (!work) return -1;
+  }
+  Header *h = simd_packed(f, total, sizeof(ComplexPair), complex_lanes);
+  if (!h) { free(work); return -1; }
+  h->depth = 2;
+  double *out = (double *)h->fields, *x = real ? work : out;
+  int ok = -1;
+  if (real) {
+    if (!dense_finite(xs.ptr, total)) { ok = 0; goto done; }
+    if (!seq_axis_real(f->counts, x, xs.ptr, total/w, w)) goto done;
+  } else {
+    memcpy(x, xs.ptr, total*sizeof(ComplexPair));
+  }
+  size_t stride = 1, skip = real || f->slots[s->ids[2]].word;
+  for (size_t i = rank; i-- > 0;) {
+    size_t d = i == rank-1 && real ? half : dims[i];
+    if (!dense_finite(x, 2*bins)) { ok = 0; goto done; }
+    if ((i != rank-1 || !skip) && !seq_axis(f->counts, x, bins, d, stride, inverse)) goto done;
+    stride *= d;
+  }
+  if (!dense_finite(x, 2*bins)) { ok = 0; goto done; }
+  if (real) {
+    // Bin (-i, -j, -k) of real input is the conjugate of bin (i, j, k).
+    size_t rows = rank > 1 ? dims[rank-2] : 1, planes = total/w/rows;
+    for (size_t p = 0; p < planes; ++p)
+      for (size_t i = 0; i < rows; ++i) {
+        const double *direct = x + 2*(p*rows + i)*half;
+        const double *mirror = x + 2*((planes - p) % planes * rows + (rows - i) % rows)*half;
+        double *row = out + 2*(p*rows + i)*w;
+        memcpy(row, direct, 2*half*sizeof(double));
+        for (size_t j = half; j < w; ++j) {
+          row[2*j] = mirror[2*(w-j)];
+          row[2*j+1] = 0.0 - mirror[2*(w-j)+1];
+        }
+      }
+  }
+  f->slots[s->dst] = (Slot){.kind = NICHE_OK, .inner = ARRAY, .owner = h, .ptr = h->fields, .u.len = total};
+  ok = 1;
+done:
+  free(work);
+  if (ok != 1) release(f, &(Slot){.owner = h});
+  return ok;
+}
+
+static int seq_real_parts(Frame *f, const Site *s, Slot xs) {
+  if (f->chunk->tape || xs.kind != ARRAY || !xs.u.len || !pair_storage(xs)) return 0;
+  Header *h = simd_packed(f, xs.u.len, 8, wide_lanes);
+  if (!h) return -1;
+  const ComplexPair *x = xs.ptr;
+  for (size_t i = 0; i < xs.u.len; ++i) put_wide_word(h->fields, i, x[i].re);
+  simd_array(f, s, h, xs.u.len);
+  return 1;
+}
+#endif
+
+#ifndef SHIKI_NO_DENSE
+// Whole loops of std.numpy and std.linalg over F64 lanes (ADR 0473). Their
+// bodies give the same bits. A NaN is left to them, so that the payload that
+// survives is the one of the portable code.
+static int seq_reals(Slot v, size_t n) {
+  return v.kind == ARRAY && v.u.len == n && (!n || (v.owner && real_storage(v) && storage(v.owner) != f32_lanes));
+}
+static int seq_dense(Frame *f, const Site *s, Slot a, U op) {
+  static const U arity[] = {5, 3, 3, 4, 3, 3};
+  if (f->chunk->tape || s->n != arity[op - SEQ_MATMUL]) return 0;
+  enum { CELLS = 1048576 };
+  Slot arg[4];
+  for (U i = 1; i < s->n; ++i) arg[i-1] = f->slots[s->ids[i]];
+  uint64_t m, n, k = 0;
+  size_t cells, room = 0;
+  if (op == SEQ_MATMUL) {
+    m = (uint64_t)arg[1].word, k = (uint64_t)arg[2].word, n = (uint64_t)arg[3].word;
+    if (!m || !k || !n || m > CELLS || k > CELLS || n > CELLS || m*k > CELLS || k*n > CELLS || m*n > CELLS ||
+        !seq_reals(a, m*k) || !seq_reals(arg[0], k*n)) return 0;
+    cells = m*n;
+  } else if (op == SEQ_ROTATE) {
+    n = (uint64_t)arg[0].word;
+    size_t turns = arg[1].u.len;
+    if (!n || n > CELLS || a.u.len % n || !seq_reals(a, a.u.len) || arg[1].kind != ARRAY ||
+        !seq_reals(arg[2], 2*turns)) return 0;
+    m = a.u.len / n;
+    for (size_t i = 0; i < turns; ++i) {
+      uint64_t row = (uint64_t)array_item(arg[1], i).word;
+      if (row >= m || row + 1 >= m) return 0;
+    }
+    cells = m*n;
+    room = 2*turns;
+  } else if (op >= SEQ_LU) {
+    m = n = (uint64_t)arg[op == SEQ_SUBSTITUTE].word;
+    if (!n || n > 256 || !seq_reals(a, op == SEQ_LU ? n*n : n*n + n + 1) ||
+        !seq_reals(arg[op == SEQ_LU], op == SEQ_LU ? 2*n : n*n)) return 0;
+    cells = op == SEQ_LU ? n*n + n + 1 : n*n;
+    room = op == SEQ_LU ? 3*n : cells + 2*n + 1;
+  } else {
+    m = (uint64_t)arg[0].word, n = op == SEQ_QR ? (uint64_t)arg[1].word : m;
+    /* Both use a square matrix of m rows, which is 8 MiB at most. */
+    if (!m || !n || m > 1024 || n > m || m*n > 65536 || !seq_reals(a, m*n)) return 0;
+    int vectors = op == SEQ_TRIDIAGONAL && arg[1].word;
+    cells = op == SEQ_QR ? m*n + n*n : 2*n + (vectors ? n*n : 0);
+    room = op == SEQ_QR ? m*n + m*m + 2*m : n*n + 3*n + (vectors ? n*n : 0);
+  }
+  double *work = NULL;
+  if (room > SIZE_MAX / sizeof(double)) return 0;
+  if (room && !(work = rt_malloc(f->counts, room*sizeof(double)))) return -1;
+  Header *h = simd_packed(f, cells, 8, wide_lanes);
+  int ok = -1;
+  if (!h) goto done;
+  double *out = (double *)h->fields;
+  if (op == SEQ_MATMUL) {
+    if (!dense_matmul(f->counts, h, 0, a, arg[0], m, k, n)) goto done;
+  } else if (op == SEQ_ROTATE) {
+    const double *x = dense_lanes(a, 0, cells, out), *turn = dense_lanes(arg[2], 0, room, work);
+    if (x != out) memcpy(out, x, cells*sizeof(double));
+    // A block of columns goes through every rotation while it is in L1.
+    enum { COLUMNS = 64 };
+    for (size_t j = 0; j < n; j += COLUMNS) {
+      size_t count = n - j < COLUMNS ? n - j : COLUMNS;
+      for (size_t i = 0; i < arg[1].u.len; ++i) {
+        double *low = out + (size_t)array_item(arg[1], i).word*n + j;
+        dense_rotate(low, low + n, turn[2*i], turn[2*i+1], count);
+      }
+    }
+  } else if (op == SEQ_LU) {
+    const double *x = dense_lanes(a, 0, n*n, out);
+    if (x != out) memcpy(out, x, n*n*sizeof(double));
+    const double *scales = dense_lanes(arg[1], 0, 2*n, work + n);
+    if (!dense_finite(out, n*n) || !dense_lu(out, work, n, scales)) { ok = 0; goto done; }
+  } else if (op == SEQ_SUBSTITUTE) {
+    const double *lu = dense_lanes(a, 0, n*n + n + 1, work + n), *x = dense_lanes(arg[0], 0, cells, out);
+    if (x != out) memcpy(out, x, cells*sizeof(double));
+    dense_substitute(out, lu, work, n);
+  } else {
+    const double *x = dense_lanes(a, 0, m*n, work);
+    if (x != work) memcpy(work, x, m*n*sizeof(double));
+    if (!dense_finite(work, m*n)) { ok = 0; goto done; }
+    if (op == SEQ_QR) dense_qr(out, work, work + m*n, m, n);
+    else dense_tridiagonal(out, work, work + n*n, n, arg[1].word != 0);
+  }
+  ok = 1;
+  int nan = 0;
+  for (size_t i = 0; i < cells; ++i) nan |= out[i] != out[i];
+  if (nan) ok = 0;
+done:
+  free(work);
+  if (ok == 1) simd_array(f, s, h, cells);
+  else if (h) release(f, &(Slot){.owner = h});
   return ok;
 }
 #endif
@@ -1084,16 +1521,38 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
 #if !defined(SHIKI_COMPILER_NUMBERS) && !defined(SHIKI_NO_FFT)
     ok = seq_fft(f, s, a, op);
 #endif
-#ifndef SHIKI_NO_SPLIT
+#if !defined(SHIKI_COMPILER_NUMBERS) && !defined(SHIKI_NO_FFT) && !defined(SHIKI_NO_FFT_AXES)
+  } else if ((op == SEQ_FFT_AXES && s->n == 4) || (op == SEQ_FFT_REAL && s->n == 2)) {
+    ok = seq_fft_axes(f, s, a, f->slots[s->ids[1]], op);
+  } else if (op == SEQ_REAL_PARTS && s->n == 1) {
+    ok = seq_real_parts(f, s, a);
+#endif
+#ifndef SHIKI_NO_DENSE
+  } else if (op >= SEQ_MATMUL && op <= SEQ_SUBSTITUTE) {
+    ok = seq_dense(f, s, a, op);
+#endif
+#ifndef SEQ_NO_SPLIT
   } else if (op == SEQ_SPLIT && s->n == 2 && a.kind == TEXT) {
     Slot sep = f->slots[s->ids[1]];
-    if (sep.kind == TEXT) ok = seq_split(f, s, a, sep);
+    if (sep.kind == TEXT) ok = seq_split(f, s, a, sep, SIZE_MAX, 0);
+  } else if (op == SEQ_SPLITN && s->n == 3 && a.kind == TEXT) {
+    // Zero parts, and the error of a negative count, stay with the prelude.
+    Slot parts = f->slots[s->ids[1]], sep = f->slots[s->ids[2]];
+    if (sep.kind == TEXT && parts.word > 0) ok = seq_split(f, s, a, sep, (size_t)parts.word - 1, 1);
 #endif
-#ifndef SHIKI_NO_REPLACE
+#ifndef SEQ_NO_REPLACE
   } else if (op == SEQ_REPLACE && s->n == 3 && a.kind == TEXT) {
     Slot sep = f->slots[s->ids[1]], to = f->slots[s->ids[2]];
-    if (sep.kind == TEXT && to.kind == TEXT) ok = seq_replace(f, s, a, sep, to);
+    if (sep.kind == TEXT && to.kind == TEXT) ok = seq_replace(f, s, a, sep, to, SIZE_MAX);
+  } else if (op == SEQ_REPLACEN && s->n == 4 && a.kind == TEXT) {
+    Slot sep = f->slots[s->ids[1]], to = f->slots[s->ids[2]], count = f->slots[s->ids[3]];
+    if (sep.kind == TEXT && to.kind == TEXT && count.word >= 0)
+      ok = seq_replace(f, s, a, sep, to, (size_t)count.word);
 #endif
+  } else if (op == SEQ_TEXT_REVERSE && s->n == 1 && a.kind == TEXT) {
+    ok = seq_text_reverse(f, s, a);
+  } else if (op == SEQ_TREE_RANGE && s->n == 4) {
+    ok = seq_tree_range(f, s, a, f->slots[s->ids[1]], f->slots[s->ids[2]], f->slots[s->ids[3]].word != 0);
 #ifndef SHIKI_NO_JOIN
   } else if (op == SEQ_JOIN && s->n == 2) {
     ok = seq_join(f, s, a, f->slots[s->ids[1]]);

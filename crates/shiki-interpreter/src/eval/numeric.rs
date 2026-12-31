@@ -13,7 +13,12 @@ use shiki_syntax::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+#[cfg(test)]
+mod constructs;
 pub(crate) mod core_ir;
+mod number;
+mod seq;
+use number::{Arith, FloatUnary};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Type {
@@ -26,6 +31,15 @@ enum Type {
     /// A whole value of the shape with this index: a record, an enum
     /// variant, an option, a tuple or an array of such values (ADR 0236).
     Val(u32),
+    /// An integer of a fixed width up to 64 bits, by its value in a word.
+    Fixed(Width),
+    /// An F16, BF16 or F32, widened to the bits of an F64.
+    Narrow(shiki_syntax::Dtype),
+    /// A dimensionless complex number, in two consecutive words.
+    Complex,
+    /// A quantity, by the bits of its value: its unit is known when the
+    /// loop is compiled.
+    Quantity(shiki_syntax::Dimension),
 }
 use Type::{Array, EmptyArray, Rows, Scalar, Val};
 
@@ -42,6 +56,9 @@ enum Shape {
     /// A variant of an enum, by the enum's name.
     Enum(String),
     Option(Type),
+    /// The payloads of `Ok` and `Err`. One is `Never` where only the other
+    /// was seen.
+    Result(Type, Type),
     Tuple(Vec<Type>),
     /// An array of values of a value type.
     List(Type),
@@ -61,6 +78,25 @@ enum Slot {
     Word(Kind, u32),
     Packed(Kind, u32),
     Val(u32),
+    Fixed(Width, u32),
+    Narrow(shiki_syntax::Dtype, u32),
+    Complex(u32),
+}
+
+impl Slot {
+    /// The register of an unboxed number.
+    fn number(self) -> Option<Reg> {
+        let (ty, id) = match self {
+            Self::Fixed(w, id) => (Type::Fixed(w), id),
+            Self::Narrow(dt, id) => (Type::Narrow(dt), id),
+            Self::Complex(id) => (Type::Complex, id),
+            _ => return None,
+        };
+        Some(Reg {
+            ty,
+            id: id as usize,
+        })
+    }
 }
 
 /// A step of a place in a value register (ADR 0236).
@@ -96,6 +132,23 @@ struct CallSite {
     ret: Slot,
 }
 
+/// The operands of an `assert` comparison, which its message shows.
+#[derive(Clone)]
+struct Assertion {
+    op: String,
+    left: Slot,
+    right: Slot,
+}
+
+/// An element of a matrix: the kind of its scalars and the places of the
+/// row's index and the column's, which an index out of bounds reports.
+#[derive(Clone, Copy)]
+struct Cell {
+    kind: Kind,
+    row: Span,
+    column: Span,
+}
+
 /// A checked packed range. Direct consumers of a range borrow the words
 /// instead of building a temporary Array and wrapping it in Some.
 #[derive(Clone, Copy)]
@@ -123,6 +176,8 @@ struct Tables {
     tags: Vec<String>,
     calls: Vec<CallSite>,
     ranges: Vec<PackedRange>,
+    asserts: Vec<Assertion>,
+    cells: Vec<Cell>,
     /// Sequence instructions of verified Core IR (ADR 0268).
     seqs: Vec<core_ir::SeqInst>,
 }
@@ -185,6 +240,16 @@ enum Op {
     DivF64(usize, usize, usize),
     RemF64(usize, usize, usize),
     HypotF64(usize, usize, usize),
+    Atan2F64(usize, usize, usize),
+    PowF64(usize, usize, usize),
+    /// An F64 to an Int power.
+    PowiF64(usize, usize, usize),
+    MulAddF64(u32, u32, u32, u32),
+    /// `x.clamp(low, high)` of F64s: traps when the bounds are out of order
+    /// or NaN.
+    ClampF64(u32, u32, u32, u32, Span),
+    /// An F64 method of the receiver alone (#1159).
+    FloatUn(FloatUnary, usize, usize),
     MinF64(usize, usize, usize),
     MaxF64(usize, usize, usize),
     LtF64(usize, usize, usize),
@@ -206,6 +271,38 @@ enum Op {
     RoundF64(usize, usize),
     TruncF64(usize, usize),
     IsFiniteF64(usize, usize),
+    // Numbers outside the packed kinds (#1159), see `number`.
+    FixedBin(Arith, Width, u32, u32, u32, Span),
+    /// `-x` when true, otherwise `~x`.
+    FixedUn(bool, Width, u32, u32, Span),
+    LtU64(usize, usize, usize),
+    LeU64(usize, usize, usize),
+    MinU64(usize, usize, usize),
+    U64ToF64(usize, usize),
+    /// A checked integer conversion, where no width is Int.
+    Convert(Option<Width>, Option<Width>, u32, u32, Span),
+    NarrowBin(Arith, shiki_syntax::Dtype, u32, u32, u32),
+    /// An F64 rounded to a narrow float.
+    RoundTo(shiki_syntax::Dtype, usize, usize),
+    ComplexBin(Arith, u32, u32, u32),
+    /// A complex number divided by an F64 when true, otherwise multiplied.
+    ComplexScale(bool, u32, u32, u32),
+    /// Whether an integer range is empty, and its last position otherwise:
+    /// `RangeLast(empty, last, low, high, inclusive)` (`seq`).
+    RangeLast(u32, u32, u32, u32, bool),
+    /// The last position of a sequence after `step_by(k)`, which traps
+    /// unless `k` is positive: `StepBy(last, before, k)`.
+    StepBy(u32, u32, u32, Span),
+    /// `TryLoad(found, d, xs, i)`: `d = xs[i]` where `xs.get(i)` is `Some`.
+    TryLoad(usize, usize, usize, usize),
+    /// Traps with the message of `assert`, showing both operands of a
+    /// comparison.
+    AssertFail(Option<u32>, Span),
+    /// Traps as `enumerate` does when it runs out of indices (`seq`).
+    IndexOverflow(Span),
+    /// Element `w[j]` of row `w[i]` of an array of packed rows.
+    LoadCell(u32, u32, u32, u32, u32),
+    StoreCell(u32, u32, u32, u32, u32),
     Branch(usize, bool, usize),
     Jump(usize, Span),
     /// `return` from the function around the loop nest: the evaluator
@@ -464,6 +561,9 @@ fn get(w: &[u64], a: &mut [Option<Arc<Packed>>], v: &mut [Value], s: Slot, take:
         },
         Slot::Val(i) if take => std::mem::replace(&mut v[i as usize], UNIT),
         Slot::Val(i) => v[i as usize].clone(),
+        Slot::Fixed(..) | Slot::Narrow(..) | Slot::Complex(_) => {
+            number::number_value(s.number().unwrap(), w)
+        }
     }
 }
 
@@ -474,6 +574,10 @@ fn put(w: &mut [u64], a: &mut [Option<Arc<Packed>>], v: &mut [Value], d: Slot, v
         Slot::Word(_, i) => w[i as usize] = Kind::scalar(&value).expect("typed scalar").1,
         Slot::Packed(k, i) => a[i as usize] = Some(packed(value, k)),
         Slot::Val(i) => v[i as usize] = value,
+        Slot::Fixed(..) | Slot::Narrow(..) | Slot::Complex(_) => {
+            let typed = number::load_number(&value, d.number().unwrap(), w);
+            assert!(typed, "typed number");
+        }
     }
 }
 
@@ -678,6 +782,37 @@ fn packed_range(
         },
     }
     Ok(None)
+}
+
+/// Element `j` of row `i` of an array of rows, read without sharing the row.
+#[inline]
+fn cell_load(matrix: &Value, i: i64, j: i64, cell: &Cell) -> Fallible<u64> {
+    if let Value::Array(Buffer::Values(rows), _) = matrix
+        && let Value::Array(Buffer::Packed(xs), _) = &rows[offset(i, rows.len(), cell.row)?]
+    {
+        return Ok(xs.data[offset(j, xs.data.len(), cell.column)?]);
+    }
+    // An empty or compact row.
+    let item = matrix.at(i, cell.row)?.at(j, cell.column)?;
+    Ok(Kind::scalar(&item).expect("typed scalar").1)
+}
+
+/// Replace an element that `cell_load` found. The matrix and the row are
+/// copied only where they are shared, and keep their depth.
+#[inline]
+fn cell_store(matrix: &mut Value, i: i64, j: i64, word: u64, cell: &Cell) -> Fallible<()> {
+    let Value::Array(Buffer::Values(rows), _) = matrix else {
+        unreachable!("typed matrix")
+    };
+    let i = offset(i, rows.len(), cell.row)?;
+    match &mut Arc::make_mut(rows)[i] {
+        Value::Array(Buffer::Packed(xs), _) => {
+            let j = offset(j, xs.data.len(), cell.column)?;
+            Packed::write(xs, j, word);
+            Ok(())
+        }
+        row => row.replace_item(j, cell.kind.value(word), cell.column),
+    }
 }
 
 /// The instructions on value registers, out of line so that the loop over
@@ -933,6 +1068,21 @@ fn value_op(
             });
         }
         CoreSeq(k) => core_ir::seq(&t.seqs[k as usize], w, a, v)?,
+        AssertFail(comparison, span) => {
+            let message = match comparison {
+                None => "assertion failed".into(),
+                Some(k) => {
+                    let Assertion { op, left, right } = &t.asserts[k as usize];
+                    let left = get(w, a, v, *left, false);
+                    let right = get(w, a, v, *right, false);
+                    crate::value::assertion_failed(op, &left, &right)
+                }
+            };
+            return Err(Diagnostic::new("SHK-R003", span, message));
+        }
+        IndexOverflow(span) => {
+            return Err(Diagnostic::new("SHK-R001", span, "enumeration overflow"));
+        }
         _ => unreachable!("value instruction"),
     }
     Ok(())
@@ -1014,7 +1164,7 @@ fn execute_with_host(
             | CheckItem(..) | Field(..) | SetField(..) | CheckPlace(..) | ReadPlace(..)
             | WritePlace(..) | PushPlace(..) | Make(..) | TagIs(..) | Payload(..) | EqV(..)
             | StrAdd(..) | StrGetUnwrap(..) | CharToStr(..) | StrLen(..) | CoreSeq(..)
-            | CoreXid(..) => value_op(op, w, a, v, t)?,
+            | CoreXid(..) | AssertFail(..) | IndexOverflow(..) => value_op(op, w, a, v, t)?,
             StrNextChar(c_reg, off_reg, s_reg, exit) => {
                 let Value::Lit(Literal::String(ref text)) = v[s_reg as usize] else {
                     unreachable!("typed String")
@@ -1212,6 +1362,18 @@ fn execute_with_host(
                 };
             }
             HypotF64(d, x, y) => w[d] = crate::fmath::hypot(f(w[x]), f(w[y])).to_bits(),
+            Atan2F64(d, x, y) => w[d] = crate::fmath::atan2(f(w[x]), f(w[y])).to_bits(),
+            PowF64(d, x, y) => w[d] = crate::fmath::pow(f(w[x]), f(w[y])).to_bits(),
+            PowiF64(d, x, n) => w[d] = crate::basics::powi(f(w[x]), w[n] as i64).to_bits(),
+            MulAddF64(d, x, y, z) => {
+                let [x, y, z] = [x, y, z].map(|r| f(w[r as usize]));
+                w[d as usize] = crate::fmath::fma(x, y, z).to_bits();
+            }
+            ClampF64(d, x, low, high, span) => {
+                let [x, low, high] = [x, low, high].map(|r| f(w[r as usize]));
+                w[d as usize] = number::clamp(x, low, high, span)?.to_bits();
+            }
+            FloatUn(m, d, x) => w[d] = m.apply(f(w[x])).to_bits(),
             MinF64(d, x, y) => {
                 let (a, b) = (f(w[x]), f(w[y]));
                 w[d] = (if a.is_nan() || b < a { b } else { a }).to_bits();
@@ -1239,6 +1401,77 @@ fn execute_with_host(
             RoundF64(d, x) => w[d] = f(w[x]).round().to_bits(),
             TruncF64(d, x) => w[d] = f(w[x]).trunc().to_bits(),
             IsFiniteF64(d, x) => w[d] = u64::from(f(w[x]).is_finite()),
+            FixedBin(m, width, d, x, y, span) => {
+                w[d as usize] = number::fixed_binary(m, width, w[x as usize], w[y as usize], span)?;
+            }
+            FixedUn(negate, width, d, x, span) => {
+                w[d as usize] = number::fixed_unary(negate, width, w[x as usize], span)?;
+            }
+            LtU64(d, x, y) => w[d] = u64::from(w[x] < w[y]),
+            LeU64(d, x, y) => w[d] = u64::from(w[x] <= w[y]),
+            MinU64(d, x, y) => w[d] = w[x].min(w[y]),
+            U64ToF64(d, x) => w[d] = (w[x] as f64).to_bits(),
+            Convert(from, to, d, x, span) => {
+                w[d as usize] = number::convert(from, to, w[x as usize], span)?;
+            }
+            NarrowBin(m, dt, d, x, y) => {
+                w[d as usize] = number::narrow_binary(m, dt, f(w[x as usize]), f(w[y as usize]));
+            }
+            RoundTo(dt, d, x) => w[d] = dt.round(f(w[x])).to_bits(),
+            ComplexBin(m, d, x, y) => {
+                let pair = |r: u32| [w[r as usize], w[r as usize + 1]];
+                let [re, im] = number::complex_binary(m, pair(x), pair(y));
+                w[d as usize] = re;
+                w[d as usize + 1] = im;
+            }
+            ComplexScale(divide, d, x, k) => {
+                let k = f(w[k as usize]);
+                for part in 0..2 {
+                    let x = f(w[x as usize + part]);
+                    let r = if divide { x / k } else { x * k };
+                    w[d as usize + part] = r.to_bits();
+                }
+            }
+            RangeLast(empty, last, low, high, inclusive) => {
+                let (low, high) = (w[low as usize] as i64, w[high as usize] as i64);
+                let some = low < high || inclusive && low == high;
+                w[empty as usize] = u64::from(!some);
+                // The distance fits a word even from Int.MIN to Int.MAX.
+                w[last as usize] = if some {
+                    high.wrapping_sub(low).wrapping_sub(i64::from(!inclusive)) as u64
+                } else {
+                    0
+                };
+            }
+            StepBy(last, before, k, span) => {
+                let step = w[k as usize] as i64;
+                if step <= 0 {
+                    return Err(Diagnostic::new("SHK-R007", span, "invalid step_by count"));
+                }
+                w[last as usize] = w[before as usize] / step as u64;
+            }
+            TryLoad(found, d, s, i) => {
+                let xs = &a[s].as_ref().unwrap().data;
+                let item = usize::try_from(w[i] as i64).ok().and_then(|i| xs.get(i));
+                w[found] = u64::from(item.is_some());
+                if let Some(word) = item {
+                    w[d] = *word;
+                }
+            }
+            LoadCell(d, s, i, j, k) => {
+                let (i, j) = (w[i as usize] as i64, w[j as usize] as i64);
+                w[d as usize] = cell_load(&v[s as usize], i, j, &t.cells[k as usize])?;
+            }
+            StoreCell(s, i, j, x, k) => {
+                let (i, j) = (w[i as usize] as i64, w[j as usize] as i64);
+                cell_store(
+                    &mut v[s as usize],
+                    i,
+                    j,
+                    w[x as usize],
+                    &t.cells[k as usize],
+                )?;
+            }
             Branch(i, b, target) if (w[i] != 0) == b => *pc = target,
             Branch(..) => {}
             Jump(target, span) => {
@@ -1377,6 +1610,11 @@ pub(super) struct Template {
     init_vals: Vec<Value>,
     shapes: Vec<Shape>,
     tables: Tables,
+    /// The calls a profile counts: each function inlined, by its name and
+    /// the word that counts its returns (#1160).
+    counts: Vec<(Name, usize)>,
+    /// Inlined bodies, to name the functions a trap passed through.
+    inline_frames: Vec<InlineFrame>,
 }
 
 /// Whether `value` has the register type `ty`: a capture is checked on
@@ -1390,6 +1628,9 @@ fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
             _ => false,
         },
         EmptyArray | Rows(_) => false,
+        Type::Fixed(_) | Type::Narrow(_) | Type::Complex | Type::Quantity(_) => {
+            number::number_type(value) == Some(ty)
+        }
         Val(id) => match (&shapes[id as usize], value) {
             (Shape::Str, Value::Lit(Literal::String(_))) => true,
             (Shape::StringMap(_), Value::Map(..)) => true,
@@ -1406,6 +1647,15 @@ fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
                     _ => false,
                 }
             }
+            (Shape::Result(ok, err), Value::Variant(tag, items, _))
+                if globals.variant_owner(tag.as_str()).is_none() =>
+            {
+                match (tag.as_str(), &items[..]) {
+                    ("Ok", [item]) => fits(item, *ok, shapes, globals),
+                    ("Err", [item]) => fits(item, *err, shapes, globals),
+                    _ => false,
+                }
+            }
             (Shape::Tuple(ts), Value::Variant(tag, items, _)) => {
                 tag.as_str() == shiki_syntax::TUPLE
                     && items.len() == ts.len()
@@ -1417,11 +1667,20 @@ fn fits(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
             (Shape::List(t), Value::Array(Buffer::Values(vs), _)) => {
                 elements_fit(vs, *t, shapes, globals)
             }
+            (Shape::List(t), Value::Array(Buffer::Dense(xs), _)) => *t == lane_type(&xs.lanes),
             (Shape::List(t), Value::Array(Buffer::Nullable(n), _)) => {
                 items_fit((0..n.len()).map(|i| n.item(i)), *t, shapes, globals)
             }
             _ => false,
         },
+    }
+}
+
+/// The register type of the elements of a dense array.
+fn lane_type(lanes: &crate::array::Lanes) -> Type {
+    match lanes {
+        crate::array::Lanes::F32(_) => Type::Narrow(shiki_syntax::Dtype::F32),
+        crate::array::Lanes::Complex(_) => Type::Complex,
     }
 }
 
@@ -1472,7 +1731,11 @@ fn pins(value: &Value, ty: Type, shapes: &[Shape], globals: &Globals) -> bool {
                 && !globals.may_be_object("Array")
                 && !scalar_object(k, globals)
         }
-        EmptyArray | Rows(_) => false,
+        EmptyArray | Rows(_) | Type::Complex | Type::Quantity(_) => false,
+        Type::Fixed(_) => !scalar_object(Int, globals),
+        Type::Narrow(_) => !shiki_syntax::Dtype::ALL
+            .iter()
+            .any(|dt| globals.may_be_object(&format!("{dt:?}"))),
         Val(id) => match (&shapes[id as usize], value) {
             (Shape::Str, _) => !globals.may_be_object("String"),
             (Shape::Record(name) | Shape::Enum(name), _) => !globals.may_be_object(name),
@@ -1560,6 +1823,41 @@ struct LoopCtx {
     continues: Vec<usize>,
 }
 
+/// The result of an inlined function that `?` or `unwrap_or` takes apart at
+/// once, so that no option or result is built where the function succeeds.
+#[derive(Clone, Copy)]
+struct Parts {
+    /// Whether the result is `Some` or `Ok`.
+    success: Reg,
+    /// The value in it.
+    payload: Reg,
+    /// The `None` or `Err` otherwise.
+    failure: Reg,
+}
+
+/// What the arms of a `match` leave.
+enum Yield<'r> {
+    Nothing,
+    /// Their value, in a register of the type of the first.
+    Value(&'r mut Option<Reg>),
+    Parts(Parts),
+}
+
+/// What the call of an inlined function yields.
+enum Inlined {
+    Value(Reg),
+    Parts(Parts),
+}
+
+impl Inlined {
+    fn value(self) -> Reg {
+        match self {
+            Self::Value(r) => r,
+            Self::Parts(_) => unreachable!("a result asked for whole"),
+        }
+    }
+}
+
 /// An inlined body: its parameters and lets are the locals from `barrier`.
 /// In a closure every other name is one of its captures; a named function
 /// has none (ADR 0224).
@@ -1576,6 +1874,8 @@ struct Inline<'e> {
     snapshots: usize,
     /// The address of the named function, to refuse recursion.
     function: Option<usize>,
+    /// Where the body leaves its result taken apart, instead of `result`.
+    parts: Option<Parts>,
 }
 
 /// The body that a call inlines.
@@ -1609,8 +1909,11 @@ struct Compiler<'e> {
     constant_arrays: &'e std::collections::HashSet<Span>,
     constants: &'e mut crate::types::SpanMap<Value>,
     /// Whether calls of named functions may be inlined: not while a
-    /// profile counts calls or a notebook replaces functions.
+    /// notebook replaces functions.
     functions: bool,
+    /// Whether a profile counts the calls of inlined functions (#1160).
+    count_calls: bool,
+    counts: Vec<(Name, usize)>,
     profile_loops: bool,
     locals: Vec<(&'e str, Reg)>,
     captures: Vec<(Source, Reg)>,
@@ -1636,7 +1939,8 @@ struct Compiler<'e> {
     /// nothing else, so that it can be moved instead of copied, keyed by
     /// `(is_val, id)`.
     temps: Vec<(bool, usize)>,
-    /// Records captured whole rather than by their fields.
+    /// Records captured whole rather than by their fields, and matrices
+    /// captured as values because the loop writes their elements.
     whole: Vec<String>,
     /// When compiling a top-level function as a `FnTemplate`, its pointer,
     /// parameter types, and return type so self-recursive calls emit `Op::CallSelf` (#268).
@@ -1702,6 +2006,7 @@ fn execute_loop(
     arrays: &mut [Option<Arc<Packed>>],
     rows: &[Option<RowsReg>],
     vals: &mut [Value],
+    pc: &mut usize,
     options: &mut Options,
 ) -> Fallible<Option<usize>> {
     #[cfg(not(target_family = "wasm"))]
@@ -1724,7 +2029,7 @@ fn execute_loop(
         };
         let result = execute_with_host(
             &tmpl.code,
-            &mut 0,
+            pc,
             words,
             arrays,
             rows,
@@ -1743,15 +2048,20 @@ fn execute_loop(
             _ => unreachable!("loop template"),
         };
     }
-    execute_ops(
+    match execute_ops_from(
         &tmpl.code,
+        pc,
         words,
         arrays,
         rows,
         vals,
         &tmpl.tables,
         options.poll,
-    )
+    )? {
+        StepExit::Done => Ok(None),
+        StepExit::Return(site) => Ok(Some(site)),
+        _ => unreachable!("loop template"),
+    }
 }
 
 fn execute_template(
@@ -1790,7 +2100,7 @@ fn execute_template(
     let mut vals = tmpl.init_vals.clone();
     let mut moved: Vec<(usize, &str, Reg)> = Vec::with_capacity(tmpl.captures.len());
     // Writable columns and record fields, with a scalar's value on entry.
-    let mut columns: Vec<(usize, &str, &str, Reg, u64)> = vec![];
+    let mut columns: Vec<(usize, &str, &str, Reg, [u64; 2])> = vec![];
     for (source, reg) in &tmpl.captures {
         let (value, writable) = match source {
             Source::Column(name, shared, field) => {
@@ -1804,13 +2114,16 @@ fn execute_template(
                 // only read.
                 let record = matches!(owner, Value::Record(..));
                 if !matches!(value, Value::Array(Buffer::Packed(_), 1))
-                    && !(record && matches!(reg.ty, Scalar(_) | Rows(_) | Val(_)))
+                    && !(record && (reg.ty.is_word() || matches!(reg.ty, Rows(_) | Val(_))))
                 {
                     return None;
                 }
                 if !*shared && !matches!(reg.ty, Rows(_)) {
-                    let word = Kind::scalar(value).map_or(0, |(_, w)| w);
-                    columns.push((scope, name.as_str(), field.as_str(), *reg, word));
+                    let words = match Kind::scalar(value) {
+                        Some((_, w)) => [w, 0],
+                        None => number::number_words(value, reg.ty).unwrap_or_default(),
+                    };
+                    columns.push((scope, name.as_str(), field.as_str(), *reg, words));
                 }
                 (value, !*shared)
             }
@@ -1844,6 +2157,12 @@ fn execute_template(
             // A writable value is moved in below, an immutable one shared.
             if !writable {
                 vals[reg.id] = value.clone();
+            }
+            continue;
+        }
+        if reg.ty.is_number() {
+            if !number::load_number(value, *reg, &mut words) {
+                return None;
             }
             continue;
         }
@@ -1909,7 +2228,26 @@ fn execute_template(
             _ => {}
         }
     }
-    let result = execute_loop(tmpl, &mut words, &mut arrays, &rows, &mut vals, options);
+    let mut pc = 0;
+    let result = execute_loop(
+        tmpl,
+        &mut words,
+        &mut arrays,
+        &rows,
+        &mut vals,
+        &mut pc,
+        options,
+    );
+    if result.is_err() {
+        push_inline_frames(&tmpl.inline_frames, pc.saturating_sub(1), options.frames);
+    }
+    if let Some(counted) = &mut options.counted {
+        for (name, word) in &tmpl.counts {
+            if words[*word] != 0 {
+                counted.push((name.clone(), words[*word]));
+            }
+        }
+    }
     // The locals a `return` sees, before the arrays go back to their bindings.
     let result = result.map(|exit| match exit {
         None => Outcome::Done,
@@ -1934,6 +2272,7 @@ fn execute_template(
                         },
                         Val(_) => vals[reg.id].clone(),
                         EmptyArray | Rows(_) => unreachable!("checked local register"),
+                        _ => number::number_value(*reg, &words),
                     };
                     (name.clone(), value)
                 })
@@ -1941,7 +2280,7 @@ fn execute_template(
             Outcome::Return(span, locals)
         }
     });
-    for (scope, name, field, reg, word) in columns {
+    for (scope, name, field, reg, before) in columns {
         match reg.ty {
             Array(_) => {
                 *column_slot(env, scope, name, field) = match arrays[reg.id].take() {
@@ -1953,8 +2292,14 @@ fn execute_template(
                 *column_slot(env, scope, name, field) = std::mem::replace(&mut vals[reg.id], UNIT);
             }
             // A field the loop did not change keeps its record unshared.
-            Scalar(k) if words[reg.id] != word => {
+            Scalar(k) if words[reg.id] != before[0] => {
                 *column_slot(env, scope, name, field) = k.value(words[reg.id]);
+            }
+            ty if ty.is_number()
+                && (words[reg.id] != before[0]
+                    || ty == Type::Complex && words[reg.id + 1] != before[1]) =>
+            {
+                *column_slot(env, scope, name, field) = number::number_value(reg, &words);
             }
             _ => {}
         }
@@ -1974,6 +2319,7 @@ fn execute_template(
                 EmptyArray | Rows(_) => {}
                 Scalar(k) => *slot = k.value(words[reg.id]),
                 Val(_) => *slot = std::mem::replace(&mut vals[reg.id], UNIT),
+                _ => *slot = number::number_value(reg, &words),
             }
         }
     }
@@ -1988,7 +2334,15 @@ pub(super) struct Options<'p> {
     pub loops: Option<&'p mut super::loop_profile::Recorder>,
     pub poll: Poll<'p>,
     pub types: &'p crate::types::SpanMap<crate::Ty>,
+    /// Under a profile, the calls that inlined functions returned from.
+    pub counted: Option<&'p mut Vec<(Name, u64)>>,
+    /// The inlined calls a trap happened in, outermost first.
+    pub frames: &'p mut Vec<(String, Span)>,
 }
+
+/// How many captures may turn out to need another form: each is found by
+/// a compilation of its own.
+const WHOLE_RETRIES: usize = 8;
 
 pub(super) fn run(
     expr: &Expr,
@@ -2026,12 +2380,15 @@ pub(super) fn run(
     #[cfg(test)]
     tests::COMPILES.with(|c| c.set(c.get() + 1));
     let mut attempt = compile(expr, env, globals, constants, &options, vec![]);
-    // A record read whole and also by its fields is captured whole.
-    if let Err(failure) = &mut attempt
+    // A record read whole and also by its fields is captured whole, and so
+    // is a matrix whose elements are written.
+    let mut whole = vec![];
+    while let Err(failure) = &mut attempt
         && !failure.conflicts.is_empty()
+        && whole.len() < WHOLE_RETRIES
     {
-        let whole = std::mem::take(&mut failure.conflicts);
-        attempt = compile(expr, env, globals, constants, &options, whole);
+        whole.append(&mut failure.conflicts);
+        attempt = compile(expr, env, globals, constants, &options, whole.clone());
     }
     let tmpl = match attempt {
         Ok(tmpl) => tmpl,
@@ -2104,6 +2461,8 @@ fn compile(
         constant_arrays: &globals.constant_arrays,
         constants,
         functions: options.functions,
+        count_calls: options.counted.is_some(),
+        counts: vec![],
         #[cfg(not(target_family = "wasm"))]
         profile_loops: options.loops.is_some(),
         #[cfg(target_family = "wasm")]
@@ -2147,6 +2506,8 @@ fn compile(
         frame,
         shapes,
         tables,
+        counts,
+        inline_frames,
         ..
     } = compiler;
     Ok(Template {
@@ -2162,6 +2523,8 @@ fn compile(
         init_vals: frame.vals,
         shapes,
         tables,
+        counts,
+        inline_frames,
     })
 }
 
@@ -2234,9 +2597,13 @@ impl<'e> Compiler<'e> {
                 self.frame.arrays.push(None);
                 self.frame.arrays.len() - 1
             }
-            Scalar(_) => {
+            Scalar(_) | Type::Fixed(_) | Type::Narrow(_) | Type::Quantity(_) => {
                 self.frame.words.push(0);
                 self.frame.words.len() - 1
+            }
+            Type::Complex => {
+                self.frame.words.extend([0, 0]);
+                self.frame.words.len() - 2
             }
             Rows(k) => {
                 self.frame.rows.push(k);
@@ -2270,7 +2637,22 @@ impl<'e> Compiler<'e> {
     }
     /// The type that holds values of both types: `None` is an option of
     /// any payload.
-    fn join(&self, a: Type, b: Type) -> Option<Type> {
+    fn join(&mut self, a: Type, b: Type) -> Option<Type> {
+        if a != b
+            && let (Val(x), Val(y)) = (a, b)
+            && let (&Shape::Result(ok, err), &Shape::Result(other_ok, other_err)) =
+                (&self.shapes[x as usize], &self.shapes[y as usize])
+        {
+            // Each side may have seen only one of the payloads.
+            let part = |s: Type, t: Type| match (s, t) {
+                (s, t) if s == t => Some(s),
+                (s, Val(NEVER)) => Some(s),
+                (Val(NEVER), t) => Some(t),
+                _ => None,
+            };
+            let joined = Shape::Result(part(ok, other_ok)?, part(err, other_err)?);
+            return Some(self.shape(joined));
+        }
         let none =
             |t: Type| matches!(t, Val(id) if self.shapes[id as usize] == Shape::Option(Val(NEVER)));
         if a == b || (none(b) && self.is_option(a)) {
@@ -2286,6 +2668,11 @@ impl<'e> Compiler<'e> {
             Scalar(k) => Slot::Word(k, r.id as u32),
             Array(k) => Slot::Packed(k, r.id as u32),
             Val(_) => Slot::Val(r.id as u32),
+            Type::Fixed(w) => Slot::Fixed(w, r.id as u32),
+            Type::Narrow(dt) => Slot::Narrow(dt, r.id as u32),
+            Type::Complex => Slot::Complex(r.id as u32),
+            // Its unit does not fit an instruction.
+            Type::Quantity(_) => return None,
             EmptyArray | Rows(_) => return self.type_reject(),
         })
     }
@@ -2357,11 +2744,19 @@ impl<'e> Compiler<'e> {
             Ty::Bool => Scalar(Bool),
             Ty::Char => Scalar(Kind::Char),
             Ty::String => self.shape(Shape::Str),
+            Ty::Fixed(w) => number::fixed_type(*w)?,
+            Ty::Narrow(dt) => Type::Narrow(*dt),
+            Ty::Numeric(spec) => number::numeric_type(spec)?,
             Ty::Array(inner) => match self.ty_type(inner)? {
                 Scalar(k) => Array(k),
-                t @ Val(_) => self.shape(Shape::List(t)),
-                _ => return None,
+                Type::Quantity(_) | EmptyArray | Rows(_) => return None,
+                t => self.shape(Shape::List(t)),
             },
+            Ty::Result(ok, err) => {
+                let ok = self.ty_type(ok)?;
+                let err = self.ty_type(err)?;
+                self.shape(Shape::Result(ok, err))
+            }
             Ty::Option(inner) => {
                 let t = self.ty_type(inner)?;
                 self.shape(Shape::Option(t))
@@ -2384,11 +2779,12 @@ impl<'e> Compiler<'e> {
     }
     /// The register type of a value the loop finds in the environment.
     fn type_of(&mut self, value: &Value) -> Option<Type> {
-        if let Some(ty) = kind_of(value) {
+        if let Some(ty) = kind_of(value).or_else(|| number::number_type(value)) {
             return Some(ty);
         }
         let globals = self.globals;
         Some(match value {
+            Value::Array(Buffer::Dense(xs), _) => self.shape(Shape::List(lane_type(&xs.lanes))),
             Value::Lit(Literal::String(_)) => self.shape(Shape::Str),
             Value::Record(tag, ..) if globals.records.contains_key(tag.as_str()) => {
                 self.shape(Shape::Record(tag.as_str().to_owned()))
@@ -2405,12 +2801,21 @@ impl<'e> Compiler<'e> {
                 } else if tag.as_str() == "Some" && items.len() == 1 {
                     let t = self.part_type(&items[0])?;
                     self.shape(Shape::Option(t))
+                } else if matches!(tag.as_str(), "Ok" | "Err") && items.len() == 1 {
+                    let t = self.part_type(&items[0])?;
+                    self.shape(if tag.as_str() == "Ok" {
+                        Shape::Result(t, Val(NEVER))
+                    } else {
+                        Shape::Result(Val(NEVER), t)
+                    })
                 } else {
                     return None;
                 }
             }
             Value::Array(Buffer::Values(vs), _) => match self.part_type(vs.first()?)? {
-                t @ Val(_) if elements_fit(vs, t, &self.shapes, globals) => {
+                t if (matches!(t, Val(_)) || t.is_number())
+                    && elements_fit(vs, t, &self.shapes, globals) =>
+                {
                     self.shape(Shape::List(t))
                 }
                 _ => return None,
@@ -2430,8 +2835,9 @@ impl<'e> Compiler<'e> {
     }
     fn part_type(&mut self, value: &Value) -> Option<Type> {
         match self.type_of(value)? {
-            t @ (Scalar(_) | Array(_) | Val(_)) => Some(t),
-            _ => None,
+            // A quantity in a value has no slot (`slot`).
+            EmptyArray | Rows(_) | Type::Quantity(_) => None,
+            t => Some(t),
         }
     }
     /// The type of field `field` of records of the struct `record`.
@@ -2538,8 +2944,19 @@ impl<'e> Compiler<'e> {
             }
             let item = self.ty_type(v)?;
             self.shape(Shape::StringMap(item))
-        } else if let Some(ty) = self.type_of(value) {
+        } else if let Some(ty) = self.declared(value, name) {
             ty
+        } else if let Some(ty) = self.type_of(value) {
+            match ty {
+                Rows(k) if self.whole.iter().any(|n| n == text) => {
+                    let ty = self.shape(Shape::List(Array(k)));
+                    if !fits(value, ty, &self.shapes, self.globals) {
+                        return self.type_reject();
+                    }
+                    ty
+                }
+                ty => ty,
+            }
         } else {
             return self.type_reject();
         };
@@ -2548,11 +2965,28 @@ impl<'e> Compiler<'e> {
             _ => self.reg(ty),
         };
         // An immutable array or value is shared and must never be written.
-        if shared && !matches!(ty, Scalar(_)) {
+        if shared && !ty.is_word() {
             self.borrow(reg);
         }
         self.captures.push((source, reg));
         Some(reg)
+    }
+    /// The type of the variable `name` where its value, an option or a
+    /// result, shows only a part of it: `None` no payload, and `Ok` and
+    /// `Err` not that of the other.
+    fn declared(&mut self, value: &Value, name: &Name) -> Option<Type> {
+        let Value::Variant(tag, ..) = value else {
+            return None;
+        };
+        if !matches!(tag.as_str(), "None" | "Ok" | "Err") {
+            return None;
+        }
+        let ty = self.types?.get(&name.span)?;
+        if !matches!(ty, crate::Ty::Option(_) | crate::Ty::Result(..)) {
+            return None;
+        }
+        let ty = self.ty_type(ty)?;
+        fits(value, ty, &self.shapes, self.globals).then_some(ty)
     }
     /// The read-only register of a use of an array const (ADR 0168). The
     /// array is built here on first use, as the evaluator would build it,
@@ -2622,7 +3056,12 @@ impl<'e> Compiler<'e> {
                 Some(ty @ (Scalar(_) | Rows(_))) => ty,
                 // A record, variant or array of them (ADR 0236).
                 _ => match self.field_type(owner_tag(owner), &field.text) {
-                    Some(ty @ Val(_)) if fits(value, ty, &self.shapes, self.globals) => ty,
+                    Some(ty)
+                        if (matches!(ty, Val(_)) || ty.is_number())
+                            && fits(value, ty, &self.shapes, self.globals) =>
+                    {
+                        ty
+                    }
                     Some(Val(_)) => return self.type_reject(),
                     _ if may_compile(value) => return self.type_reject(),
                     // A field of another type never compiles.
@@ -2632,7 +3071,7 @@ impl<'e> Compiler<'e> {
             _ => return self.type_reject(),
         };
         let reg = self.reg(ty);
-        if shared && !matches!(ty, Scalar(_)) {
+        if shared && !ty.is_word() {
             self.borrow(reg);
         }
         self.captures.push((source, reg));
@@ -2649,13 +3088,13 @@ impl<'e> Compiler<'e> {
             return None;
         }
         let r = self.column(base, field)?;
-        matches!(r.ty, Scalar(_)).then_some(r)
+        r.ty.is_word().then_some(r)
     }
     fn writable(&mut self, r: Reg) -> Option<()> {
         if matches!(r.ty, Rows(_)) {
             return None;
         }
-        if !matches!(r.ty, Scalar(_)) && self.is_borrowed(r) {
+        if !r.ty.is_word() && self.is_borrowed(r) {
             return self.type_reject();
         }
         Some(())
@@ -2755,7 +3194,13 @@ impl<'e> Compiler<'e> {
     }
     /// Inline a call. Arguments are evaluated in order in the caller's
     /// scope; the body sees only its parameters and a closure's captures.
-    fn inline(&mut self, name: &'e Name, args: &'e [Expr], call: Span) -> Option<Reg> {
+    fn inline(
+        &mut self,
+        name: &'e Name,
+        args: &'e [Expr],
+        call: Span,
+        apart: bool,
+    ) -> Option<Inlined> {
         let callee = self.callee(name)?;
         // Plain variable arguments are read after the others where the
         // analysis assumed so and one of them moves, as the evaluator reads
@@ -2802,20 +3247,36 @@ impl<'e> Compiler<'e> {
                 ret: ret_slot,
             });
             self.emit(Op::CallSelf(idx, call));
-            return Some(ret);
+            return Some(Inlined::Value(ret));
         }
         let frame_info = match &callee {
             Callee::Closure(..) => ("<closure>".to_owned(), call),
             Callee::Function(_, sig) => (crate::types::display_name(&sig.function.name.text), call),
         };
-        self.inline_body(callee, regs, Some(frame_info))
+        self.inline_body(callee, regs, Some(frame_info), apart)
+    }
+    /// Count a return from an inlined function for a profile (#1160).
+    fn count_call(&mut self, name: &Name) {
+        if !self.count_calls {
+            return;
+        }
+        let counter = match self.counts.iter().find(|(n, _)| n.span == name.span) {
+            Some((_, word)) => *word,
+            None => {
+                let word = self.reg(Scalar(Int)).id;
+                self.counts.push((name.clone(), word));
+                word
+            }
+        };
+        self.emit(Op::IncI64(counter));
     }
     fn inline_body(
         &mut self,
         callee: Callee<'e>,
         regs: Vec<Reg>,
         call_frame: Option<(String, Span)>,
-    ) -> Option<Reg> {
+        apart: bool,
+    ) -> Option<Inlined> {
         let (params, body, sig): (Vec<&'e str>, &'e Expr, _) = match &callee {
             Callee::Closure(_, c, _) => (
                 c.params.iter().map(|(p, _)| p.text.as_str()).collect(),
@@ -2884,8 +3345,10 @@ impl<'e> Compiler<'e> {
         }
         // A declared value result has its register from the start, so that
         // a `return None` has the type of the option.
-        let result = match sig.and_then(|s| self.ty_type(&s.result)) {
-            Some(ty @ Val(_)) => Some(self.fresh(ty)),
+        let declared = sig.and_then(|s| self.ty_type(&s.result));
+        let parts = declared.filter(|_| apart).and_then(|ty| self.parts(ty));
+        let result = match declared {
+            Some(ty @ Val(_)) if parts.is_none() => Some(self.fresh(ty)),
             _ => None,
         };
         self.inlines.push(Inline {
@@ -2897,11 +3360,16 @@ impl<'e> Compiler<'e> {
             returns: vec![],
             snapshots: self.snapshots.len(),
             function,
+            parts,
         });
         let frame_start = self.pc();
         self.calls = self.calls.max(self.inlines.len());
         let loops = std::mem::take(&mut self.loops);
-        let value = self.value(body);
+        let value = match parts {
+            // Any register stands for the parts, which are separate ones.
+            Some(parts) => self.result_into(body, parts).map(|()| parts.success),
+            None => self.value(body),
+        };
         self.loops = loops;
         let inline = self.inlines.pop().unwrap();
         // A `return` in the body writes the result register and jumps to
@@ -2913,6 +3381,9 @@ impl<'e> Compiler<'e> {
         };
         for j in inline.returns {
             self.patch(j);
+        }
+        if let Some(sig) = sig {
+            self.count_call(&sig.function.name);
         }
         let frame_end = self.pc();
         if let Some((name, call_span)) = call_frame
@@ -2941,7 +3412,114 @@ impl<'e> Compiler<'e> {
                 self.release(r);
             }
         }
-        Some(result)
+        Some(match parts {
+            Some(parts) => Inlined::Parts(parts),
+            None => Inlined::Value(result),
+        })
+    }
+    /// Registers for the parts of an option or result of type `ty`.
+    fn parts(&mut self, ty: Type) -> Option<Parts> {
+        let Val(id) = ty else { return None };
+        let (Shape::Option(payload) | Shape::Result(payload, _)) = self.shapes[id as usize] else {
+            return None;
+        };
+        if payload == Val(NEVER) || matches!(payload, Type::Quantity(_)) {
+            return None;
+        }
+        Some(Parts {
+            success: self.reg(Scalar(Bool)),
+            payload: self.fresh(payload),
+            failure: self.fresh(ty),
+        })
+    }
+    /// The result of an inlined body into its parts. This is where the body
+    /// ends, so its statements may assign its locals as in `value`.
+    fn result_into(&mut self, e: &'e Expr, to: Parts) -> Option<()> {
+        use ExprKind::*;
+        if self.rewritten(e) {
+            return None;
+        }
+        match &e.kind {
+            Block(stmts, Some(tail)) => {
+                let depth = self.locals.len();
+                for s in stmts {
+                    self.statement(s)?;
+                }
+                stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || self.result_into(tail, to))?;
+                while self.locals.len() > depth {
+                    let (_, r) = self.locals.pop().unwrap();
+                    self.release(r);
+                }
+                return Some(());
+            }
+            If(c, yes, Some(no)) => {
+                let branch = self.condition(c)?;
+                self.result_into(yes, to)?;
+                let end = self.pc();
+                self.emit(Op::Jump(0, e.span));
+                self.patch(branch);
+                self.result_into(no, to)?;
+                self.patch(end);
+                return Some(());
+            }
+            Match(value, arms) => {
+                let scrutinee = self.expr(value)?;
+                return self.arms(scrutinee, arms, Yield::Parts(to));
+            }
+            Return(Some(_)) => return self.control(e),
+            Call(n, args)
+                if let [x] = &args[..]
+                    && matches!(n.text.as_str(), "Some" | "Ok")
+                    && self.globals.variant_owner(&n.text).is_none()
+                    && self.constructor(n).is_some() =>
+            {
+                let r = self.expr(x)?;
+                self.assign_move(to.payload, r)?;
+                return self.succeed(to, true);
+            }
+            _ => {}
+        }
+        let r = self.expr(e)?;
+        let (tag, payload, _) = self.payload(r)?;
+        if self.join(to.failure.ty, r.ty) != Some(to.failure.ty) {
+            return self.type_reject();
+        }
+        if payload == Val(NEVER) {
+            self.assign_move(to.failure, r)?;
+            return self.succeed(to, false);
+        }
+        let test = self.tag_is(r, tag);
+        self.emit(Op::Copy(to.success.id, test.id));
+        let failed = self.pc();
+        self.emit(Op::Branch(test.id, false, 0));
+        let slot = self.slot(to.payload)?;
+        self.emit(Op::Payload(slot, r.id as u32, 0));
+        self.done(r);
+        let end = self.pc();
+        self.emit(Op::Jump(0, e.span));
+        self.patch(failed);
+        self.assign_move(to.failure, r)?;
+        self.patch(end);
+        Some(())
+    }
+    fn succeed(&mut self, to: Parts, success: bool) -> Option<()> {
+        let word = self.constant(Bool, success.into());
+        self.emit(Op::Copy(to.success.id, word.id));
+        Some(())
+    }
+    /// An option or result that is taken apart at once: the parts of a call
+    /// that is inlined.
+    fn apart(&mut self, e: &'e Expr) -> Option<Inlined> {
+        if let ExprKind::Call(n, args) = &e.kind
+            && !self.rewritten(e)
+            && !self.globals.constructors.contains_key(&n.span)
+            && !self.globals.complex_constructor(&n.text)
+        {
+            return stacker::maybe_grow(512 * 1024, 2 * 1024 * 1024, || {
+                self.inline(n, args, e.span, true)
+            });
+        }
+        self.expr(e).map(Inlined::Value)
     }
     /// The body of an inlined closure. Its statements may assign only the
     /// closure's own locals, so they run in order like a function body.
@@ -2991,6 +3569,10 @@ impl<'e> Compiler<'e> {
         if d.ty == EmptyArray || self.join(d.ty, s.ty) != Some(d.ty) {
             return self.type_reject();
         }
+        if d.ty.is_number() {
+            self.copy_number(d, s);
+            return Some(());
+        }
         self.emit(match d.ty {
             Scalar(_) => Op::Copy(d.id, s.id),
             Array(_) if d.id == s.id => return Some(()),
@@ -3001,7 +3583,7 @@ impl<'e> Compiler<'e> {
             Val(_) => Op::CopyV(d.id as u32, s.id as u32),
             // Rows are read in place through their binding only.
             Rows(_) => return None,
-            EmptyArray => unreachable!(),
+            _ => unreachable!(),
         });
         Some(())
     }
@@ -3185,6 +3767,27 @@ impl<'e> Compiler<'e> {
                 // Nested places use the ordinary evaluator, except an
                 // element of a Soa column (ADR 0109) and a numeric field of
                 // a record or an element of its array field (ADR 0229).
+                // Rows are read in place through their binding: a loop that
+                // writes their elements is compiled again with the matrix, or
+                // the record that holds it, as a value of its own.
+                let matrix = match path.as_slice() {
+                    [Place::Index(_)] | [Place::Index(_), Place::Index(_)] => Some(self.lookup(n)?),
+                    [Place::Field(f), Place::Index(_)]
+                    | [Place::Field(f), Place::Index(_), Place::Index(_)]
+                        if self.columnar(&n.text) =>
+                    {
+                        Some(self.column(n, f)?)
+                    }
+                    _ => None,
+                };
+                if let Some(r) = matrix
+                    && matches!(r.ty, Rows(_))
+                {
+                    if self.inlines.is_empty() && !self.is_borrowed(r) {
+                        self.conflicts.push(n.text.clone());
+                    }
+                    return None;
+                }
                 let (d, index) = match path.as_slice() {
                     [] => (self.lookup(n)?, None),
                     [Place::Index(e)] => (self.lookup(n)?, Some(e)),
@@ -3215,8 +3818,64 @@ impl<'e> Compiler<'e> {
                 }
             }
             Statement::Discard(e) => self.statement_expr(e)?,
-            _ => return None,
+            Statement::Assert(test) => self.assertion(test)?,
         }
+        Some(())
+    }
+    /// `assert test`, as `Vm::assertion` runs it: a comparison keeps both
+    /// operands to show them.
+    fn assertion(&mut self, test: &'e Expr) -> Option<()> {
+        if self.globals.ghost_clause(test) {
+            return Some(());
+        }
+        let ExprKind::Binary(op, l, r) = &test.kind else {
+            return self.assert_true(test);
+        };
+        if !crate::value::is_comparison(op) || self.rewritten(test) {
+            return self.assert_true(test);
+        }
+        let mark = self.pending.len();
+        let left = self.expr(l)?;
+        self.hold(left);
+        let right = self.expr(r)?;
+        self.pending.truncate(mark);
+        // The comparison would drop temporary operands: keep them.
+        let temps = [left, right].map(|r| self.temp(r));
+        for r in [left, right] {
+            let key = (matches!(r.ty, Val(_)), r.id);
+            self.temps
+                .retain(|&t| t != key || !matches!(r.ty, Val(_) | Array(_)));
+        }
+        let holds = self.binary(op, left, right, test.span)?;
+        let assertion = Assertion {
+            op: op.clone(),
+            left: self.slot(left)?,
+            right: self.slot(right)?,
+        };
+        let pass = self.pc();
+        self.emit(Op::Branch(holds.id, true, 0));
+        self.emit(Op::AssertFail(
+            Some(self.tables.asserts.len() as u32),
+            test.span,
+        ));
+        self.tables.asserts.push(assertion);
+        self.patch(pass);
+        for (r, temp) in [left, right].into_iter().zip(temps) {
+            if temp {
+                self.release(r);
+            }
+        }
+        Some(())
+    }
+    fn assert_true(&mut self, test: &'e Expr) -> Option<()> {
+        let r = self.expr(test)?;
+        if r.ty != Scalar(Bool) {
+            return self.type_reject();
+        }
+        let pass = self.pc();
+        self.emit(Op::Branch(r.id, true, 0));
+        self.emit(Op::AssertFail(None, test.span));
+        self.patch(pass);
         Some(())
     }
     /// The pushed items of `n.push(a).push(b)..`, each with its call, when
@@ -3328,7 +3987,7 @@ impl<'e> Compiler<'e> {
                 return Some(None);
             }
             let c = self.column(n, f)?;
-            return Some(Some((c, rest)));
+            return Some(matches!(c.ty, Val(_)).then_some((c, rest)));
         }
         let r = self.lookup(n)?;
         Some(matches!(r.ty, Val(_)).then_some((r, path)))
@@ -3399,6 +4058,13 @@ impl<'e> Compiler<'e> {
     ) -> Option<()> {
         self.writable(root)?;
         let op = self.globals.assignment_op(n, op);
+        if let [Place::Index(row), Place::Index(column)] = path
+            && let Val(id) = root.ty
+            && let Shape::List(Array(kind)) = self.shapes[id as usize]
+            && !(op == "=" && super::place_mutate(n, path, rhs).is_some())
+        {
+            return self.assign_cell(root, kind, [row, column], n, op, rhs);
+        }
         if path.is_empty() {
             if op != "=" {
                 return None;
@@ -3446,7 +4112,7 @@ impl<'e> Compiler<'e> {
             && let Shape::Record(_) = self.shapes[id as usize]
         {
             let (ty, f) = self.field_step(root.ty, &f.text)?;
-            if let Scalar(_) = ty {
+            if ty.is_word() {
                 let old = if op == "=" {
                     None
                 } else {
@@ -3524,9 +4190,9 @@ impl<'e> Compiler<'e> {
         let old = if op == "=" {
             None
         } else {
-            let Scalar(_) = ty else {
+            if !ty.is_word() {
                 return self.type_reject();
-            };
+            }
             let d = self.reg(ty);
             let slot = self.slot(d)?;
             self.emit(Op::ReadPlace(slot, root.id as u32, place));
@@ -3543,6 +4209,88 @@ impl<'e> Compiler<'e> {
         let slot = self.slot(value)?;
         let take = self.temp(value);
         self.emit(Op::WritePlace(root.id as u32, place, slot, take, n.span));
+        Some(())
+    }
+    /// The registers of the indices of `m[row][column]` for `cell_load`,
+    /// which checks the row and then the column. A column whose evaluation
+    /// can trap runs only after the row is checked, as in the evaluator.
+    fn cell(&mut self, matrix: Reg, kind: Kind, [row, column]: [&'e Expr; 2]) -> Option<[u32; 3]> {
+        let i = self.expr(row)?;
+        if i.ty != Scalar(Int) {
+            return self.type_reject();
+        }
+        if !matches!(column.kind, ExprKind::Var(_) | ExprKind::Lit(_)) {
+            self.emit(Op::CheckV(matrix.id as u32, i.id as u32, row.span));
+        }
+        let j = self.expr(column)?;
+        if j.ty != Scalar(Int) {
+            return self.type_reject();
+        }
+        let k = self.tables.cells.len() as u32;
+        self.tables.cells.push(Cell {
+            kind,
+            row: row.span,
+            column: column.span,
+        });
+        Some([i.id as u32, j.id as u32, k])
+    }
+    /// `m[i][j]` of a matrix captured as a value because the loop writes
+    /// it. `None` where the element is read as any other.
+    fn cell_read(&mut self, e: &'e Expr) -> Option<Option<Reg>> {
+        let ExprKind::Index(row, j) = &e.kind else {
+            return None;
+        };
+        let ExprKind::Index(matrix, i) = &row.kind else {
+            return None;
+        };
+        let ExprKind::Var(n) = &matrix.kind else {
+            return None;
+        };
+        if [&**row, &**matrix].iter().any(|e| self.rewritten(e))
+            || !pure(i)
+            || !pure(j)
+            || self.columnar(&n.text)
+            || self.moves(n)
+        {
+            return None;
+        }
+        let m = self.lookup(n)?;
+        let Val(id) = m.ty else { return None };
+        let Shape::List(Array(kind)) = self.shapes[id as usize] else {
+            return None;
+        };
+        Some(self.cell(m, kind, [i, j]).map(|[i, j, k]| {
+            let d = self.reg(Scalar(kind));
+            self.emit(Op::LoadCell(d.id as u32, m.id as u32, i, j, k));
+            d
+        }))
+    }
+    /// `m[i][j] = v` or `m[i][j] += v` on an array of packed rows. The old
+    /// element is read first even for `=`: the read checks both indices
+    /// before the right-hand side runs.
+    fn assign_cell(
+        &mut self,
+        matrix: Reg,
+        kind: Kind,
+        index: [&'e Expr; 2],
+        n: &'e Name,
+        op: &str,
+        rhs: &'e Expr,
+    ) -> Option<()> {
+        let [i, j, k] = self.cell(matrix, kind, index)?;
+        let old = self.reg(Scalar(kind));
+        let m = matrix.id as u32;
+        self.emit(Op::LoadCell(old.id as u32, m, i, j, k));
+        let r = self.expr(rhs)?;
+        let value = if op == "=" {
+            r
+        } else {
+            self.binary(&op[..1], old, r, n.span)?
+        };
+        if value.ty != old.ty {
+            return self.type_reject();
+        }
+        self.emit(Op::StoreCell(m, i, j, value.id as u32, k));
         Some(())
     }
     /// The tests and bindings of a pattern on a register: each test that
@@ -3563,6 +4311,16 @@ impl<'e> Compiler<'e> {
                 let d = self.reg(r.ty);
                 self.assign(d, r)?;
                 self.bind_local((&n.text, d));
+                return Some(());
+            }
+            if let PatKind::Bind(n) = &p.kind
+                && r.ty.is_number()
+            {
+                if n.text != "_" {
+                    let d = self.reg(r.ty);
+                    self.assign(d, r)?;
+                    self.bind_local((&n.text, d));
+                }
                 return Some(());
             }
             let Scalar(kind) = r.ty else {
@@ -3623,6 +4381,18 @@ impl<'e> Compiler<'e> {
                             _ => return None,
                         }
                     }
+                    Shape::Result(ok, err) => {
+                        if globals.variant_owner(tag).is_some() || parts.len() != 1 {
+                            return None;
+                        }
+                        let t = match tag {
+                            "Ok" => ok,
+                            "Err" => err,
+                            _ => return None,
+                        };
+                        self.test_tag(r, tag, next);
+                        return self.part(&parts[0], t, r, 0, next);
+                    }
                     _ => return None,
                 };
                 self.test_tag(r, tag, next);
@@ -3679,6 +4449,11 @@ impl<'e> Compiler<'e> {
         Some(())
     }
     fn test_tag(&mut self, r: Reg, tag: &str, next: &mut Vec<usize>) {
+        let test = self.tag_is(r, tag);
+        next.push(self.pc());
+        self.emit(Op::Branch(test.id, false, 0));
+    }
+    fn tag_is(&mut self, r: Reg, tag: &str) -> Reg {
         let tags = &mut self.tables.tags;
         let index = match tags.iter().position(|t| t == tag) {
             Some(index) => index,
@@ -3689,8 +4464,7 @@ impl<'e> Compiler<'e> {
         };
         let test = self.reg(Scalar(Bool));
         self.emit(Op::TagIs(test.id as u32, r.id as u32, index as u32));
-        next.push(self.pc());
-        self.emit(Op::Branch(test.id, false, 0));
+        test
     }
     /// Part `k` of a variant or tuple in `r`, of type `ty`, matched by `p`.
     fn part(
@@ -3998,32 +4772,18 @@ impl<'e> Compiler<'e> {
             }
             Match(value, arms) => {
                 let scrutinee = self.expr(value)?;
-                self.arms(scrutinee, arms, None)?;
+                self.arms(scrutinee, arms, Yield::Nothing)?;
             }
             // In an inlined body: the result, then the end of the body.
             Return(Some(v)) if !self.inlines.is_empty() => {
-                let r = self.expr(v)?;
-                let inline = self.inlines.last().unwrap();
-                let d = match inline.result {
-                    Some(d) => d,
+                match self.inlines.last().unwrap().parts {
+                    Some(parts) => self.result_into(v, parts)?,
                     None => {
-                        let d = self.fresh(r.ty);
-                        self.inlines.last_mut().unwrap().result = Some(d);
-                        d
+                        let r = self.expr(v)?;
+                        self.assign_result(r)?;
                     }
-                };
-                self.assign_move(d, r)?;
-                let inline = self.inlines.last().unwrap();
-                let snapshots = inline.snapshots;
-                self.release_since(inline.body);
-                for i in snapshots..self.snapshots.len() {
-                    let r = self.snapshots[i];
-                    self.release(r);
                 }
-                self.end_loops(self.loops.len());
-                let j = self.pc();
-                self.emit(Op::Jump(0, e.span));
-                self.inlines.last_mut().unwrap().returns.push(j);
+                self.return_inlined(e.span);
             }
             // From the function around the nest: the evaluator evaluates
             // the result with the locals of this point (ADR 0224).
@@ -4051,6 +4811,50 @@ impl<'e> Compiler<'e> {
             self.release(r);
         }
         Some(())
+    }
+    /// The value an array has now, held for a loop over it, and its length.
+    /// The caller ends the snapshot, which rows do not need.
+    fn array_snapshot(&mut self, items: &'e Expr) -> Option<(Reg, Reg)> {
+        let xs = self.expr(items)?;
+        Some(match xs.ty {
+            Array(_) => {
+                let d = if self.temp(xs) {
+                    let key = (false, xs.id);
+                    self.temps.retain(|&t| t != key);
+                    xs
+                } else {
+                    let d = self.reg(xs.ty);
+                    self.emit(Op::Alias(d.id, xs.id));
+                    d
+                };
+                self.snapshots.push(d);
+                let len = self.reg(Scalar(Int));
+                self.emit(Op::Len(len.id, d.id));
+                (d, len)
+            }
+            Rows(_) => {
+                let len = self.reg(Scalar(Int));
+                self.emit(Op::RowsLen(len.id, xs.id));
+                (xs, len)
+            }
+            // The array value as the loop started (ADR 0236).
+            Val(id) if matches!(self.shapes[id as usize], Shape::List(_)) => {
+                let d = if self.temp(xs) {
+                    let key = (true, xs.id);
+                    self.temps.retain(|&t| t != key);
+                    xs
+                } else {
+                    let d = self.reg(xs.ty);
+                    self.assign(d, xs)?;
+                    d
+                };
+                self.snapshots.push(d);
+                let len = self.reg(Scalar(Int));
+                self.emit(Op::LenV(len.id as u32, d.id as u32));
+                (d, len)
+            }
+            _ => return self.type_reject(),
+        })
     }
     /// `for x in xs` over a numeric array (or the rows of a matrix): an
     /// index loop over a snapshot of `xs`, as the evaluator iterates the
@@ -4135,46 +4939,10 @@ impl<'e> Compiler<'e> {
             }
             return self.type_reject();
         }
-        let xs = self.expr(items)?;
-        let (snapshot, len) = match xs.ty {
-            Array(_) => {
-                let d = if self.temp(xs) {
-                    let key = (false, xs.id);
-                    self.temps.retain(|&t| t != key);
-                    xs
-                } else {
-                    let d = self.reg(xs.ty);
-                    self.emit(Op::Alias(d.id, xs.id));
-                    d
-                };
-                self.snapshots.push(d);
-                let len = self.reg(Scalar(Int));
-                self.emit(Op::Len(len.id, d.id));
-                (d, len)
-            }
-            Rows(_) => {
-                let len = self.reg(Scalar(Int));
-                self.emit(Op::RowsLen(len.id, xs.id));
-                (xs, len)
-            }
-            // The array value as the loop started (ADR 0236).
-            Val(id) if matches!(self.shapes[id as usize], Shape::List(_)) => {
-                let d = if self.temp(xs) {
-                    let key = (true, xs.id);
-                    self.temps.retain(|&t| t != key);
-                    xs
-                } else {
-                    let d = self.reg(xs.ty);
-                    self.assign(d, xs)?;
-                    d
-                };
-                self.snapshots.push(d);
-                let len = self.reg(Scalar(Int));
-                self.emit(Op::LenV(len.id as u32, d.id as u32));
-                (d, len)
-            }
-            _ => return self.type_reject(),
-        };
+        if self.is_sequence(items) {
+            return self.sequence_loop(p, items, label, body, span, probe);
+        }
+        let (snapshot, len) = self.array_snapshot(items)?;
         let zero = self.constant(Int, 0);
         let counter = self.reg(Scalar(Int));
         self.emit(Op::Copy(counter.id, zero.id));
@@ -4232,7 +5000,7 @@ impl<'e> Compiler<'e> {
         &mut self,
         scrutinee: Reg,
         arms: &'e [shiki_syntax::Arm],
-        mut result: Option<&mut Option<Reg>>,
+        mut result: Yield,
     ) -> Option<()> {
         if !matches!(scrutinee.ty, Scalar(_) | Val(_)) {
             return self.type_reject();
@@ -4245,9 +5013,10 @@ impl<'e> Compiler<'e> {
             if let Some(guard) = &arm.guard {
                 next.push(self.condition(guard)?);
             }
-            match result.as_deref_mut() {
-                None => self.statement_expr(&arm.body)?,
-                Some(slot) => {
+            match &mut result {
+                Yield::Nothing => self.statement_expr(&arm.body)?,
+                Yield::Parts(to) => self.result_into(&arm.body, *to)?,
+                Yield::Value(slot) => {
                     let r = self.expr(&arm.body)?;
                     let d = match slot {
                         Some(d) => {
@@ -4464,17 +5233,248 @@ impl<'e> Compiler<'e> {
         self.done(xs);
     }
 
-    /// Only a ? whose error exits the surrounding interpreted function
-    /// can use a loop return site. Inlined callees return to their caller.
+    /// `e?`: the payload of `Some` or `Ok`, or a return of the `None` or
+    /// `Err` from the function around it: the loop's, or the inlined one.
+    fn try_value(&mut self, e: &'e Expr) -> Option<Reg> {
+        if self.inlines.is_empty()
+            && let ExprKind::Call(name, args) = &e.kind
+            && matches!(
+                name.text.as_str(),
+                "Bytes.from_utf8" | "std::bytes::from_utf8"
+            )
+            && args.len() == 1
+            && !self.rewritten(e)
+            && !self.bound(&name.text)
+        {
+            return self.try_utf8(e);
+        }
+        match self.apart(e)? {
+            Inlined::Parts(parts) => {
+                let success = self.pc();
+                self.emit(Op::Branch(parts.success.id, true, 0));
+                self.fail(parts.failure, e.span)?;
+                self.patch(success);
+                Some(parts.payload)
+            }
+            Inlined::Value(r) => {
+                let (tag, payload, _) = self.payload(r)?;
+                let test = self.tag_is(r, tag);
+                let success = self.pc();
+                self.emit(Op::Branch(test.id, true, 0));
+                self.fail(r, e.span)?;
+                self.patch(success);
+                // Only a failure was seen: the type of the payload is not
+                // known.
+                if payload == Val(NEVER) {
+                    return self.type_reject();
+                }
+                let d = self.fresh(payload);
+                let slot = self.slot(d)?;
+                self.emit(Op::Payload(slot, r.id as u32, 0));
+                self.done(r);
+                Some(d)
+            }
+        }
+    }
+
+    /// Return the `None` or `Err` in `r` from the function around a `?`.
+    fn fail(&mut self, r: Reg, span: Span) -> Option<()> {
+        if self.inlines.is_empty() {
+            let site = if self.temp(r) {
+                r
+            } else {
+                let d = self.reg(r.ty);
+                self.emit(Op::CopyV(d.id as u32, r.id as u32));
+                d
+            };
+            self.emit(Op::Return(self.sites.len()));
+            self.sites.push(Site::Propagate(site.id));
+            return Some(());
+        }
+        // It has no payload of the success's type, so it is also a value of
+        // the result of the function.
+        let (_, _, failure) = self.payload(r)?;
+        let failed = Reg {
+            ty: self.shape(failure),
+            id: r.id,
+        };
+        match self.inlines.last().unwrap().parts {
+            Some(parts) => {
+                self.assign_move(parts.failure, failed)?;
+                self.succeed(parts, false)?;
+            }
+            None => self.assign_result(failed)?,
+        }
+        self.return_inlined(span);
+        Some(())
+    }
+
+    /// The tag of an option's or result's success, the type of its payload
+    /// and the shape of its failure alone.
+    fn payload(&mut self, r: Reg) -> Option<(&'static str, Type, Shape)> {
+        let Val(id) = r.ty else {
+            return self.type_reject();
+        };
+        match self.shapes[id as usize] {
+            Shape::Option(t) => Some(("Some", t, Shape::Option(Val(NEVER)))),
+            Shape::Result(t, err) => Some(("Ok", t, Shape::Result(Val(NEVER), err))),
+            _ => self.type_reject(),
+        }
+    }
+
+    /// The result of an inlined body that keeps it whole.
+    fn assign_result(&mut self, r: Reg) -> Option<()> {
+        let d = match self.inlines.last().unwrap().result {
+            Some(d) => d,
+            None => {
+                let d = self.fresh(r.ty);
+                self.inlines.last_mut().unwrap().result = Some(d);
+                d
+            }
+        };
+        self.assign_move(d, r)
+    }
+
+    /// Leave an inlined body whose result is assigned.
+    fn return_inlined(&mut self, span: Span) {
+        let inline = self.inlines.last().unwrap();
+        let snapshots = inline.snapshots;
+        self.release_since(inline.body);
+        for i in snapshots..self.snapshots.len() {
+            let r = self.snapshots[i];
+            self.release(r);
+        }
+        self.end_loops(self.loops.len());
+        let j = self.pc();
+        self.emit(Op::Jump(0, span));
+        self.inlines.last_mut().unwrap().returns.push(j);
+    }
+
+    /// `o.unwrap_or(d)` of an option or result. The default is evaluated
+    /// whether it is used or not.
+    fn unwrap_or(&mut self, r: Reg, default: Reg) -> Option<Reg> {
+        let (tag, payload, _) = self.payload(r)?;
+        let ty = match payload {
+            // Only `None` was seen where the type is not known.
+            Val(NEVER) => default.ty,
+            t if self.join(t, default.ty) == Some(t) => t,
+            _ => return self.type_reject(),
+        };
+        let d = self.fresh(ty);
+        self.assign_move(d, default)?;
+        if payload != Val(NEVER) {
+            let test = self.tag_is(r, tag);
+            let other = self.pc();
+            self.emit(Op::Branch(test.id, false, 0));
+            let slot = self.slot(d)?;
+            self.emit(Op::Payload(slot, r.id as u32, 0));
+            self.patch(other);
+        }
+        self.done(r);
+        Some(d)
+    }
+
+    /// `f(x).unwrap_or(d)` of a call that is inlined.
+    fn call_or(&mut self, call: &'e Expr, default: &'e Expr) -> Option<Reg> {
+        match self.apart(call)? {
+            Inlined::Value(r) => {
+                let mark = self.pending.len();
+                self.hold(r);
+                let default = self.expr(default)?;
+                self.pending.truncate(mark);
+                self.unwrap_or(r, default)
+            }
+            Inlined::Parts(parts) => {
+                let default = self.expr(default)?;
+                let d = self.fresh(parts.payload.ty);
+                self.assign_move(d, default)?;
+                let other = self.pc();
+                self.emit(Op::Branch(parts.success.id, false, 0));
+                self.assign_move(d, parts.payload)?;
+                self.patch(other);
+                // An `Err` would share its value until the next call.
+                self.done(parts.failure);
+                Some(d)
+            }
+        }
+    }
+
+    /// `xs.get(i).unwrap_or(d)` of a packed array, without the option.
+    fn get_or(&mut self, xs: &'e Expr, i: &'e Expr, default: &'e Expr, span: Span) -> Option<Reg> {
+        let regs = self.method_operands(xs, std::slice::from_ref(i))?;
+        let (xs, i) = (regs[0], regs[1]);
+        let Array(kind) = xs.ty else {
+            let option = self.get(xs, i, span)?;
+            let default = self.expr(default)?;
+            return self.unwrap_or(option, default);
+        };
+        if i.ty != Scalar(Int) {
+            return self.type_reject();
+        }
+        let [found, item] = [self.reg(Scalar(Bool)), self.reg(Scalar(kind))];
+        self.emit(Op::TryLoad(found.id, item.id, xs.id, i.id));
+        self.done(xs);
+        let default = self.expr(default)?;
+        if default.ty != item.ty {
+            return self.type_reject();
+        }
+        let d = self.reg(item.ty);
+        self.emit(Op::Copy(d.id, default.id));
+        let other = self.pc();
+        self.emit(Op::Branch(found.id, false, 0));
+        self.emit(Op::Copy(d.id, item.id));
+        self.patch(other);
+        Some(d)
+    }
+
+    /// `xs.get(i)` of an array, or `m.get(key)` of a map.
+    fn get(&mut self, xs: Reg, i: Reg, span: Span) -> Option<Reg> {
+        if let Val(id) = xs.ty
+            && let Shape::StringMap(t) = self.shapes[id as usize]
+        {
+            if !matches!(i.ty, Val(k) if self.shapes[k as usize] == Shape::Str) {
+                return self.type_reject();
+            }
+            let ty = self.shape(Shape::Option(t));
+            let d = self.fresh(ty);
+            self.emit(Op::MapGet(d.id as u32, xs.id as u32, i.id as u32, span));
+            self.done(xs);
+            self.done(i);
+            return Some(d);
+        }
+        let Array(kind) = xs.ty else {
+            return self.type_reject();
+        };
+        if i.ty != Scalar(Int) {
+            return self.type_reject();
+        }
+        let [found, item] = [self.reg(Scalar(Bool)), self.reg(Scalar(kind))];
+        self.emit(Op::TryLoad(found.id, item.id, xs.id, i.id));
+        self.done(xs);
+        let ty = self.shape(Shape::Option(item.ty));
+        let none = self.reg(ty);
+        self.frame.vals[none.id] = Value::variant("None", vec![], span).ok()?;
+        self.borrow(none);
+        let slot = self.slot(item)?;
+        let missing = self.pc();
+        self.emit(Op::Branch(found.id, false, 0));
+        let tag = crate::value::Tag::from_static("Some");
+        let d = self.make(ty, Make::Variant(tag, vec![(slot, false)]), span)?;
+        let end = self.pc();
+        self.emit(Op::Jump(0, span));
+        self.patch(missing);
+        self.emit(Op::CopyV(d.id as u32, none.id as u32));
+        self.patch(end);
+        Some(d)
+    }
+
+    /// A `from_utf8` whose error exits the function around the loop.
     fn try_utf8(&mut self, call: &'e Expr) -> Option<Reg> {
         use ExprKind::*;
         let Call(name, args) = &call.kind else {
             return None;
         };
         let [arg] = &args[..] else { return None };
-        if self.rewritten(call) || self.bound(&name.text) {
-            return None;
-        }
         match name.text.as_str() {
             "Bytes.from_utf8" => self.unbind(&name.text),
             "std::bytes::from_utf8" => {
@@ -4497,6 +5497,7 @@ impl<'e> Compiler<'e> {
                     return None;
                 }
                 self.calls = self.calls.max(1);
+                self.count_call(&f.name);
             }
             _ => return None,
         }
@@ -4516,8 +5517,13 @@ impl<'e> Compiler<'e> {
         use ExprKind::*;
         match &e.kind {
             Lit(l) => {
-                if self.literals.contains_key(&e.span) {
-                    return None;
+                if let Some(&width) = self.literals.get(&e.span) {
+                    // An integer literal of a fixed width.
+                    let value = Value::Lit(l.clone());
+                    return self.width_constant(&value, width);
+                }
+                if let Literal::Fixed(_) | Literal::Narrow(..) = l {
+                    return self.number_constant(&Value::Lit(l.clone()));
                 }
                 if let Literal::String(text) = l {
                     let ty = self.shape(Shape::Str);
@@ -4595,11 +5601,22 @@ impl<'e> Compiler<'e> {
             }
             Call(n, args) => match self.constructor(n) {
                 Some(tag) => self.make_variant(tag, args, e.span),
-                None => self.inline(n, args, e.span),
+                None if args.len() == 2
+                    && self.globals.complex_constructor(&n.text)
+                    && !self.bound(&n.text) =>
+                {
+                    self.unbind(&n.text);
+                    self.complex(args)
+                }
+                None => self.inline(n, args, e.span, false).map(Inlined::value),
             },
             Struct(name, fields) => self.make_record(name, fields, e.span),
+            Construct(spec, x, false) => self.quantity(spec, x),
             Block(stmts, Some(tail)) => self.block(stmts, tail, true),
             Index(xs, index) => {
+                if let Some(r) = self.cell_read(e) {
+                    return r;
+                }
                 if let Some(r) = self.path_read(e) {
                     return r;
                 }
@@ -4685,10 +5702,10 @@ impl<'e> Compiler<'e> {
             Match(value, arms) => {
                 let scrutinee = self.expr(value)?;
                 let mut result = None;
-                self.arms(scrutinee, arms, Some(&mut result))?;
+                self.arms(scrutinee, arms, Yield::Value(&mut result))?;
                 result
             }
-            Try(call) if self.inlines.is_empty() => self.try_utf8(call),
+            Try(call) => self.try_value(call),
             Method(x, n, args)
                 if n.text == "len" && args.is_empty() && self.range_parts(x).is_some() =>
             {
@@ -4729,21 +5746,39 @@ impl<'e> Compiler<'e> {
                 Some(d)
             }
             // `F64.to_int()` is `None` out of the range of Int, where
-            // `unwrap` traps.
+            // `unwrap` traps, and so are the conversions of integers.
             Method(x, n, args)
                 if args.is_empty()
                     && n.text == "unwrap"
                     && let Method(y, m, inner) = &x.kind
-                    && m.text == "to_int"
-                    && inner.is_empty() =>
+                    && inner.is_empty()
+                    && let Some(to) = number::conversion(&m.text)
+                    && self.built_in(n)
+                    && self.built_in(m)
+                    && !self.rewritten(x) =>
             {
                 let y = self.expr(y)?;
-                if y.ty != Scalar(Float) {
-                    return self.type_reject();
-                }
-                let d = self.reg(Scalar(Int));
-                self.emit(Op::F64ToInt(d.id, y.id, e.span));
-                Some(d)
+                self.conversion(y, to, e.span)
+            }
+            Method(x, n, args)
+                if let [default] = &args[..]
+                    && n.text == "unwrap_or"
+                    && let Method(xs, m, inner) = &x.kind
+                    && m.text == "get"
+                    && let [i] = &inner[..]
+                    && self.built_in(n)
+                    && self.built_in(m)
+                    && !self.rewritten(x) =>
+            {
+                self.get_or(xs, i, default, x.span)
+            }
+            Method(x, n, args)
+                if let [default] = &args[..]
+                    && n.text == "unwrap_or"
+                    && matches!(x.kind, Call(..))
+                    && self.built_in(n) =>
+            {
+                self.call_or(x, default)
             }
             Method(x, n, args) => self.method(e, x, n, args),
             Unary(op, x) => {
@@ -4763,11 +5798,21 @@ impl<'e> Compiler<'e> {
                         let ones = self.constant(Int, u64::MAX);
                         self.binary("^", x, ones, e.span)
                     }
+                    (ty, op) if ty.is_number() => self.number_unary(op, x, e.span),
                     _ => self.type_reject(),
                 }
             }
             _ => None,
         }
+    }
+    /// Whether a method call is not one of the program's for every type.
+    fn built_in(&self, n: &Name) -> bool {
+        !self.globals.identities.contains_key(&n.span)
+            && !self
+                .globals
+                .methods
+                .get("*")
+                .is_some_and(|methods| methods.contains_key(&n.text))
     }
     /// The receiver is evaluated first, except at its last use when
     /// the arguments come first, as in the evaluator (ADR 0105).
@@ -4814,11 +5859,14 @@ impl<'e> Compiler<'e> {
                         crate::types::display_name(&owner),
                         crate::types::display_name(&sig.function.name.text)
                     );
-                    return self.inline_body(
-                        Callee::Function(None, sig),
-                        regs,
-                        Some((frame_name, e.span)),
-                    );
+                    return self
+                        .inline_body(
+                            Callee::Function(None, sig),
+                            regs,
+                            Some((frame_name, e.span)),
+                            false,
+                        )
+                        .map(Inlined::value);
                 }
                 Shape::Str if args.is_empty() && matches!(n.text.as_str(), "len" | "byte_len") => {
                     let len = self.reg(Scalar(Int));
@@ -4830,22 +5878,13 @@ impl<'e> Compiler<'e> {
                     self.done(receiver);
                     return Some(len);
                 }
-                Shape::StringMap(t) if n.text == "get" && args.len() == 1 => {
-                    let key = regs[1];
-                    if !matches!(key.ty, Val(k) if self.shapes[k as usize] == Shape::Str) {
-                        return self.type_reject();
-                    }
-                    let ty = self.shape(Shape::Option(t));
-                    let d = self.fresh(ty);
-                    self.emit(Op::MapGet(
-                        d.id as u32,
-                        receiver.id as u32,
-                        key.id as u32,
-                        e.span,
-                    ));
-                    self.done(receiver);
-                    self.done(key);
-                    return Some(d);
+                Shape::StringMap(_) if n.text == "get" && args.len() == 1 => {
+                    return self.get(receiver, regs[1], e.span);
+                }
+                Shape::Option(_) | Shape::Result(..)
+                    if n.text == "unwrap_or" && args.len() == 1 && self.built_in(n) =>
+                {
+                    return self.unwrap_or(receiver, regs[1]);
                 }
                 Shape::List(_) | Shape::Slice(_)
                     if args.is_empty() && matches!(n.text.as_str(), "len" | "is_empty") =>
@@ -4867,8 +5906,17 @@ impl<'e> Compiler<'e> {
                 }
             }
         }
+        if receiver.ty.is_number() {
+            return match self.number_method(&regs, &n.text, e.span) {
+                Some(r) => Some(r),
+                None => self.type_reject(),
+            };
+        }
         match regs[..] {
             [x] => self.unary_method(e, x, n),
+            [x, i] if matches!(x.ty, Array(_)) && n.text == "get" && self.built_in(n) => {
+                self.get(x, i, e.span)
+            }
             [x, y] => self.binary_method(e, x, y, n),
             [x, low, high]
                 if n.text == "view"
@@ -4900,6 +5948,19 @@ impl<'e> Compiler<'e> {
                     high.id as u32,
                     e.span,
                 ));
+                Some(d)
+            }
+            [x, y, z]
+                if [x, y, z].iter().all(|r| r.ty == Scalar(Float))
+                    && matches!(n.text.as_str(), "mul_add" | "clamp") =>
+            {
+                let d = self.reg(Scalar(Float));
+                let [to, x, y, z] = [d, x, y, z].map(|r| r.id as u32);
+                self.emit(if n.text == "clamp" {
+                    Op::ClampF64(to, x, y, z, e.span)
+                } else {
+                    Op::MulAddF64(to, x, y, z)
+                });
                 Some(d)
             }
             _ => {
@@ -4966,6 +6027,16 @@ impl<'e> Compiler<'e> {
                 self.emit(Op::IsFiniteF64(d.id, x.id));
                 Some(d)
             }
+            (Scalar(Float), name) if let Some(m) = FloatUnary::of(name) => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::FloatUn(m, d.id, x.id));
+                Some(d)
+            }
+            (Scalar(Float), name) if let Some(dt) = shiki_syntax::Dtype::conversion(name) => {
+                let d = self.reg(Type::Narrow(dt));
+                self.emit(Op::RoundTo(dt, d.id, x.id));
+                Some(d)
+            }
             _ => {
                 if !self.captures.is_empty() {
                     self.dynamic_reject = true;
@@ -4979,6 +6050,21 @@ impl<'e> Compiler<'e> {
             (Scalar(Float), Scalar(Float), "hypot") => {
                 let d = self.reg(Scalar(Float));
                 self.emit(Op::HypotF64(d.id, x.id, y.id));
+                Some(d)
+            }
+            (Scalar(Float), Scalar(Float), "atan2") => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::Atan2F64(d.id, x.id, y.id));
+                Some(d)
+            }
+            (Scalar(Float), Scalar(Float), "pow") => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::PowF64(d.id, x.id, y.id));
+                Some(d)
+            }
+            (Scalar(Float), Scalar(Int), "powi") => {
+                let d = self.reg(Scalar(Float));
+                self.emit(Op::PowiF64(d.id, x.id, y.id));
                 Some(d)
             }
             (Scalar(Float), Scalar(Float), "min") => {
@@ -5046,6 +6132,10 @@ impl<'e> Compiler<'e> {
             self.shape(Shape::Tuple(regs.iter().map(|r| r.ty).collect()))
         } else if let ("Some", [r]) = (tag.as_str(), &regs[..]) {
             self.shape(Shape::Option(r.ty))
+        } else if let ("Ok", [r]) = (tag.as_str(), &regs[..]) {
+            self.shape(Shape::Result(r.ty, Val(NEVER)))
+        } else if let ("Err", [r]) = (tag.as_str(), &regs[..]) {
+            self.shape(Shape::Result(Val(NEVER), r.ty))
         } else {
             return None;
         };
@@ -5124,6 +6214,9 @@ impl<'e> Compiler<'e> {
             self.done(x);
             self.done(y);
             return Some(d);
+        }
+        if let Some(r) = self.number_binary(op, x, y, span) {
+            return r;
         }
         if x.ty != y.ty {
             return self.type_reject();
@@ -5351,6 +6444,7 @@ fn store_fn_value(
             }
             _ => false,
         },
+        _ => number::load_number(value, reg, words),
     }
 }
 
@@ -5406,6 +6500,7 @@ fn read_fn_result(
         EmptyArray => Value::Array(Buffer::Values(Arc::new(Vec::new())), 1),
         Val(_) => vals[reg.id].clone(),
         Rows(_) => unreachable!("checked callable result"),
+        _ => number::number_value(reg, words),
     }
 }
 
@@ -5463,6 +6558,8 @@ fn compile_callable_inner(
         constant_arrays: &globals.constant_arrays,
         constants,
         functions: true,
+        count_calls: false,
+        counts: vec![],
         profile_loops: false,
         types: None,
         locals: vec![],
@@ -5511,9 +6608,10 @@ fn compile_callable_inner(
         let param_tys: Vec<Type> = params.iter().map(|r| r.ty).collect();
         compiler.self_fn = Some((std::ptr::from_ref(sig.function) as usize, param_tys, ret_ty));
     }
-    let Some(ret) = compiler.inline_body(callee, params.clone(), None) else {
+    let Some(ret) = compiler.inline_body(callee, params.clone(), None, false) else {
         return Err(compiler.dynamic_reject);
     };
+    let ret = ret.value();
     if !compiler.sites.is_empty()
         || !compiler.unbound.is_empty()
         || matches!(ret.ty, Rows(_))
@@ -5543,6 +6641,8 @@ fn compile_callable_inner(
                     | Op::Store(..)
                     | Op::Push(..)
                     | Op::Alias(..)
+                    | Op::LoadV(Slot::Packed(..), ..)
+                    | Op::Payload(Slot::Packed(..), ..)
                     | Op::TakeArr(..)
                     | Op::Release(..)
                     | Op::Row(..)
@@ -5571,6 +6671,7 @@ fn compile_callable_inner(
                     | Op::Payload(Slot::Val(_), ..)
                     | Op::StrAdd(..)
                     | Op::CharToStr(..)
+                    | Op::StoreCell(..)
             )
         });
     Ok(FnTemplate {
@@ -5849,10 +6950,14 @@ pub(super) fn sort_by_compiled(
 
 /// Append inlined callee frames enclosing `fault_pc` (outermost to innermost)
 /// onto `extra_frames` for exact stack backtraces on traps (#268).
-fn push_inline_frames(tmpl: &FnTemplate, fault_pc: usize, extra_frames: &mut Vec<(String, Span)>) {
+fn push_inline_frames(
+    inlined: &[InlineFrame],
+    fault_pc: usize,
+    extra_frames: &mut Vec<(String, Span)>,
+) {
     // Inner calls finish first and are pushed earlier, so reverse iteration
     // yields outermost-to-innermost order matching `Vm::call_stack`.
-    for frame in tmpl.inline_frames.iter().rev() {
+    for frame in inlined.iter().rev() {
         if frame.start <= fault_pc && fault_pc < frame.end {
             extra_frames.push((frame.name.clone(), frame.call_span));
         }
@@ -5896,7 +7001,7 @@ fn execute_ops_recursive(
     let mut call_polls = 0u8;
     let push_stack_frames = |stack: &[SavedFrame], out: &mut Vec<(String, Span)>| {
         for saved in stack {
-            push_inline_frames(tmpl, saved.call_pc, out);
+            push_inline_frames(&tmpl.inline_frames, saved.call_pc, out);
             out.push((fn_name.to_owned(), saved.call_span));
         }
     };
@@ -5914,7 +7019,7 @@ fn execute_ops_recursive(
             Ok(step) => step,
             Err(err) => {
                 push_stack_frames(&stack, extra_frames);
-                push_inline_frames(tmpl, pc.saturating_sub(1), extra_frames);
+                push_inline_frames(&tmpl.inline_frames, pc.saturating_sub(1), extra_frames);
                 return Err(err);
             }
         };
@@ -5945,12 +7050,12 @@ fn execute_ops_recursive(
                     && let Err(err) = check(span)
                 {
                     push_stack_frames(&stack, extra_frames);
-                    push_inline_frames(tmpl, call_pc, extra_frames);
+                    push_inline_frames(&tmpl.inline_frames, call_pc, extra_frames);
                     return Err(err);
                 }
                 if cur_depth + tmpl.calls.saturating_sub(1) >= MAX_DEPTH {
                     push_stack_frames(&stack, extra_frames);
-                    push_inline_frames(tmpl, call_pc, extra_frames);
+                    push_inline_frames(&tmpl.inline_frames, call_pc, extra_frames);
                     extra_frames.push((fn_name.to_owned(), span));
                     return Err(Diagnostic::new(
                         "SHK-R005",
@@ -5999,20 +7104,15 @@ fn execute_ops_recursive(
     }
 }
 
-/// Fast compiled invocation of a synchronous top-level function (including
-/// self-recursive functions via `Op::CallSelf`) for `Vm::invoke_at` (#268).
-/// Moves `args` into the compiled frame only when a template matches.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn invoke_compiled(
+/// The compiled code of `f` for these arguments, compiled when needed.
+fn template_of<'c>(
     f: &shiki_syntax::Function,
-    args: &mut Vec<Value>,
+    args: &[Value],
     globals: &Globals,
     constants: &mut crate::types::SpanMap<Value>,
-    cache: &mut Cache,
+    fns: &'c mut FnCache,
     depth: usize,
-    poll: Poll,
-    extra_frames: &mut Vec<(String, Span)>,
-) -> Option<Fallible<Value>> {
+) -> Option<&'c FnTemplate> {
     if crate::autodiff::active()
         || f.asynchronous
         || f.generator
@@ -6034,7 +7134,7 @@ pub(super) fn invoke_compiled(
     // Whether the numeric path runs `f` is known after its first calls:
     // decide it before naming `f`, which costs a hash of the name and a
     // copy of it on every call of a function it rejects (#225).
-    match cache.fns.get(&key) {
+    match fns.get(&key) {
         Some(FnCacheEntry::Reject) => return None,
         // `find_or_compile_fn` never compiles again for an entry without a
         // template.
@@ -6050,13 +7150,44 @@ pub(super) fn invoke_compiled(
                 .get(&f.name.text)
                 .is_some_and(|sig| std::ptr::eq(sig.function, f))
             {
-                cache.fns.insert(key, FnCacheEntry::Reject);
+                fns.insert(key, FnCacheEntry::Reject);
                 return None;
             }
         }
     }
     let fun = Value::NamedFn(f.name.text.clone());
-    let tmpl = find_or_compile_fn(&fun, args, globals, constants, &mut cache.fns, depth)?;
+    find_or_compile_fn(&fun, args, globals, constants, fns, depth)
+}
+
+/// Whether a plain run executes this call of `f` as compiled code, and with
+/// it every loop inside (#1160).
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn is_compiled(
+    f: &shiki_syntax::Function,
+    args: &[Value],
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+    cache: &mut Cache,
+    depth: usize,
+) -> bool {
+    template_of(f, args, globals, constants, &mut cache.fns, depth).is_some()
+}
+
+/// Fast compiled invocation of a synchronous top-level function (including
+/// self-recursive functions via `Op::CallSelf`) for `Vm::invoke_at` (#268).
+/// Moves `args` into the compiled frame only when a template matches.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn invoke_compiled(
+    f: &shiki_syntax::Function,
+    args: &mut Vec<Value>,
+    globals: &Globals,
+    constants: &mut crate::types::SpanMap<Value>,
+    cache: &mut Cache,
+    depth: usize,
+    poll: Poll,
+    extra_frames: &mut Vec<(String, Span)>,
+) -> Option<Fallible<Value>> {
+    let tmpl = template_of(f, args, globals, constants, &mut cache.fns, depth)?;
     if tmpl.recursive {
         let mut base_words = tmpl.init_words.clone();
         let mut base_arrays: Vec<Option<Arc<Packed>>> = vec![None; tmpl.num_arrays];
@@ -6145,7 +7276,7 @@ pub(super) fn invoke_compiled(
             true,
         )),
         Err(err) => {
-            push_inline_frames(tmpl, pc.saturating_sub(1), extra_frames);
+            push_inline_frames(&tmpl.inline_frames, pc.saturating_sub(1), extra_frames);
             Err(err)
         }
     };
@@ -7078,7 +8209,7 @@ fn main() -> Result[Unit, String] {
     /// the numeric compiler rejects. Both runs must pass the source's own
     /// assertions, and the template count verifies which path actually ran.
     fn check_one_loop(source: &str, expected: &str) {
-        let interpreted = source.replace("// evaluator", "assert true");
+        let interpreted = source.replace("// evaluator", "if false { let up = \"a\".to_upper() }");
         for (src, templates) in [(source, 1), (interpreted.as_str(), 0)] {
             let program =
                 shiki_syntax::load(src, |_, _| Err(std::io::ErrorKind::NotFound.into())).unwrap();

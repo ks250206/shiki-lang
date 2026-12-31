@@ -1,0 +1,75 @@
+import std.bytes
+import std.http
+import std.io
+import std.web
+
+fn sized(length: Int) -> web.StreamOptions {
+  web.StreamOptions { length: Some(length), .. }
+}
+
+async fn sent(w: TcpStream) -> Result[Array[Int], String] effects { Async, Network } {
+  let reply = await web.finish_upload(w)?
+  await io.read_to_end(reply.body, 100)
+}
+
+async fn exercise() -> Result[Unit, String] effects { Async, Network, Clock } {
+  let c = await Http.connect("https://api.test")?
+  for (length, parts, seen) in [(0, 0, "0 0"), (65537, 1, "65537 65537"), (131073, 2, "131073 131073")] {
+    let w = await web.start_upload(c, "POST", "/sized", [("x-a", "1")], sized(length))?
+    for i in 0..<parts { await Io.write(w, Array.filled(65536, 7))? }
+    if parts > 0 { await Io.write(w, "x")? }
+    if bytes.from_utf8(await sent(w)?)? != seen {
+      return Err("sized " + seen)
+    }
+  }
+  // An upload without a length follows one with a length.
+  let first = await web.send_stream(c, http.Request { method: "POST", path: "/post?a=1", headers: [], body: [0, 255] }, web.stream_options())?
+  let reply = await web.upload(c, "POST", "/sized", [], first.body, sized(2))?
+  if bytes.from_utf8(await io.read_to_end(reply.body, 100)?)? != "2 2" {
+    return Err("upload")
+  }
+  let post = await web.start_upload(c, "POST", "/post?a=1", [], web.stream_options())?
+  await Io.write(post, [0, 255])?
+  if (await sent(post)?) != [0, 255] {
+    return Err("no length")
+  }
+  let over = await web.start_upload(c, "POST", "/short", [], sized(4))?
+  await Io.write(over, "abc")?
+  await Io.flush(over)?
+  await Task.sleep(50)?
+  if (await Io.write(over, "de")) != Err("HTTP stream exceeds 4 bytes") {
+    return Err("over")
+  }
+  if (await Io.write(over, "d")) != Err("stream closed") {
+    return Err("over kept writer")
+  }
+  let under = await web.start_upload(c, "POST", "/short", [], sized(4))?
+  await Io.write(under, "abc")?
+  await Io.flush(under)?
+  await Task.sleep(50)?
+  if (await sent(under)) != Err("HTTP stream interrupted") {
+    return Err("under")
+  }
+  let closed = await web.start_upload(c, "POST", "/short", [], sized(4))?
+  await Io.write(closed, "abc")?
+  await Io.flush(closed)?
+  await Task.sleep(50)?
+  if (await Io.close(closed)) != Err("HTTP stream interrupted") {
+    return Err("closed")
+  }
+  await Task.sleep(50)?
+  for (options, message) in [
+    (sized(-1), "expected an HTTP upload length of 0 or more"),
+    (sized(20971521), "expected an HTTP stream limit of 0..20971520"),
+    (web.StreamOptions { limit: 3, length: Some(4), .. }, "HTTP stream exceeds 3 bytes"),
+  ] {
+    match await web.start_upload(c, "POST", "/sized", [], options) {
+      Err(e) if e == message => (),
+      _ => return Err(message),
+    }
+  }
+  if (await web.start_upload(c, "POST", "/sized", [("content-length", "4")], sized(4))).is_ok() {
+    return Err("reserved header")
+  }
+  await Http.disconnect(c)
+}

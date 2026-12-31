@@ -171,6 +171,22 @@ Git dependencies resolve recursively using the same rules as root dependencies:
   - Different compatibility tracks of the same `(git, subdir)` repository (for example, `v1.2.0` and `v2.0.0`) **coexist cleanly** as distinct isolated nodes in the dependency graph (consistent with ADR 0012).
   - Two distinct commits of the same `(git, subdir)` repository within the **same** SemVer compatibility track (for example, `v1.0.0` and `v1.2.0`, or two different commits both at `0.1.0`) are rejected with a clear `conflicting versions` error, preventing silent nominal-type splits across diamonds.
 
+#### Repository identity ([#1163](https://github.com/ks250206/shiki-lang/issues/1163))
+
+One repository can be written in several ways. Where the rules above, and those for updates in section 6, compare a repository, they compare its **identity** and not the text of its URL:
+
+| Written differently | Treated as |
+| --- | --- |
+| A trailing `/`, or one trailing `.git` | The same repository |
+| Upper and lower case in the host | The same repository |
+| A URL with and without the default port (`:443` for `https`, `:80` for `http`, `:22` for `ssh`) | The same repository |
+| Upper and lower case in the path | Different repositories: only some hosts ignore it |
+| Different schemes (`https`, `ssh`, `file`), users or other ports | Different repositories: access may differ, and nothing proves that they serve the same content |
+
+- The URL is fetched as it was written, and each spelling has its own mirror. `shiki.lock` records the spelling of the first edge that reached the package. That spelling stays when a manifest writes the URL in another way: the lock is not stale, and only `shiki lock` rewrites it. Two spellings at the same commit and `subdir` are one package, and at two commits of one compatibility track they are `conflicting versions`.
+- An existing `shiki.lock` that holds one package once per spelling is read as it is, also with `--locked` and `--offline`, so no project breaks by updating `shiki`. Its types stay apart until the next `shiki lock` or `shiki update` merges the two entries. A merge that finds two commits of one track reports the conflict.
+- When a type mismatch (`SHK-T001`) names two types alike from different packages of the lock, the message adds where each comes from: `Token comes from different packages: common 1.0.0 (https://github.com/owner/common at 035a07492fdd), common 2.0.0 (... at 2c037c9b332c)`.
+
 ### 9. Supply-Chain Safety Summary on `shiki add`
 
 During `shiki add`, `shiki` parses all `.shiki` modules in the added package (and its transitive dependencies) to collect declared `effects { ... }` as well as any `[capabilities]` / `[permissions]` entries in `shiki.toml`, and displays a clear summary:

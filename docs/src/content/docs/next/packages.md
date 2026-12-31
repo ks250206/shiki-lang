@@ -83,7 +83,9 @@ import geo_lib
 }
 ```
 
-`test` は読み込んだ依存先のテストも1回ずつ実行します。
+`test` はこのパッケージのテストだけを実行します。依存先のテストは、依存先のディレクトリで `shiki test` を実行して確かめます。
+
+`tests/` のファイルは自分のパッケージをパッケージ名で読み込みます。`src/report.shiki` は `import report` ではなく `import demo.report` と書きます。
 
 パッケージで `-o` を付けずに `shiki build` を実行すると、成果物を `src/` ではなく `shiki.toml` と同じ階層の `target/` に書きます（`target/main.wasm`、`--target js` なら `target/lib.js` と `target/lib.js.map` など）。`-o` を付けるとそのパスに書きます。
 
@@ -100,8 +102,9 @@ import geo_lib
 
 - **未知のセクション・キーの検証**: `shiki.toml` の未知のトップレベルセクション（例: `[dev-dependencies]`）や `[package]`・`[workspace]`・`[build]`・`[capabilities]`・`[permissions]`・`[lint]` 内の未知のキーは、マニフェストのパスとセクション・キー名を含む警告として標準エラーに出力されます（`--format json` 時は JSON 出力を汚さないよう抑制）。一方、`[dependencies]` エントリ内の未知のフィールドや競合するセレクタは [ADR 0098](https://github.com/ks250206/shiki-lang/blob/main/specification/0098-git-dependencies.md) に従い `SHK-I004` エラーとして拒否されます。
 - **最小 Shiki バージョン宣言（`[package].shiki`）**: `[package]` に `shiki = ">=0.11"` のような SemVer 条件を書くと、実行中の `shiki` CLI が条件を満たさない場合にパッケージ名・要求条件・現在の CLI バージョンを示してエラー（`SHK-I004`）で停止します。
-- **`[lint]` によるルール別重大度設定**: `[lint]` にルールコード（`SHK-W001`〜`SHK-W010`）またはルール名（`unused_parameter`、`formatting`、`unused_variable`、`unused_mut`、`unused_import`、`dead_function`、`unreachable_code`、`invalid_allow`、`unreachable_arm`、`lost_groups`）をキーとして `"allow"`（抑制）・`"warn"`（警告出力のみで終了コード 0）・`"deny"`（エラー出力で終了コード 1）を指定できます。
+- **`[lint]` によるルール別重大度設定**: `[lint]` にルールコード（`SHK-W001`〜`SHK-W010`）またはルール名（`unused_parameter`、`formatting`、`unused_variable`、`unused_mut`、`unused_import`、`dead_function`、`unreachable_code`、`invalid_allow`、`unreachable_arm`、`lost_groups`）をキーとして `"allow"`（抑制）・`"warn"`（警告出力のみで終了コード 0）・`"deny"`（エラー出力で終了コード 1）を指定できます。`shiki lint --deny-warnings` は、残った警告が `"warn"` でも終了コード 1 にします。
 - **`[capabilities]` / `[permissions]` は自己申告メタデータ専用**: マニフェスト内の `[capabilities]` や `[permissions]` は `shiki add` での確認用に表示される**自己申告のメタデータのみ**であり、**実行時権限を一切付与しません**。ファイル・ネットワーク・データベース・プロセスなどの実行時権限は、必ず `--policy`（[エフェクト・権限リファレンス](../../reference/effects/)）で明示的に許可してください。
+- **`[statements]` でライブラリの SQL を配布**: `sqlite`・`postgres` をキーに、パッケージ内の JSON ファイル（文の名前から SQL へのオブジェクト）を指定します。内容はパッケージの SHA-256 に含まれ、`shiki.lock` が固定します。宣言だけでは権限を与えません。利用するアプリがポリシーの `statements_from` に名前を書いたときだけ許可されます（[データベースのガイド](../../guide/database/)）。パッケージの外を指すパス、シンボリックリンク、重複した名前は `SHK-I004` で拒否します。
 
 ## ワークスペース一括実行（`[workspace]`）
 
@@ -123,11 +126,12 @@ shiki build --workspace --target js
 # 特定メンバーのみ実行（複数指定・カンマ区切り可）
 shiki test -p core-lib
 shiki check -p core-lib -p cli-app
+shiki run -p cli-app                      # 1 つのメンバーを実行する
 shiki check --workspace -p core-lib       # --workspace と -p の併用時は指定メンバーに絞り込む
 shiki check --workspace ./path/to/ws      # DIRECTORY からワークスペースを探索する
 ```
 
-- **対応コマンドと既定動作**: `fmt`・`check`・`lint`・`test`・`doc`・`build` の 6 コマンドが `--workspace` および `-p <member>` / `--package <member>` に対応します。仮想ワークスペースルートでパスを省略して実行すると、既定でワークスペース全体を実行します。非対応コマンドへの `--workspace` / `-p` 指定は終了コード 2 で拒否されます。
+- **対応コマンドと既定動作**: `fmt`・`check`・`lint`・`test`・`doc`・`build` の 6 コマンドが `--workspace` および `-p <member>` / `--package <member>` に対応します。仮想ワークスペースルートでパスを省略して実行すると、既定でワークスペース全体を実行します。`run` は `-p` で選んだ 1 メンバーだけを実行し、`--workspace` には対応しません。非対応コマンドへの `--workspace` / `-p` 指定は終了コード 2 で拒否されます。
 - **フラグとパスの組み合わせ規則**:
   - `--workspace -p a`（または `--workspace --package=a`）: ワークスペースモードで対象をメンバー `a` に絞り込みます。
   - `--workspace DIRECTORY` / `-p a DIRECTORY`: `DIRECTORY`（およびその親ディレクトリ）からワークスペースルートを探索します。

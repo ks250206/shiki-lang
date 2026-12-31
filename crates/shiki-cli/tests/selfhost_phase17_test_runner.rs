@@ -42,9 +42,8 @@ fn cli(dir: &Path) -> Option<Command> {
 }
 
 fn summary(out: &Output) -> Value {
-    let text = String::from_utf8_lossy(&out.stderr);
-    let event: Value = serde_json::from_str(text.lines().last().unwrap_or_default())
-        .unwrap_or_else(|_| panic!("{text}"));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let event: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{text}"));
     assert_eq!(event["schemaVersion"], 1, "{text}");
     assert!(event["tests"].is_array(), "{text}");
     event
@@ -155,7 +154,6 @@ fn one_link_distinct_children_and_capture() {
     // The diagnostic of the runtime is the failure, not output of the test.
     assert_eq!(tests[1]["stderr"], "SHK-B001 unsupported Core sentinel\n");
     assert_eq!(tests[2]["stdout"], "still here\n");
-    assert!(out.stdout.is_empty());
     let xml = fs::read_to_string(dir.join("results.xml")).unwrap();
     for snippet in [
         "<system-out>started-once",

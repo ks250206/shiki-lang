@@ -195,6 +195,9 @@
         end
       end
     end
+    ;; Begin bodies
+    local.get $src call $declare
+    ;; End bodies
     local.get $src i32.load offset=24 local.get $src i32.load offset=28 local.get $r call $fields
     local.get $r i32.load8_u if i32.const 0 return end
     local.get $r i32.load offset=4 call $new-request local.set $req

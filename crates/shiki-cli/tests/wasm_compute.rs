@@ -173,7 +173,10 @@ macro_rules! shared {
         }
     })* };
 }
-shared! { sparse_direct zstd formats pde_operators safetensors_files map_versions bigint_words }
+shared! {
+    sparse_direct zstd formats pde_operators safetensors_files ranges_and_text library_snapshots
+    map_versions bigint_words
+}
 
 /// Numbers beyond 32 bits, for which the WASI provider has a message of its own,
 /// and one byte too many for zstd, which the packed codec of Native takes.

@@ -48,6 +48,7 @@ pub mod host_source;
 mod imports;
 pub mod incremental;
 pub mod json_capture;
+pub mod library_sql;
 pub mod origin;
 mod provider_link;
 pub mod runtime_cache;

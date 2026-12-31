@@ -193,7 +193,11 @@ fn use_it(s: dyn Show[Int]) -> Int {\n\
 }\n";
     fs::write(dir.path().join("single.shiki"), single_src).unwrap();
 
-    let out = run_stage2(dir.path(), &stage, &["inspect", "single.shiki"]);
+    let out = run_stage2(
+        dir.path(),
+        &stage,
+        &["inspect", "single.shiki", "--format=json"],
+    );
     assert!(
         out.status.success(),
         "inspect failed on Phase 17 syntax: {}",
@@ -284,7 +288,11 @@ fn use_it(s: dyn Show[Int]) -> Int {\n\
     fs::write(dir.path().join("dynlib.shiki"), &lib_src).unwrap();
     fs::write(dir.path().join("multi.shiki"), entry_src).unwrap();
 
-    let multi_inspect = run_stage2(dir.path(), &stage, &["inspect", "multi.shiki"]);
+    let multi_inspect = run_stage2(
+        dir.path(),
+        &stage,
+        &["inspect", "multi.shiki", "--format=json"],
+    );
     assert!(
         multi_inspect.status.success(),
         "multi inspect failed: {}",
@@ -375,7 +383,11 @@ fn use_it(s: dyn Show[Int]) -> Int {\n\
     //    and tampered `startByte` in a v2 patch must always be rejected with `SHK-H002`.
     let macro_hole_src = "macro mk_hole() -> Int { ?from_macro }\nfn f() -> Int { mk_hole!() }\n";
     fs::write(dir.path().join("macro_hole.shiki"), macro_hole_src).unwrap();
-    let mh = run_stage2(dir.path(), &stage, &["inspect", "macro_hole.shiki"]);
+    let mh = run_stage2(
+        dir.path(),
+        &stage,
+        &["inspect", "macro_hole.shiki", "--format=json"],
+    );
     assert!(
         !mh.status.success() && mh.stdout.is_empty(),
         "macro-generated synthetic hole must be refused"
@@ -412,7 +424,7 @@ fn inspect_patch_and_mcp_fail_closed_with_shk_b002_on_stage0_only_builds() {
     .unwrap();
 
     for args in [
-        &["inspect", "main.shiki"][..],
+        &["inspect", "main.shiki", "--format=json"][..],
         &["patch", "main.shiki", "patch.json"][..],
     ] {
         let out = run_stage0(dir.path(), args);
@@ -1007,7 +1019,11 @@ fn inspect_patch_and_mcp_support_stage2_stdlib_providers_and_hidden_modules() {
     let text_src =
         "import std.text\nfn norm(s: String) -> Result[String, String] { text.nfc(?input) }\n";
     fs::write(dir.path().join("text_case.shiki"), text_src).unwrap();
-    let out = run_stage2(dir.path(), &stage, &["inspect", "text_case.shiki"]);
+    let out = run_stage2(
+        dir.path(),
+        &stage,
+        &["inspect", "text_case.shiki", "--format=json"],
+    );
     assert!(
         out.status.success(),
         "inspect failed on std.text: {}",
@@ -1100,7 +1116,7 @@ fn inspect_patch_and_mcp_support_stage2_stdlib_providers_and_hidden_modules() {
         ),
     ] {
         fs::write(dir.path().join(name), src).unwrap();
-        let res = run_stage2(dir.path(), &stage, &["inspect", name]);
+        let res = run_stage2(dir.path(), &stage, &["inspect", name, "--format=json"]);
         assert!(
             res.status.success(),
             "inspect failed on {name}: {}",
@@ -1117,7 +1133,11 @@ fn inspect_patch_and_mcp_support_stage2_stdlib_providers_and_hidden_modules() {
     //    (hidden `std.octets` resolves types without leaking into user-facing revisions).
     let bytes_src = "fn extra_len(b: Bytes) -> Int { b.len() + ?delta }\n";
     fs::write(dir.path().join("bytes_case.shiki"), bytes_src).unwrap();
-    let b_out = run_stage2(dir.path(), &stage, &["inspect", "bytes_case.shiki"]);
+    let b_out = run_stage2(
+        dir.path(),
+        &stage,
+        &["inspect", "bytes_case.shiki", "--format=json"],
+    );
     assert!(
         b_out.status.success(),
         "inspect failed on Bytes without import: {}",
@@ -1148,5 +1168,32 @@ fn inspect_patch_and_mcp_support_stage2_stdlib_providers_and_hidden_modules() {
     assert_eq!(
         String::from_utf8(b_patched.stdout).unwrap(),
         bytes_src.replace("?delta", "(1)")
+    );
+}
+
+#[test]
+fn repl_evaluates_interpolated_strings_and_imports_with_stage2() {
+    let Some(stage) = stage2_bin() else {
+        eprintln!("skipping Stage 2 repl tests (no Stage 2 binary)");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("helper.shiki"),
+        "pub fn tag(x: Int) -> String { f\"<{x}>\" }\n",
+    )
+    .unwrap();
+    let out = run_repl(
+        dir.path(),
+        stage.as_deref(),
+        false,
+        "f\"{1 + 1}\"\nlet n = 4\nfn wrap(x: Int) -> String { f\"[{x:>3}]\" }\nimport std.math\nimport helper\nwrap(n)\nprintln(f\"{math.sqrt2():.3} {helper.tag(n)}\")\n:type f\"{helper.tag(n)}\"\n:type math.sqrt2()\n:quit\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "2\n[  4]\n1.414 <4>\nString\nF64\n",
+        "{stderr}"
     );
 }

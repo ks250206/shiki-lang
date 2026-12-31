@@ -41,7 +41,7 @@ test('detects deleting an implemented command (fuzz) from help.rs and both docs'
 
 test('detects dropping a delegated flag (--impls in show) from help.rs and both docs', () => {
   const helpRs = realRead('crates/shiki-cli/src/help.rs')
-    .replace('shiki show NAME [--impls] [--json]', 'shiki show NAME [--json]')
+    .replace('shiki show NAME [--impls] [--json | --format json]', 'shiki show NAME [--json | --format json]')
     .replace(/\s*OptionSpec\s*\{\s*flags:\s*"--impls",[\s\S]*?\},/, '')
   const jaCli = realRead('docs/src/content/docs/reference/cli.md').replaceAll('--impls', '--removed-impls')
   const enCli = realRead('docs/src/content/docs/en/reference/cli.md').replaceAll('--impls', '--removed-impls')
@@ -74,8 +74,8 @@ test('rejects non-literal const identifier in OptionSpec flags and usage slice',
   )
 
   const helpRawUsage = realRead('crates/shiki-cli/src/help.rs').replace(
-    'usage: &["shiki show NAME [--impls] [--json]"],',
-    'usage: &[r"shiki show NAME [--impls] [--json]"],',
+    'usage: &["shiki show NAME [--impls] [--json | --format json]"],',
+    'usage: &[r"shiki show NAME [--impls] [--json | --format json]"],',
   )
   assert.throws(
     () => checkCliReference({ read: withOverrides({ 'crates/shiki-cli/src/help.rs': helpRawUsage }) }),
@@ -83,7 +83,7 @@ test('rejects non-literal const identifier in OptionSpec flags and usage slice',
   )
 
   const helpConstUsage = realRead('crates/shiki-cli/src/help.rs').replace(
-    'usage: &["shiki show NAME [--impls] [--json]"],',
+    'usage: &["shiki show NAME [--impls] [--json | --format json]"],',
     'usage: &[SHOW_USAGE],',
   )
   assert.throws(

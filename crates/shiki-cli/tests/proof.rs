@@ -2390,7 +2390,8 @@ fn compound_assignments_to_array_elements_use_the_whole_operator() {
 #[ignore = "requires z3 (CI)"]
 fn entry_module_functions_of_an_importing_program_are_still_checked() {
     // Linking names entry-module functions `@::name`: they are no
-    // generated helpers and keep every obligation.
+    // generated helpers and keep every obligation. The report shows the
+    // names of the source (#1137).
     let tmp = tempfile::tempdir().unwrap();
     fs::write(
         tmp.path().join("math.shiki"),
@@ -2412,9 +2413,9 @@ fn entry_module_functions_of_an_importing_program_are_still_checked() {
             .unwrap();
         let report = result(&out);
         let rows = statuses(&report);
-        assert_eq!(rows["@::go"]["status"], "proven", "{report}");
-        assert_eq!(rows["@::lie"]["status"], "disproven", "{report}");
-        assert_eq!(rows["math::twice"]["status"], "proven", "{report}");
+        assert_eq!(rows["go"]["status"], "proven", "{report}");
+        assert_eq!(rows["lie"]["status"], "disproven", "{report}");
+        assert_eq!(rows["math.twice"]["status"], "proven", "{report}");
         assert_eq!(report["status"], "unverified", "{report}");
     }
 }
@@ -2511,13 +2512,13 @@ const BYTES: &str = include_str!("../../shiki-syntax/std/bytes.shiki");
 const VERIFIED_STDLIB: &str = include_str!("../../../examples/verified-stdlib.shiki");
 /// The standard functions whose contracts `shiki prove` establishes.
 const CONTRACTED: [&str; 7] = [
-    "std::math::gcd",
-    "std::math::small_primes",
-    "std::math::reduce",
-    "std::math::gcd_nonnegative",
-    "std::numeric::inf",
-    "std::bytes::starts_with",
-    "std::bytes::ends_with",
+    "std.math.gcd",
+    "std.math.small_primes",
+    "std.math.reduce",
+    "std.math.gcd_nonnegative",
+    "std.numeric.inf",
+    "std.bytes.starts_with",
+    "std.bytes.ends_with",
 ];
 
 fn status<'a>(report: &'a Value, name: &str) -> &'a Value {
@@ -2525,8 +2526,7 @@ fn status<'a>(report: &'a Value, name: &str) -> &'a Value {
         .as_array()
         .unwrap()
         .iter()
-        // An entry file with imports qualifies its own names with `@::`.
-        .find(|r| r["function"] == name || r["function"] == format!("@::{name}"))
+        .find(|r| r["function"] == name)
         .unwrap_or_else(|| panic!("no row for {name}: {report}"))["status"]
 }
 
@@ -2556,10 +2556,10 @@ fn standard_lemmas_and_contracts_are_proven() {
         "{ints:?} {arrays:?}"
     );
     // Every declaration is a proven row: none is skipped or merely typed.
-    for name in ints.iter().map(|n| format!("std::proof::int::{n}")) {
+    for name in ints.iter().map(|n| format!("std.proof.int.{n}")) {
         assert_eq!(status(&report, &name), "proven", "{name}");
     }
-    for name in arrays.iter().map(|n| format!("std::proof::array::{n}")) {
+    for name in arrays.iter().map(|n| format!("std.proof.array.{n}")) {
         assert_eq!(status(&report, &name), "proven", "{name}");
     }
     for name in CONTRACTED {
@@ -2574,12 +2574,7 @@ fn standard_lemmas_and_contracts_are_proven() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|r| {
-            r["function"]
-                .as_str()
-                .unwrap()
-                .starts_with("std::numeric::")
-        })
+        .filter(|r| r["function"].as_str().unwrap().starts_with("std.numeric."))
         .filter(|r| r["status"] != "typed")
         .count();
     assert_eq!(numeric, 1, "{report}");

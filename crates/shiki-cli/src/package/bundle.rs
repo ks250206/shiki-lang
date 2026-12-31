@@ -1,7 +1,11 @@
 //! Source archives are read in memory. Archive keys are never extracted to disk.
-use super::{Dependency, MANIFEST, ManifestWarning, Result, error, parse_manifest, valid_name};
+use super::{
+    Dependency, MANIFEST, ManifestWarning, Result, error, manifest::statement_files,
+    parse_manifest, valid_name,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use shiki_interpreter::Statements;
 use shiki_syntax::{Effects, Program};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,6 +67,48 @@ pub fn write(file: &Path, bytes: &[u8], replace: bool) -> Result<()> {
 pub struct Bundle {
     pub manifest: String,
     pub sources: BTreeMap<String, String>,
+    /// The SQL of `[statements]` by driver and name (ADR 0474). A package
+    /// without that section keeps the bytes and the hash it always had.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub statements: BTreeMap<String, Statements>,
+}
+
+/// A JSON object of SQL by name. A name written twice is an error: readers
+/// that keep different ones would approve different SQL.
+struct StatementFile(Statements);
+
+impl<'de> Deserialize<'de> for StatementFile {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Self, D::Error> {
+        struct Names;
+        impl<'de> serde::de::Visitor<'de> for Names {
+            type Value = StatementFile;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object of SQL texts by statement name")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut statements = Statements::new();
+                while let Some((name, sql)) = map.next_entry::<String, String>()? {
+                    if statements.contains_key(&name) {
+                        return Err(serde::de::Error::custom(format!(
+                            "statement {name:?} appears twice"
+                        )));
+                    }
+                    statements.insert(name, sql);
+                }
+                Ok(StatementFile(statements))
+            }
+        }
+        input.deserialize_map(Names)
+    }
+}
+
+/// Read one file of `[statements]`.
+pub fn statements(bytes: &[u8], file: &Path) -> Result<Statements> {
+    let StatementFile(statements) = serde_json::from_slice(bytes).map_err(|e| error(file, e))?;
+    Ok(statements)
 }
 
 impl Bundle {
@@ -98,7 +144,57 @@ impl Bundle {
                 }
             }
         }
-        Ok(Self { manifest, sources })
+        let file = root.join(MANIFEST);
+        let doc = manifest
+            .parse::<DocumentMut>()
+            .map_err(|e| error(&file, e))?;
+        let mut statements = BTreeMap::new();
+        for (driver, path) in statement_files(&doc, &file)? {
+            // Every directory on the way is a real one, so the file is
+            // inside the package.
+            let mut at = root.to_owned();
+            let (parents, name) = path.rsplit_once('/').unwrap_or(("", &path));
+            for part in parents.split('/').filter(|part| !part.is_empty()) {
+                at.push(part);
+                directory(&at, false)?;
+            }
+            at.push(name);
+            let bytes = read(&at, remaining)?;
+            remaining -= bytes.len();
+            statements.insert(driver, self::statements(&bytes, &at)?);
+        }
+        let bundle = Self {
+            manifest,
+            sources,
+            statements,
+        };
+        bundle.check_statements(&doc, &file)?;
+        Ok(bundle)
+    }
+
+    /// Whether the SQL belongs to the manifest and a policy could approve it.
+    /// A bundle from a registry or a cache says both itself.
+    pub fn check_statements(&self, doc: &DocumentMut, file: &Path) -> Result<()> {
+        let declared = statement_files(doc, file)?;
+        if !declared.keys().eq(self.statements.keys()) {
+            return Err(error(
+                file,
+                "the SQL statements of the bundle do not match [statements]",
+            ));
+        }
+        for (driver, statements) in &self.statements {
+            for (name, sql) in statements {
+                if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                    return Err(error(
+                        file,
+                        format!("invalid name {name:?} of a {driver} statement"),
+                    ));
+                }
+                shiki_interpreter::approve_statement(sql)
+                    .map_err(|_| error(file, format!("{driver} statement {name:?} is not a query or data change, so no policy can approve it")))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn encode(&self, file: &Path) -> Result<Vec<u8>> {

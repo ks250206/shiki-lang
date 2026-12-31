@@ -19,19 +19,26 @@ typedef struct {
 extern int shiki_jit_write(Context *, const void *, size_t);
 extern int shiki_jit_write_err(const void *, size_t);
 #endif
+/* Room for `len` more bytes of a memory sink, which count as written. NULL,
+   with the sink failed, if there is no memory for them. */
+static unsigned char *sink_space(Sink *sink, size_t len) {
+  if (sink->failed) return NULL;
+  if (len > SIZE_MAX - sink->used) { sink->failed = 1; return NULL; }
+  size_t n = sink->used + len;
+  if (n > sink->capacity) {
+    sink->capacity = n < SIZE_MAX / 2 ? 2 * n : n;
+    unsigned char *bytes = rt_realloc(sink->counts, sink->buffer, sink->capacity);
+    if (!bytes) { sink->failed = 1; return NULL; }
+    sink->buffer = bytes;
+  }
+  unsigned char *out = sink->buffer + sink->used;
+  sink->used = n;
+  return out;
+}
 static void write_bytes(Sink *sink, const void *p, size_t len) {
   if (!sink->stream) {
-    if (!len || sink->failed) return;
-    if (len > SIZE_MAX - sink->used) { sink->failed = 1; return; }
-    size_t n = sink->used + len;
-    if (n > sink->capacity) {
-      sink->capacity = n < SIZE_MAX / 2 ? 2 * n : n;
-      unsigned char *bytes = rt_realloc(sink->counts, sink->buffer, sink->capacity);
-      if (!bytes) { sink->failed = 1; return; }
-      sink->buffer = bytes;
-    }
-    rt_copy(sink->counts, sink->buffer + sink->used, p, len);
-    sink->used = n;
+    unsigned char *out = len ? sink_space(sink, len) : NULL;
+    if (out) rt_copy(sink->counts, out, p, len);
     return;
   }
 #ifdef SHIKI_JIT

@@ -463,3 +463,6 @@ impl Value {
     }
   }
 }
+
+// A map with text keys, under the name that `std.serde` gives its variant.
+pub fn object(fields: Array[(String, Value)]) -> Value { Dict(fields.iter().map(fn(f: (String, Value)) { (Str(f.0), f.1) }).collect()) }

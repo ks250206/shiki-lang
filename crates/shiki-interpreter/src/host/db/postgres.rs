@@ -13,7 +13,7 @@
 //!   text-format values. Transaction control is runtime-only simple queries.
 //! - A bounded pool keeps idle connections, checks each with `Sync` before
 //!   reuse and discards any connection left mid-protocol or mid-transaction.
-use super::{Cell, Driver, Kind, Limits, Param, Reply, Session, approved, block_on};
+use super::{Cell, Driver, Kind, Limits, Param, Reply, Session, approved, block_on, complete};
 use crate::host::{
     Bound, Control, LIMIT, Result,
     network::{client_config, dns_name},
@@ -108,7 +108,11 @@ pub(in crate::host) struct Config {
     row_limit: Bound<1000, 100_000>,
     #[serde(default)]
     result_limit: Bound<LIMIT, 1_048_576>,
-    statements: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) statements: BTreeMap<String, String>,
+    /// Libraries whose statements the policy also approves (ADR 0474).
+    #[serde(default)]
+    pub(super) statements_from: Vec<String>,
     #[serde(skip)]
     pool: Arc<Pool>,
 }
@@ -119,6 +123,7 @@ fn identifier(s: &str) -> bool {
 
 impl Config {
     pub(super) fn resolve(&mut self, base: &Path) -> Result<()> {
+        complete(&self.statements_from)?;
         if let Some(path) = &mut self.password_file {
             *path = std::path::absolute(base.join(&*path))?;
         }

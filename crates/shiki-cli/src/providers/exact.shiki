@@ -286,6 +286,13 @@ impl BigFloat {
     Ok(Self { canonical: value, bits: bits })
   }
 
+  // The forms of the other exact numbers, which take the operand alone. The
+  // result has the larger precision of the two and rounds half to even.
+  pub fn add_default(self: Self, other: Self) -> Result[Self, String] { self.add(other, self.bits.max(other.bits), HalfEven) }
+  pub fn sub_default(self: Self, other: Self) -> Result[Self, String] { self.sub(other, self.bits.max(other.bits), HalfEven) }
+  pub fn mul_default(self: Self, other: Self) -> Result[Self, String] { self.mul(other, self.bits.max(other.bits), HalfEven) }
+  pub fn div_default(self: Self, other: Self) -> Result[Self, String] { self.div(other, self.bits.max(other.bits), HalfEven) }
+
   pub fn to_decimal(self: Self, scale: Int, rounding: Rounding) -> Result[Decimal, String] {
     Ok(Decimal { canonical: call("to_decimal", [Bytes.from_utf8("bigfloat"), Bytes.from_utf8(self.canonical), Bytes.from_utf8(scale.to_string()), Bytes.from_utf8(mode(rounding))])? })
   }

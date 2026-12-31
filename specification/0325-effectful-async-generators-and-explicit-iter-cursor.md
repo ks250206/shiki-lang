@@ -98,7 +98,12 @@ function for an async producer is an ordinary async function. JS thus
 awaits the operation that can suspend. Cleanup itself is synchronous.
 
 This initial lowering supports straight-line yields and a terminal
-`while` or `loop` with direct yields. Mutable state uses literal initializers.
+`while` or `loop` with direct yields. Mutable state takes any initializer,
+which runs on demand as a part of the first step that reaches it (#1131). Its
+type comes from the annotation, or from an initializer whose syntax shows it,
+such as a parameter, a literal or a call of a function of the same module.
+Otherwise it is the item type, so annotate state of another type. A `mut`
+parameter is state that starts from its argument.
 Values local to one step can be computed with arbitrary checked expressions,
 including `await`. General nested suspension, imported stream definitions,
 arbitrary stream parameters and storage in aggregates are outside this

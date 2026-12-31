@@ -6,6 +6,7 @@ mod c;
 mod cli;
 mod database;
 pub(crate) mod db;
+pub use db::{Statements, approve_statement};
 mod eventstore;
 mod files;
 mod gc;
@@ -15,6 +16,7 @@ mod jobs;
 pub(crate) use io::stdout as io_stdout;
 pub(crate) use stream::wraps;
 mod network;
+pub use network::https_key;
 mod process;
 mod rpc;
 mod serial;
@@ -82,6 +84,8 @@ pub struct Policy {
     #[serde(skip)]
     websocket_slots: OnceLock<Arc<tokio::sync::Semaphore>>,
     network: Vec<SocketAddr>,
+    /// HTTPS servers by name, whose addresses the host resolves (ADR 0472).
+    https_hosts: network::HttpsHosts,
     http3: Vec<SocketAddr>,
     // Separate from network/listen: a grant covers exactly one ordered UDP pair.
     webrtc: Vec<[SocketAddr; 2]>,
@@ -784,6 +788,9 @@ fn ints(v: &Value) -> Vec<i64> {
 
 /// Serde names an unknown field or variant and lists the expected ones.
 /// Add the closest expected name, which a long field list can hide.
+/// The statements of a library, by its name and the driver of a database.
+type Library<'l> = &'l mut dyn FnMut(&str, &str) -> std::result::Result<Statements, String>;
+
 fn with_closest(message: String) -> String {
     let Some(rest) = message
         .strip_prefix("unknown field `")
@@ -815,10 +822,38 @@ impl Policy {
         self
     }
 
+    /// Load a policy that contains every statement it approves. One with
+    /// `statements_from` is an error, as it is for a standalone program.
     pub fn load(path: &str) -> std::result::Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Self::read(path, &bytes, None)
+    }
+
+    /// Like `load` for the `bytes` already read from `path`, and with
+    /// `library(name, driver)` the statements of each library that a database
+    /// names in `statements_from` (ADR 0474).
+    pub fn parse_with(
+        path: &str,
+        bytes: &[u8],
+        library: &mut dyn FnMut(&str, &str) -> std::result::Result<Statements, String>,
+    ) -> std::result::Result<Self, String> {
+        Self::read(path, bytes, Some(library))
+    }
+
+    /// The approved statements of each entry of `databases`.
+    pub fn database_statements(&self) -> impl Iterator<Item = (&str, &Statements)> {
+        self.databases
+            .iter()
+            .map(|(name, grant)| (name.as_str(), grant.statements()))
+    }
+
+    fn read(
+        path: &str,
+        bytes: &[u8],
+        library: Option<Library<'_>>,
+    ) -> std::result::Result<Self, String> {
         let mut policy: Self =
-            serde_json::from_slice(&bytes).map_err(|e| with_closest(e.to_string()))?;
+            serde_json::from_slice(bytes).map_err(|e| with_closest(e.to_string()))?;
         for var in &policy.environment {
             if var.is_empty() || var.contains(['=', '\0']) {
                 return Err(format!("invalid environment variable name: '{var}'"));
@@ -836,6 +871,13 @@ impl Policy {
         }
         if let Some(db) = &mut policy.database {
             db.resolve(base).map_err(|e| e.to_string())?;
+        }
+        if let Some(library) = library {
+            for (name, grant) in &mut policy.databases {
+                grant
+                    .import(library)
+                    .map_err(|e| format!("database '{name}': {e}"))?;
+            }
         }
         for grant in policy.databases.values_mut() {
             grant.resolve(base).map_err(|e| e.to_string())?;
@@ -1256,6 +1298,11 @@ impl Policy {
         }
         if matches!(name, "Ai.generate_int" | "Ai.generate" | "Ai.chat") {
             return self.generate(name, a, schema).await;
+        }
+        if name == "Http.get"
+            && let Some(target) = self.https_hosts.target(name, text(&a[0]))
+        {
+            return self.https_host_get(target?, text(&a[1])).await;
         }
         let addr = text(&a[0]).parse::<SocketAddr>()?;
         if !self.network.contains(&addr) {

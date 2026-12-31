@@ -1065,23 +1065,37 @@ pub fn array_stencil2d(a: Array[F64], nx: Int, weights: Array[F64], edge: F64) -
 
 // ---- Map and Set -----------------------------------------------------------
 
-fn between[T](x: T, lo: T, hi: T, inclusive: Bool) -> Bool {
-  let c = intrinsic_value_key(x, hi)
-  intrinsic_value_key(x, lo) >= 0 && (c < 0 || (inclusive && c == 0))
+// The part of `t` with keys from `lo` on. Only the nodes on one search path are
+// new; whole subtrees are shared. The sizes are exact but the result is not
+// balanced, so nothing may edit it.
+fn tree_from[K, V](t: WgTree[K, V], lo: K) -> WgTree[K, V] {
+  match t {
+    WgEmpty => t,
+    WgNode(_, _, k, v, l, r) => if intrinsic_value_key(k, lo) < 0 { tree_from(r, lo) } else { node(k, v, tree_from(l, lo), r) },
+  }
 }
 
+fn tree_until[K, V](t: WgTree[K, V], hi: K, inclusive: Bool) -> WgTree[K, V] {
+  match t {
+    WgEmpty => t,
+    WgNode(_, _, k, v, l, r) => {
+      let d = intrinsic_value_key(k, hi)
+      if d < 0 || (inclusive && d == 0) { node(k, v, l, tree_until(r, hi, inclusive)) } else { tree_until(l, hi, inclusive) }
+    },
+  }
+}
+
+// Native takes a slice of the ordered index instead (`shiki-rt/c/sequence.c`).
+fn tree_range[K, V](t: WgTree[K, V], lo: K, hi: K, inclusive: Bool) -> WgTree[K, V] { tree_until(tree_from(t, lo), hi, inclusive) }
+
 pub fn map_range[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] {
-  array_iter(array_retain(map_items(m), fn(x: (K, V)) { between(x.0, lo, hi, false) }))
+  array_iter(tree_items(tree_range(m.root, lo, hi, false), []))
 }
 pub fn map_range_inclusive[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] {
-  array_iter(array_retain(map_items(m), fn(x: (K, V)) { between(x.0, lo, hi, true) }))
+  array_iter(tree_items(tree_range(m.root, lo, hi, true), []))
 }
-pub fn set_range[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] {
-  array_iter(array_retain(set_items(s), fn(x: T) { between(x, lo, hi, false) }))
-}
-pub fn set_range_inclusive[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] {
-  array_iter(array_retain(set_items(s), fn(x: T) { between(x, lo, hi, true) }))
-}
+pub fn set_range[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] { array_iter(sorted_keys(tree_range(s.root, lo, hi, false))) }
+pub fn set_range_inclusive[T](s: WgSet[T], lo: T, hi: T) -> WgIter[T] { array_iter(sorted_keys(tree_range(s.root, lo, hi, true))) }
 
 // ---- Deque and BinaryHeap --------------------------------------------------
 
@@ -1163,6 +1177,21 @@ pub fn string_eq_ignore_case(a: String, b: String) -> Bool { intrinsic_str_lower
 
 pub fn string_rsplit(s: String, sep: String) -> Array[String] { array_reverse(string_split(s, sep)) }
 
+// The first `limit` offsets of `matches`, without a search past the last one.
+fn first_matches(s: String, p: String, limit: Int) -> Array[Int] {
+  let n = s.byte_len()
+  let m = p.byte_len()
+  let mut out: Array[Int] = []
+  let mut at = 0
+  while out.len() < limit && at <= n {
+    let i = if m == 0 { at } else { find_from(s, p, at) }
+    if i < 0 { break }
+    out = out.push(i)
+    at = if m > 0 { i + m } else if i < n { next_boundary(s, i) } else { n + 1 }
+  }
+  out
+}
+
 pub fn string_splitn(s: String, n: Int, sep: String) -> WgOr[Array[String]] {
   if n < 0 {
     return count_error("splitn")
@@ -1170,21 +1199,21 @@ pub fn string_splitn(s: String, n: Int, sep: String) -> WgOr[Array[String]] {
   if n == 0 {
     return WgOk([])
   }
-  let parts = string_split(s, sep)
-  if parts.len() <= n {
-    return WgOk(parts)
+  let mut out: Array[String] = []
+  let mut last = 0
+  for i in first_matches(s, sep, n - 1) {
+    out = out.push(slice(s, last, i))
+    last = i + sep.byte_len()
   }
-  let mut start = 0
-  for i in 0..<n - 1 { start += parts[i].byte_len() + sep.byte_len() }
-  WgOk(range_of(parts, 0, n - 1).push(slice(s, start, s.byte_len())))
+  WgOk(out.push(slice(s, last, s.byte_len())))
 }
 
 pub fn string_replacen(s: String, from: String, to: String, n: Int) -> WgOr[String] {
   if n < 0 {
     return count_error("replacen")
   }
-  let at = matches(s, from)
-  let count = if at.len() < n { at.len() } else { n }
+  let at = first_matches(s, from, n)
+  let count = at.len()
   let len = s.byte_len()
   let m = from.byte_len()
   let grow = to.byte_len() - m

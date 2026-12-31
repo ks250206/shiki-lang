@@ -10,18 +10,26 @@ pub fn escape(text: String) -> String {
   out
 }
 
+// Decode `&amp;` `&lt;` `&gt;` `&quot;` `&apos;` and the numeric references
+// `&#65;` and `&#x41;` in one pass, so `&amp;lt;` becomes `&lt;`. Every other
+// `&` stays as written.
 pub fn unescape(text: String) -> String {
   if !text.contains("&") {
     return text
   }
-  let mut out = text
-  if out.contains("&#39;") { out = out.replace("&#39;", "'") }
-  if out.contains("&apos;") { out = out.replace("&apos;", "'") }
-  if out.contains("&quot;") { out = out.replace("&quot;", "\"") }
-  if out.contains("&gt;") { out = out.replace("&gt;", ">") }
-  if out.contains("&lt;") { out = out.replace("&lt;", "<") }
-  if out.contains("&amp;") { out = out.replace("&amp;", "&") }
-  out
+  let pieces = text.split("&")
+  let mut out: Array[String] = [pieces[0]]
+  for i in 1..<pieces.len() {
+    let piece = pieces[i]
+    match piece.split_once(";") {
+      Some((name, rest)) => match reference(name) {
+        Some(value) => { out = out.push(value).push(rest) },
+        None => { out = out.push("&").push(piece) },
+      },
+      None => { out = out.push("&").push(piece) },
+    }
+  }
+  out.join("")
 }
 
 // Scan plain text once without pulling the binary runtime into std.markdown.
@@ -182,4 +190,42 @@ pub fn void_tag(name: String, attrs: Array[(String, String)]) -> Result[String, 
   }
   let a = format_attrs(attrs)?
   Ok("<" + name + a + ">")
+}
+
+// The text of the reference `&name;`.
+fn reference(name: String) -> Option[String] {
+  match name {
+    "amp" => Some("&"),
+    "lt" => Some("<"),
+    "gt" => Some(">"),
+    "quot" => Some("\""),
+    "apos" => Some("'"),
+    _ => numeric_reference(name.strip_prefix("#")?),
+  }
+}
+
+// The scalars of the references 128 to 159, which HTML reads as windows-1252.
+const C1: Array[Int] = [
+  8364, 129, 8218, 402, 8222, 8230, 8224, 8225, 710, 8240, 352, 8249, 338, 141, 381, 143,
+  144, 8216, 8217, 8220, 8221, 8226, 8211, 8212, 732, 8482, 353, 8250, 339, 157, 382, 376,
+]
+
+// The WHATWG rules: a reference to 0, to a surrogate or beyond U+10FFFF is
+// U+FFFD. None unless every character is a digit.
+fn numeric_reference(body: String) -> Option[String] {
+  let hex = body.starts_with("x") || body.starts_with("X")
+  let digits = if hex { body.substring(1, body.len())? } else { body }
+  if digits.is_empty() {
+    return None
+  }
+  let radix = if hex { 16 } else { 10 }
+  let mut code = 0
+  for c in digits.chars() {
+    let digit = c.to_digit(radix)?
+    // Stop growing beyond the last scalar, however long the number is.
+    if code <= 1114111 { code = code * radix + digit }
+  }
+  if code >= 128 && code <= 159 { code = C1[code - 128] }
+  let scalar = if code == 0 { None } else { code.to_char() }
+  Some(scalar.unwrap_or('\u{FFFD}').to_string())
 }

@@ -1,0 +1,40 @@
+// Linear and bounded forms for `wasm_prelude.rs`, which puts each in place of
+// the function of the same name. They call the helpers of the Wasm prelude.
+
+// #1120: `tree_range` is in basic.shiki, which a program that names a range
+// method always links.
+fn tree_between[K, V](t: WgTree[K, V], lo: K, hi: K, last: Bool) -> Array[(K, V)] {
+  tree_all_items(tree_range(t, lo, hi, last))
+}
+
+// #1121: no search past the last separator that splits, and no copy of the
+// parts per part.
+pub fn string_splitn(s: String, n: Int, sep: String) -> WgOr[Array[String]] {
+  if n < 0 { return count_error("splitn") }
+  if n == 0 { return WgOk([]) }
+  let mut out: Array[String] = []
+  let mut count = 0
+  let mut last = 0
+  let mut at = if n > 1 { next_match(s, sep, -1) } else { -1 }
+  while at >= 0 {
+    out = std_append(out, count, slice(s, last, at))
+    count += 1
+    last = at + sep.byte_len()
+    at = if count < n - 1 { next_match(s, sep, at) } else { -1 }
+  }
+  WgOk(std_taken(std_append(out, count, slice(s, last, s.byte_len())), count + 1))
+}
+
+// #1121: each scalar goes to its final place in one buffer.
+pub fn string_reverse(s: String) -> String {
+  let n = s.byte_len()
+  if n < 2 { return s }
+  let mut bytes = std_filled(n, 0)
+  let mut i = 0
+  while i < n {
+    let next = next_boundary(s, i)
+    for k in i..<next { bytes = std_write(bytes, n - next + k - i, intrinsic_str_byte(s, k)) }
+    i = next
+  }
+  intrinsic_str_from_bytes(bytes)
+}

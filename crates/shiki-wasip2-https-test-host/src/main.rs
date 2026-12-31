@@ -220,6 +220,24 @@ async fn respond(
             eprintln!("verified chunked upload {LARGE}");
             return Ok(res.status(201).body(Frames::Large(LARGE))?);
         }
+        // #1128. An upload that declares its length, complete or aborted.
+        "/sized" | "/short" => {
+            ensure!(!req.headers().contains_key("transfer-encoding"));
+            let length = req.headers()["content-length"].to_str()?.to_owned();
+            let complete = path == "/sized";
+            let body = req.into_body().collect().await;
+            if body.is_ok() && !complete {
+                eprintln!("accepted a short upload {length}");
+            }
+            let text = match body {
+                Ok(body) => format!("{length} {}", body.to_bytes().len()),
+                Err(_) => {
+                    eprintln!("aborted sized upload {length}");
+                    length
+                }
+            };
+            return Ok(res.body(Frames::Bytes(Full::new(text.into())))?);
+        }
         "/events" => {
             return Ok(res
                 .header("content-type", "text/event-stream")

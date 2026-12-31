@@ -1925,7 +1925,7 @@ fn stage2_package_lint_and_doc_equal_the_results_of_each_module() {
     fs::create_dir_all(pkg.join("tests")).unwrap();
     fs::write(
         pkg.join("tests/all.shiki"),
-        "import base\n@test fn zero() { let extra = 1\n  assert base.y(base.origin()) == 0 }\n",
+        "import views.base\n@test fn zero() { let extra = 1\n  assert base.y(base.origin()) == 0 }\n",
     )
     .unwrap();
 
@@ -1935,7 +1935,7 @@ fn stage2_package_lint_and_doc_equal_the_results_of_each_module() {
     };
     let whole = json(&["lint", "--format=json", "."]);
     let files = whole["files"].as_array().unwrap();
-    assert!(files.len() >= 4, "{whole}");
+    assert_eq!(files.len(), 5, "{whole}");
     let mut codes = Vec::new();
     for file in files {
         let path = file["path"].as_str().unwrap();

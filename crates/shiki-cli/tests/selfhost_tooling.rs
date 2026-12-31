@@ -42,7 +42,7 @@ fn report(exe: &Path, dir: &Path, action: &str, filter: Option<&str>) -> Vec<Val
         "{cmd:?} {out:?}"
     );
     let bytes = if action == "test" {
-        out.stderr
+        [out.stderr, out.stdout].concat()
     } else {
         out.stdout
     };
@@ -434,7 +434,7 @@ fn runners(stage: &Path, dir: &Path) {
     }
     for target in ["pkg", "pkg/shiki.toml"] {
         let out = run(&["test", target, "--format=json"], 0);
-        let summary = serde_json::from_slice::<Value>(&out.stderr).unwrap();
+        let summary = serde_json::from_slice::<Value>(&out.stdout).unwrap();
         assert_eq!(summary["passed"], 2);
         assert_eq!(summary["tests"][0]["name"], "works");
         assert_eq!(summary["tests"][1]["name"], "extra.works");

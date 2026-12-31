@@ -1,8 +1,10 @@
 //! Explicit DNS, authenticated HTTPS, stream I/O and single-request HTTP.
 //! Resolving a name never authorizes an address. TLS connects to an exact
-//! granted numeric address, with a separately granted certificate identity.
+//! granted numeric address, with a separately granted certificate identity, or
+//! to a host that `https_hosts` names (ADR 0472).
 mod datagram;
 mod http3;
+mod https_hosts;
 mod listener;
 mod peers;
 mod smtp;
@@ -12,6 +14,8 @@ mod udp;
 
 use super::{Control, Error, LIMIT, Policy, Result, Value, array, files, http, string, text};
 pub(super) use datagram::{Grants as UdpGrants, canonical};
+pub use https_hosts::https_key;
+pub(super) use https_hosts::{HttpsHosts, Target};
 pub(super) use peers::{HttpClients, Peers, TcpListeners};
 use shiki_syntax::Literal;
 pub(super) use smtp::Grant as SmtpGrant;
@@ -224,6 +228,32 @@ impl Policy {
         Ok(TlsConnector::from(Arc::new(config))
             .connect(id, stream)
             .await?)
+    }
+
+    /// Verified TLS to a host that `https_hosts` names.
+    pub(super) async fn tls_connect_host(
+        &self,
+        op: &str,
+        target: &Target,
+        protocols: &[&[u8]],
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let id = dns_name(&target.name)?;
+        let (stream, address) = target.connect(op, &self.network, self.timeout()).await?;
+        let mut config = tls::host_config(&self.tls, &target.name, address)?;
+        config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+        Ok(TlsConnector::from(Arc::new(config))
+            .connect(id, stream)
+            .await?)
+    }
+
+    pub(super) async fn https_host_get(&self, target: Target, path: &str) -> Result<Value> {
+        if !path.starts_with('/') || path.len() > LIMIT {
+            return Err("invalid HTTPS path".into());
+        }
+        let stream = self.tls_connect_host("Http.get", &target, &[]).await?;
+        http(stream, target.authority(), path, None, self.receive_limit.0)
+            .await
+            .map(string)
     }
 
     pub(super) async fn tls_connect(

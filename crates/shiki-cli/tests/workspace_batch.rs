@@ -231,7 +231,8 @@ fn workspace_all_six_commands_and_package_filtering() {
     assert_eq!(test_stdout["workspace"], true);
     assert_eq!(test_stdout["status"], "ok");
     assert_eq!(test_stdout["members"][0]["tests"]["passed"], 1);
-    assert_eq!(test_stdout["members"][1]["tests"]["passed"], 2);
+    // The member runs its own test, not again the one of core-lib (#1134).
+    assert_eq!(test_stdout["members"][1]["tests"]["passed"], 1);
 
     // fmt --workspace --check --format json produces a single valid JSON document on stdout with empty stderr.
     let fmt_json = shiki(&ws, &["fmt", "--workspace", "--check", "--format", "json"]);

@@ -11,7 +11,7 @@ mod sexp;
 mod smt;
 mod tree;
 
-use super::{selected, vc};
+use super::{selected, shown, vc};
 use crate::ProofOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -236,10 +236,10 @@ fn verify(
         )
     {
         if !selected(f, checked, options.strict) {
-            rows.push(json!({"function":f.name.text,"status":"typed"}));
+            rows.push(json!({"function":shown(&f.name.text),"status":"typed"}));
             continue;
         }
-        let context = |reason: &str| format!("in {}: {reason}", f.name.text);
+        let context = |reason: &str| format!("in {}: {reason}", shown(&f.name.text));
         let vc = vc::generate(f, p, checked, options.strict, true).map_err(|error| {
             let s = error.span;
             context(&format!(
@@ -254,7 +254,7 @@ fn verify(
             .transpose()?;
         let proof = check(f, vc, term, cert.queries.len(), &mut lean).map_err(context)?;
         rows.push(json!({
-            "function":f.name.text, "status":"kernel_checked",
+            "function":shown(&f.name.text), "status":"kernel_checked",
             "obligations":obligations, "branches":proof.refutations.len()
         }));
         cert.queries.push(proof);

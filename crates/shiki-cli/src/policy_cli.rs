@@ -22,7 +22,7 @@ use std::{
 };
 
 const POLICY_SCHEMA: u32 = 1;
-const VALID_TARGETS: &[&str] = &["interpreter", "native", "wasi", "wasm", "wasm-gc", "wasip2"];
+const VALID_TARGETS: &[&str] = &["interpreter", "native", "wasm", "wasm-gc", "wasip2"];
 
 type PolicyError = (Option<String>, String);
 type ModuleEffects = (Option<String>, Vec<String>);
@@ -31,7 +31,6 @@ type ModuleEffects = (Option<String>, Vec<String>);
 enum TargetKind {
     Interpreter,
     Native,
-    Wasi,
     Wasm,
     WasmGc,
     Wasip2,
@@ -42,7 +41,6 @@ impl TargetKind {
         match s {
             "interpreter" => Some(Self::Interpreter),
             "native" => Some(Self::Native),
-            "wasi" => Some(Self::Wasi),
             "wasm" => Some(Self::Wasm),
             "wasm-gc" => Some(Self::WasmGc),
             "wasip2" => Some(Self::Wasip2),
@@ -54,7 +52,6 @@ impl TargetKind {
         match self {
             Self::Interpreter => "interpreter",
             Self::Native => "native",
-            Self::Wasi => "wasi",
             Self::Wasm => "wasm",
             Self::WasmGc => "wasm-gc",
             Self::Wasip2 => "wasip2",
@@ -62,11 +59,17 @@ impl TargetKind {
     }
 
     fn is_wasi_family(self) -> bool {
-        matches!(self, Self::Wasi | Self::Wasm | Self::Wasip2)
+        matches!(self, Self::Wasm | Self::Wasip2)
     }
 
     fn is_wasip2(self) -> bool {
         matches!(self, Self::Wasip2)
+    }
+
+    /// Targets whose host resolves the names of `https_hosts` itself (ADR
+    /// 0459 and ADR 0472).
+    fn grants_https_hosts(self) -> bool {
+        matches!(self, Self::Interpreter | Self::Native | Self::Wasip2)
     }
 
     fn clock_defaults_allowed(self) -> bool {
@@ -81,7 +84,7 @@ impl TargetKind {
                 "console" | "clock" | "clock.sleep" | "effect.Clock" | "random" | "effect.Random"
             ),
             Self::Native => !matches!(cap, "unsafe.c_abs" | "unsafe.wit" | "unsafe.wit_apply"),
-            Self::Wasi | Self::Wasm => matches!(
+            Self::Wasm => matches!(
                 cap,
                 "console"
                     | "fs.read"
@@ -580,6 +583,13 @@ fn invalid_value(option: &str, value: Option<&str>, values: &[&str], json_mode: 
     policy_usage_error(&message, json_mode)
 }
 
+fn invalid_target(value: Option<&str>, json_mode: bool) -> ExitCode {
+    match value {
+        Some(v) => policy_usage_error(&crate::target_message(v, VALID_TARGETS), json_mode),
+        None => invalid_value("--target", None, VALID_TARGETS, json_mode),
+    }
+}
+
 fn parse_format_value(value: Option<&str>, json_hint: bool) -> Result<bool, ExitCode> {
     match value {
         Some("json") => Ok(true),
@@ -591,27 +601,103 @@ pub(crate) fn command(args: &[String]) -> ExitCode {
     let json_hint = wants_json(args);
     let Some((sub, rest)) = args.split_first() else {
         return policy_usage_error(
-            "missing subcommand for shiki policy; expected 'explain' or 'check'",
+            "missing subcommand for shiki policy; expected 'explain', 'check' or 'bundle'",
             json_hint,
         );
     };
     match sub.as_str() {
         "explain" => run_explain(rest),
         "check" => run_check(rest),
+        "bundle" => run_bundle(rest),
         "init" => policy_usage_error(
             "shiki policy does not provide 'init' because capability allowlists cannot be safely auto-generated; use 'shiki policy explain' and 'shiki policy check'",
             json_hint,
         ),
         other => {
-            let hint = shiki_syntax::suggest::did_you_mean(other, ["explain", "check"]);
+            let hint = shiki_syntax::suggest::did_you_mean(other, ["explain", "check", "bundle"]);
             policy_usage_error(
                 &format!(
-                    "unknown policy subcommand '{other}'{hint}; expected 'explain' or 'check'"
+                    "unknown policy subcommand '{other}'{hint}; expected 'explain', 'check' or 'bundle'"
                 ),
                 json_hint,
             )
         }
     }
+}
+
+/// `shiki policy bundle --policy FILE [-o FILE]` (ADR 0474): write the policy
+/// with the statements of its libraries, for programs that run without them.
+fn run_bundle(args: &[String]) -> ExitCode {
+    let mut policy: Option<&str> = None;
+    let mut output: Option<&str> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag == "--policy" => (flag, Some(value)),
+            _ => (arg.as_str(), None),
+        };
+        let slot = match flag {
+            "--policy" => &mut policy,
+            "-o" => &mut output,
+            _ if flag.starts_with('-') => {
+                let hint = shiki_syntax::suggest::did_you_mean(flag, ["--policy", "-o", "--help"]);
+                return policy_usage_error(
+                    &format!("unexpected option '{flag}' for shiki policy bundle{hint}"),
+                    false,
+                );
+            }
+            _ => {
+                return policy_usage_error(
+                    &format!("unexpected argument '{flag}' for shiki policy bundle"),
+                    false,
+                );
+            }
+        };
+        if slot.is_some() {
+            return policy_usage_error(&format!("duplicate option '{flag}'"), false);
+        }
+        let value = inline.or_else(|| iter.next().map(String::as_str));
+        let Some(value) = value.filter(|v| !v.is_empty()) else {
+            return policy_usage_error(&format!("missing value for '{flag}'"), false);
+        };
+        *slot = Some(value);
+    }
+    let Some(policy) = policy else {
+        return policy_usage_error("shiki policy bundle requires --policy FILE", false);
+    };
+    let fail = |path: &str, message: &str| {
+        policy_runtime_error("policy bundle", message, Some(path), false)
+    };
+    let text = match shiki_compiler::library_sql::bundle(policy) {
+        Ok(text) => text,
+        Err(e) => return fail(policy, &e),
+    };
+    let Some(output) = output else {
+        print!("{text}");
+        return ExitCode::SUCCESS;
+    };
+    // The names of the libraries are only in the source policy.
+    let same = |a: &Path, b: &Path| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let (source, target) = (Path::new(policy), Path::new(output));
+    if same(source, target) {
+        return fail(
+            output,
+            "the output would replace the policy it is made from",
+        );
+    }
+    if let Err(e) = package::write_output(target, text.as_bytes()) {
+        return fail(output, &e);
+    }
+    let directory = |file: &Path| match file.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+        _ => PathBuf::from("."),
+    };
+    if !same(&directory(source), &directory(target)) {
+        eprintln!(
+            "note: relative paths in a policy start at the directory of its file; {output} is in another directory than {policy}"
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_explain(args: &[String]) -> ExitCode {
@@ -814,7 +900,7 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
                 let val = iter.next().map(String::as_str);
                 if val.and_then(TargetKind::parse).is_none() {
-                    return invalid_value("--target", val, VALID_TARGETS, json_hint);
+                    return invalid_target(val, json_hint);
                 }
                 target_name = val.map(str::to_owned);
             }
@@ -824,7 +910,7 @@ fn run_check(args: &[String]) -> ExitCode {
                 }
                 let val = s.split_once('=').map(|(_, v)| v);
                 if val.and_then(TargetKind::parse).is_none() {
-                    return invalid_value("--target", val, VALID_TARGETS, json_hint);
+                    return invalid_target(val, json_hint);
                 }
                 target_name = val.map(str::to_owned);
             }
@@ -894,18 +980,27 @@ fn run_check(args: &[String]) -> ExitCode {
     };
 
     for req in &mut analysis.requirements {
-        if target.is_wasip2() && req.capability == "network.connect" {
+        if target.grants_https_hosts() && req.capability == "network.connect" {
+            // Only wasip2 grants plain HTTP by hostname too (ADR 0459).
             req.policy_fields = web_fields(req, true)
                 .iter()
+                .filter(|f| target.is_wasip2() || **f != "http")
                 .map(|s| (*s).to_owned())
                 .collect();
-        } else if !target.is_wasip2() {
-            req.policy_fields.retain(|f| f != "https_hosts");
+        }
+        if !target.is_wasip2() {
+            if !target.grants_https_hosts() {
+                req.policy_fields.retain(|f| f != "https_hosts");
+            }
             // A native URL is resolved dynamically and may need DNS and
             // pinned TLS. It is never a literal socket address.
+            // On those with hostname grants, one of them is enough.
             if req.operation.starts_with("std.web.fetch") {
                 req.capability = "effect.Network".into();
                 req.policy_fields = ["network", "dns", "tls"].map(String::from).into();
+                if target.grants_https_hosts() {
+                    req.policy_fields.push("https_hosts".into());
+                }
                 req.target = TargetValue::Unknown {
                     reason: "host-resolved URL".into(),
                 };
@@ -937,7 +1032,8 @@ fn run_check(args: &[String]) -> ExitCode {
     if let Ok(bytes) = fs::read(&policy_path)
         && let Ok(Value::Object(raw_map)) = serde_json::from_slice::<Value>(&bytes)
     {
-        let grants = PolicyGrants::from_json(&raw_map, target);
+        let mut grants = PolicyGrants::from_json(&raw_map, target);
+        grants.add_libraries(&raw_map, Path::new(&policy_path));
         evaluate_policy(
             &analysis,
             &grants,
@@ -3725,7 +3821,10 @@ struct PolicyGrants {
     signals: BTreeSet<String>,
     sqlite: bool,
     database: bool,
+    /// The policy's own statements of each database.
     databases: BTreeMap<String, BTreeSet<String>>,
+    /// Those of each library in its `statements_from`, by database.
+    library_statements: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     event_store: bool,
     ai: Option<AiServiceGrant>,
     ai_embed: Option<AiServiceGrant>,
@@ -3898,7 +3997,7 @@ impl PolicyGrants {
                 }
             }
         }
-        if target.is_wasip2()
+        if target.grants_https_hosts()
             && let Some(arr) = map.get("https_hosts").and_then(Value::as_array)
         {
             g.https_hosts.extend(
@@ -4119,6 +4218,40 @@ impl PolicyGrants {
         g
     }
 
+    /// Whether the policy approves `statement` for `database`, itself or
+    /// through a library.
+    fn approves(&self, database: &str, statement: &str) -> bool {
+        let own = self.databases.get(database);
+        let libraries = self.library_statements.get(database);
+        own.into_iter()
+            .chain(libraries.into_iter().flat_map(BTreeMap::values))
+            .any(|statements| statements.contains(statement))
+    }
+
+    /// Add the statements of libraries (ADR 0474). When one cannot be found,
+    /// the validation for the target already failed for that reason.
+    fn add_libraries(&mut self, map: &Map<String, Value>, policy: &Path) {
+        let mut source = shiki_compiler::library_sql::Source::new(policy);
+        for (database, config) in map
+            .get("databases")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let driver = config["driver"].as_str().unwrap_or_default();
+            for alias in config["statements_from"].as_array().into_iter().flatten() {
+                let Some(alias) = alias.as_str() else {
+                    continue;
+                };
+                if let Ok(statements) = source.statements(alias, driver) {
+                    let names = statements.keys().cloned().collect();
+                    let libraries = self.library_statements.entry(database.clone()).or_default();
+                    libraries.insert(alias.to_owned(), names);
+                }
+            }
+        }
+    }
+
     fn has_any_fs(&self) -> bool {
         self.fs_read || self.fs_create || self.fs_modify || self.fs_temp
     }
@@ -4214,6 +4347,24 @@ struct GrantUsage {
     wit: bool,
     wit_modules_all: bool,
     wit_modules: BTreeSet<String>,
+}
+
+impl GrantUsage {
+    /// A hostname destination also uses what lets it reach an internal
+    /// address or trust a private CA (ADR 0472): the `network` entries of its
+    /// port, and the `tls` entries of its name and port.
+    fn hostname(&mut self, key: &str, grants: &PolicyGrants) {
+        let Some((name, port)) = key.rsplit_once(':') else {
+            return;
+        };
+        self.network_ports.extend(port.parse::<u16>());
+        for (host, address) in &grants.tls {
+            let same = address.rsplit_once(':').is_some_and(|(_, p)| p == port);
+            if same && host.eq_ignore_ascii_case(name) {
+                self.tls_endpoints.insert((host.clone(), address.clone()));
+            }
+        }
+    }
 }
 
 fn evaluate_policy(
@@ -4457,13 +4608,16 @@ fn evaluate_policy(
             "network.connect" => {
                 let fields = web_fields(req, true);
                 let http = target.is_wasip2() && fields.contains(&"http");
-                let https = target.is_wasip2() && fields.contains(&"https_hosts");
+                let https = target.grants_https_hosts() && fields.contains(&"https_hosts");
                 let fetch = req.operation.starts_with("std.web.fetch");
                 match &req.target {
                     TargetValue::Literal(raw_addr) => {
                         let granted = if https {
                             let (_, authority) = web_destination(raw_addr, fetch);
                             compiler_host::wasi_policy::https_key(&authority).is_some_and(|key| {
+                                if !target.is_wasip2() {
+                                    usage.hostname(&key, grants);
+                                }
                                 usage.https_hosts.insert(key.clone());
                                 grants.https_hosts.contains(&key)
                             })
@@ -4513,6 +4667,7 @@ fn evaluate_policy(
                         usage.network_all = true;
                         usage.http_all |= http;
                         usage.https_all |= https;
+                        usage.tls_all |= https && !target.is_wasip2();
                         let any_granted = !grants.network.is_empty()
                             || (http && !grants.http.is_empty())
                             || (https && !grants.https_hosts.is_empty());
@@ -5294,7 +5449,7 @@ fn evaluate_policy(
                             "denied_target",
                             format!("database '{db}' is not granted in policy.databases"),
                         ),
-                        Some(stmts) if !stmts.contains(stmt) => push_err(
+                        Some(_) if !grants.approves(db, stmt) => push_err(
                             errors,
                             req,
                             "denied_target",
@@ -5308,7 +5463,7 @@ fn evaluate_policy(
                 TargetValue::Pair(_, stmt) => {
                     // `Db.query_in` / `Db.execute_in`: db handle is dynamic, statement is literal.
                     usage.databases_all = true;
-                    let approved = grants.databases.values().any(|stmts| stmts.contains(stmt));
+                    let approved = grants.databases.keys().any(|db| grants.approves(db, stmt));
                     if !approved {
                         push_err(
                             errors,
@@ -6324,6 +6479,16 @@ fn collect_unused_grants(
                             push(
                                 format!("databases[{db}].statements[{s}]"),
                                 "program does not invoke this statement",
+                            );
+                        }
+                    }
+                    // A library comes as a whole, so a single unused
+                    // statement of it is no excess grant.
+                    for (alias, names) in grants.library_statements.get(db).into_iter().flatten() {
+                        if used_stmts.is_disjoint(names) {
+                            push(
+                                format!("databases[{db}].statements_from[{alias}]"),
+                                "program does not invoke any statement of this library",
                             );
                         }
                     }

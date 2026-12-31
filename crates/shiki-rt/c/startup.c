@@ -147,7 +147,7 @@ static const char *permission_hint(const char *msg, size_t len) {
         {"Image", "; pass --policy FILE with files.root and files.allow"},
         {"Env", "; pass --policy FILE with environment"},
         {"Process", "; pass --policy FILE with processes"},
-        {"Http", "; pass --policy FILE with network"},
+        {"Http", "; pass --policy FILE with network, or https_hosts for https:// destinations"},
         {"Tcp", "; pass --policy FILE with network"},
         {"Udp", "; pass --policy FILE with network"},
         {"Dns", "; pass --policy FILE with network"},

@@ -333,7 +333,7 @@ fn named_and_default_arguments() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|row| row["function"] == "util::connect")
+            .any(|row| row["function"] == "util.connect")
     );
     let expected = "1\n2\n1\n10\n2\n3\n81\n92\n6\n9\n45\n7\nres=8080\nhi Ada\nhello\n2\n";
     assert_eq!(success(cli(&["run", "main.shiki"])), expected);

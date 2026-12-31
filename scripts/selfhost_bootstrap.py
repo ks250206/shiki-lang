@@ -118,7 +118,7 @@ def case(name, compiler, cwd, rust):
         return [p.returncode, name]
     if name == "test":
         src.write_text("@test fn good() { assert true }\n")
-        d = json.loads(run(compiler, "test", src.name, "--format=json").stderr)
+        d = json.loads(run(compiler, "test", src.name, "--format=json").stdout)
         require(d["passed"] == 1 and len(d["tests"]) == 1, d)
         del d["tests"][0]["durationMs"]
         return [0, d]

@@ -598,6 +598,11 @@ impl Expr {
     eval_node(self.root, vars, 0)
   }
 
+  // `eval` with the variables of a map.
+  pub fn eval_map(self: Self, vars: Map[String, F64]) -> Result[F64, String] {
+    eval_node(self.root, vars.entries().collect(), 0)
+  }
+
   pub fn diff(self: Self, var_name: String) -> Result[Self, String] {
     if node_count(self.root, 2048) > 2048 {
       return Err("expression exceeds max 2048 AST nodes for differentiation")

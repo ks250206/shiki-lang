@@ -196,12 +196,12 @@
   "proofs": {
     "examples/verified-stdlib.shiki": {
       "proven": [
-        "@::midpoint",
-        "@::last_digit",
-        "@::largest",
-        "@::total",
-        "@::reduced_denominator",
-        "@::is_png"
+        "midpoint",
+        "last_digit",
+        "largest",
+        "total",
+        "reduced_denominator",
+        "is_png"
       ]
     },
     "tests/proof/overflow.shiki": {

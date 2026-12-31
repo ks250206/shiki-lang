@@ -68,7 +68,7 @@ pub use testing::TestCase;
 mod standard;
 #[cfg(not(target_family = "wasm"))]
 pub use host::{
-    Policy,
+    Policy, Statements, approve_statement, https_key,
     wit::{wit_bindings, wit_bindings_from},
 };
 pub use standard::plot::render_plot_json;
@@ -110,6 +110,8 @@ pub use parallel_check::{check, collect_diagnostics, diagnostics, inspect};
 pub use types::{Markers, Ty, display_name};
 mod graph;
 mod linear;
+#[cfg(not(target_family = "wasm"))]
+mod locals;
 mod science;
 mod tensor;
 mod value;
@@ -117,11 +119,13 @@ mod views;
 #[cfg(not(target_family = "wasm"))]
 pub mod wgsl;
 pub use eval::{
-    CacheStats, Cell, MAX_CELLS, Notebook, NotebookOptions, Session, TestOptions, Widget,
-    WidgetInput,
+    Assemble, CacheStats, Cell, MAX_CELLS, Notebook, NotebookOptions, Session, SessionLoader,
+    TestOptions, Widget, WidgetInput,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use eval::{CliOutcome, Debugger, FunctionStats, LoopProfile, LoopStats};
+#[cfg(not(target_family = "wasm"))]
+pub use locals::Locals;
 #[cfg(not(target_family = "wasm"))]
 pub use shiki_wit::wit_schema;
 

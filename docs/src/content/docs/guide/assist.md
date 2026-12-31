@@ -17,11 +17,16 @@ fn twice(n: Int) -> Int { n * ?factor }
 shiki inspect twice.shiki
 ```
 
-結果には `revision`、Hole の名前、期待する型、UTF-8 のバイト位置が含まれます。Hole が残っている間は通常の検査・実行・ビルド・証明が失敗し、LSP も診断を出します。VS Code の「すべての参照を検索」では、現在のファイルとその依存先で同じ宣言を指す位置を調べられます。
+```text
+revision twice.shiki sha256:…
+twice.shiki:1:31: ?factor: Int
+```
+
+各 Hole の位置、名前、期待する型と、ソースの版を示す `revision` が表示されます。`--format json` を付けると、UTF-8 のバイト位置を含む JSON になります。Hole が残っている間は通常の検査・実行・ビルド・証明が失敗し、LSP も診断を出します。VS Code の「すべての参照を検索」では、現在のファイルとその依存先で同じ宣言を指す位置を調べられます。
 
 ## ソースの版と型を照合して編集する
 
-`inspect` で表示された `revision` を次のファイルに転記します。改行もハッシュに含まれます。
+`shiki inspect twice.shiki --format json` で表示された `revision` を次のファイルに転記します。改行もハッシュに含まれます。
 
 ```json title="edit.json"
 {
@@ -36,11 +41,11 @@ shiki inspect twice.shiki
 shiki patch twice.shiki edit.json
 ```
 
-`schemaVersion` が `1` の場合、単一ファイルにある1つの Hole を対象にします。置換式を括弧で囲み、変更後のプログラムを再検査します。成功すると新しいソースを標準出力に表示します。元のファイルは保持されます。
+`schemaVersion` が `1` の場合、単一ファイルにある1つの Hole を対象にします。置換式を括弧で囲み、変更後のプログラムを再検査します。成功すると新しいソースを標準出力に表示します。元のファイルは保持されます。`shiki patch --help` で入力の形式を確認できます。失敗したときは `edit.json:4:3: error[SHK-H002]: …` のように、直す位置と理由を表示します。`--format json` を付けると結果と診断が JSON になります。
 
 ### 複数ファイルをまとめて検査する
 
-次の2つのファイルを同じディレクトリに保存し、`shiki inspect main.shiki` を実行してみましょう。
+次の2つのファイルを同じディレクトリに保存し、`shiki inspect main.shiki --format json` を実行してみましょう。
 
 ```text title="main.shiki"
 import calc

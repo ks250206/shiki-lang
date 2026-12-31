@@ -29,19 +29,26 @@ impl Error {
 type Result<T> = std::result::Result<T, Error>;
 
 pub fn command(args: &[String]) -> ExitCode {
-    let json = args.iter().any(|arg| arg == "--json");
-    let impls = args.iter().any(|arg| arg == "--impls");
-    let name = args
-        .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map_or("", String::as_str);
-    let result = if name.is_empty()
-        || args.len() != 1 + usize::from(json) + usize::from(impls)
-        || name.split('.').any(str::is_empty)
-    {
+    let (mut json, mut impls, mut valid) = (false, false, true);
+    let mut names = vec![];
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        match arg {
+            "--impls" if !impls => impls = true,
+            "--json" | "--format=json" if !json => json = true,
+            "--format" if !json && rest.clone().next() == Some("json") => {
+                rest.next();
+                json = true;
+            }
+            _ if arg.starts_with('-') => valid = false,
+            _ => names.push(arg),
+        }
+    }
+    let name = names.first().copied().unwrap_or("");
+    let result = if !valid || names.len() != 1 || name.split('.').any(str::is_empty) {
         Err(Error::new(
             "usage",
-            "usage: shiki show NAME [--impls] [--json]",
+            "usage: shiki show NAME [--impls] [--json | --format json]",
         ))
     } else if crate::frontend::primary() != "stage2" {
         Err(Error::new(

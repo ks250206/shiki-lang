@@ -24,6 +24,7 @@ Runtime ABI v3（`sizeof(Header) == 80`）、Slot ABI v3、Provider ABI v1、Hos
 - **Rust CLI 側（`crates/shiki-cli/src/development.rs`）の責務境界**:
   - `frontend::primary() == "stage2"` のとき、単体ファイル・ディレクトリ・パッケージ・`--workspace` / `-p` のすべての `shiki lint` 経路を直接 Stage 2 `lint_stage2` にルーティングする（`SHK-B001` で拒否せず、レガシー `shiki_interpreter::check` へフォールバックしない）。
   - Rust 側は `// shiki-allow` 抑制および `SHK-W008` 検証、`shiki.toml` の `[lint]` 重大度設定（`allow` / `warn` / `deny`）、ホスト証明カーネル（`shiki_interpreter::kernel::verify`）による定理再検証（不正・循環・前方参照証明は `SHK-K001` で fail-closed）、Stage 2 フォーマッタ経由の `SHK-W002` 検査、`--fix` 安全性検証と適用、テキスト / JSON 出力、終了コード管理のみを担当する。
+  - 警告が残ると終了コードは 1 とする。`[lint]` で重大度を指定していない `SHK-W002` だけが残ったときは 0 とし、`--deny-warnings` はすべての警告で 1 とする（v0.14.3、#1137）。
   - Stage 0 のみビルドでは Phase 17 構文パッケージに対して従来どおり `SHK-B002` で fail-closed とする。
 
 ### 2. 非厳密・変換済みスパンに対する `shiki lint --fix` の安全拒否

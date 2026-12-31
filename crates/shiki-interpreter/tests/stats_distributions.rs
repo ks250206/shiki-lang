@@ -744,3 +744,17 @@ fn main() {{
 "#
     ));
 }
+
+/// Issue #1155: tails, extreme exponents, shifted samples and Complex.abs.
+#[test]
+fn extreme_values_keep_their_accuracy() {
+    let out = run(include_str!(
+        "../../shiki-cli/tests/fixtures/v0143/precision.shiki"
+    ))
+    .unwrap();
+    assert!(!out.contains("BAD"), "{out}");
+    assert_eq!(
+        out,
+        include_str!("../../shiki-cli/tests/fixtures/v0143/precision.txt")
+    );
+}

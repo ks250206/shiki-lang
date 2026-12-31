@@ -279,6 +279,26 @@ pub unsafe extern "C" fn shiki_host_v2_db_policy(json: Text, base: Text, error: 
 mod tests {
     use super::*;
 
+    /// ADR 0474: a program has no packages, so a policy that still names
+    /// libraries grants nothing.
+    #[test]
+    fn a_policy_that_names_libraries_is_refused() {
+        for driver in [
+            r#""driver":"sqlite","path":"unused.db""#,
+            r#""driver":"postgres","address":"127.0.0.1:1","user":"u","database":"d","auth":["trust"]"#,
+        ] {
+            let grant = |from: &str| {
+                let json = format!(r#"{{{driver},"statements":{{"a":"SELECT 1"}}{from}}}"#);
+                let mut grant: Grant = serde_json::from_str(&json).unwrap();
+                grant.resolve(Path::new(".")).map_err(|e| e.to_string())
+            };
+            assert_eq!(grant(""), Ok(()));
+            assert_eq!(grant(r#","statements_from":[]"#), Ok(()));
+            let error = grant(r#","statements_from":["tehai"]"#).unwrap_err();
+            assert!(error.contains("'shiki policy bundle'"), "{error}");
+        }
+    }
+
     #[test]
     fn a_transaction_in_use_is_busy() {
         let json = r#"{"driver":"sqlite","path":"unused.db","statements":{}}"#;

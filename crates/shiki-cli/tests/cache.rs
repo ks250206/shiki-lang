@@ -967,3 +967,50 @@ fn cache_help_and_usage_errors_return_expected_exit_codes() {
         );
     }
 }
+
+#[test]
+fn cache_info_shows_the_size_limit_of_the_incremental_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = tmp.path().join("cache");
+    let info = |value: Option<&str>, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        command
+            .args(["cache", "info"])
+            .args(args)
+            .current_dir(tmp.path())
+            .env("SHIKI_CACHE_DIR", &cache)
+            .env("SHIKI_TEST_CACHE", &cache)
+            .env_remove("SHIKI_CACHE_MAX_SIZE");
+        if let Some(value) = value {
+            command.env("SHIKI_CACHE_MAX_SIZE", value);
+        }
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        out
+    };
+    let gib = 1u64 << 30;
+    for (value, bytes, line) in [
+        (None, Some(gib), "incremental limit: 1.0 GiB"),
+        (Some(""), Some(gib), "incremental limit: 1.0 GiB"),
+        (Some("512M"), Some(gib / 2), "incremental limit: 512.0 MiB"),
+        (Some("3g"), Some(3 * gib), "incremental limit: 3.0 GiB"),
+        (Some("1000"), Some(1000), "incremental limit: 1000 B"),
+        (Some("0"), None, "incremental limit: none"),
+        (Some("unlimited"), None, "incremental limit: none"),
+    ] {
+        let out = info(value, &[]);
+        assert!(text(&out.stdout).contains(line), "{}", text(&out.stdout));
+        assert_eq!(text(&out.stderr), "", "{value:?}");
+        let json = parse_json(&info(value, &["--format", "json"]));
+        assert_eq!(
+            json["categories"]["build"]["incrementalLimitBytes"],
+            serde_json::json!(bytes),
+            "{value:?}"
+        );
+    }
+    // A mistake must not turn the limit off.
+    let out = info(Some("lots"), &[]);
+    assert!(text(&out.stdout).contains("incremental limit: 1.0 GiB"));
+    assert!(text(&out.stderr).contains("ignoring invalid SHIKI_CACHE_MAX_SIZE \"lots\""));
+    assert!(!cache.exists());
+}

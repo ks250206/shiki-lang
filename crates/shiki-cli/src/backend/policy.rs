@@ -29,6 +29,7 @@ pub fn native_policy(path: &str, target: &str) -> Result<(), String> {
             "starts",
             "receive_limit",
             "network",
+            "https_hosts",
             "listen",
             "http_clients",
             "tcp_listen",

@@ -35,6 +35,8 @@ mod kernel;
 mod lang_js_dx_batch;
 #[path = "layouts.rs"]
 mod layouts;
+#[path = "library_sql.rs"]
+mod library_sql;
 #[path = "local_packages.rs"]
 mod local_packages;
 #[path = "local_views.rs"]

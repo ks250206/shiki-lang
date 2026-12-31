@@ -639,7 +639,7 @@ v1.17 開発版は [ADR 0030](specification/0030-portable-science.md) に従い�
 
 独立に有効化できる通信機能の試作として [HTTP/3 クライアント](specification/0063-http3.md) と [WebRTC DataChannel のループバック](specification/0064-webrtc.md) を提供する。両者の UDP 権限は個別に指定する。許可した待受アドレスと相手とだけ通信する `Udp` ソケットは [ADR 0082](specification/0082-io-udp-glob.md) に従い、ポリシーの `udp` で許可する。
 
-ドライバーに依存しないデータベース操作 `Db.query`・`Db.execute`・`Db.begin`・`Db.query_in`・`Db.execute_in`・`Db.commit`・`Db.rollback` は [ADR 0102](specification/0102-database-trait-and-drivers.md) に従う。ゲストはポリシーの `databases` に登録したデータベースと文の名前、型付きの位置パラメータ（`Int`・`F64`・`Bool`・`String`・バイト列・`time.Timestamp`・`Option`）だけを渡し、どのドライバーにも任意の SQL を実行する経路はない。SQLite のファイルと、TLS・SCRAM-SHA-256・接続プールを備えた PostgreSQL v3 プロトコルのドライバーを提供し、`Db.handle` でサーバーなしに同じ型付きの変換を試験できる。
+ドライバーに依存しないデータベース操作 `Db.query`・`Db.execute`・`Db.begin`・`Db.query_in`・`Db.execute_in`・`Db.commit`・`Db.rollback` は [ADR 0102](specification/0102-database-trait-and-drivers.md) に従う。ゲストはポリシーの `databases` に登録したデータベースと文の名前、型付きの位置パラメータ（`Int`・`F64`・`Bool`・`String`・バイト列・`time.Timestamp`・`Option`）だけを渡し、どのドライバーにも任意の SQL を実行する経路はない。SQLite のファイルと、TLS・SCRAM-SHA-256・接続プールを備えた PostgreSQL v3 プロトコルのドライバーを提供し、`Db.handle` でサーバーなしに同じ型付きの変換を試験できる。ライブラリは SQL を `shiki.toml` の `[statements]` で配布でき、アプリはポリシーの `statements_from` にそのライブラリの名前を書いて許可する。内容は `shiki.lock` が固定し、`shiki policy bundle` が実行ファイル用の完結したポリシーを書く（[ADR 0474](specification/0474-library-sql-policy.md)）。
 
 ### 9.1 レイヤー
 
@@ -845,7 +845,7 @@ v0.2 開発版の [開発ツール](specification/0005-developer-tools.md) は `
 
 `--target wasm`、`--profile typed|checked|verified|strict`（optimization profile は別フラグ）、`--format json`、`--locked`、`--offline` を共通設計。標準出力と標準エラーを分離し、終了コード（0 成功、1 診断、2 CLI misuse、3 internal error 等）を固定。solver timeout/unknown は検証失敗として区別できる machine status を返す。formatter は単一の公式既定、idempotent、parse/format/parse で意味保持。lint は stable code、severity、suppression の理由を提供。LSP は diagnostics、hover、completion、goto、rename、semantic tokens、code action、inlay hints、signature help、proof goals、counterexamples を段階提供。
 
-`shiki test` は `@test` 付き関数を宣言順に実行し、失敗後も残りを実行して件数と失敗名を要約する。`@describe("name") { ... }` はテストをグループにし、名前を `group/fn` とする。`@before_each` と `@after_each` はスコープごとにひとつまでで、入れ子のブロックと `defer` と同じ順序で実行する。`@before_each` が返す値（フィクスチャ）を、そのスコープのテストと後処理は最初の引数として受け取る。前後処理は共有状態を変更せず値を受け渡し、作用は通常どおり `effects` で宣言する。`@test(cases = [...])` は閉じたリテラル（数値・文字列・文字・真偽値とそのタプル・配列）だけをケースとし、引数の型を静的に検査する。`@test(snapshot)` は返した `String` をソースの隣の `__snapshots__/<stem>.snap.json` と比較する。`@test(timeout_ms = N)` と `--timeout-ms` は呼び出しごとの期限を協調的に中止する。`--filter`、`--failed`（失敗の記録はユーザーのキャッシュに保存）、`-u`、`--watch`、`--coverage-lcov`、`--junit` を提供し、`--format json` の要約にはテストごとの結果を含める（[ADR 0087](specification/0087-test-runner.md)）。`@test` 関数は `Unit` のほか `Result[Unit, E]` と `Option[Unit]` を返せ、`Err(e)` と `None` は返した値を示す SHK-R011 の失敗になる（[ADR 0194](specification/0194-try-from-conversion-and-result-tests.md)）。
+`shiki test` は `@test` 付き関数を宣言順に実行し、失敗後も残りを実行して件数と失敗名を要約する。`@describe("name") { ... }` はテストをグループにし、名前を `group/fn` とする。`@before_each` と `@after_each` はスコープごとにひとつまでで、入れ子のブロックと `defer` と同じ順序で実行する。`@before_each` が返す値（フィクスチャ）を、そのスコープのテストと後処理は最初の引数として受け取る。前後処理は共有状態を変更せず値を受け渡し、作用は通常どおり `effects` で宣言する。`@test(cases = [...])` は閉じたリテラル（数値・文字列・文字・真偽値とそのタプル・配列）だけをケースとし、引数の型を静的に検査する。`@test(snapshot)` は返した `String` をソースの隣の `__snapshots__/<stem>.snap.json` と比較する。`@test(timeout_ms = N)` と `--timeout-ms` は呼び出しごとの期限を協調的に中止する。`--filter`、`--failed`（失敗の記録はユーザーのキャッシュに保存）、`-u`、`--watch`、`--coverage-lcov`、`--junit` を提供し、`--format json` の要約にはテストごとの結果を含める（[ADR 0087](specification/0087-test-runner.md)）。`--policy FILE` は `shiki run` と同じポリシーをテストに与え、なければホストの操作をすべて拒否する。`@test` 関数は `Unit` のほか `Result[Unit, E]` と `Option[Unit]` を返せ、`Err(e)` と `None` は返した値を示す SHK-R011 の失敗になる（[ADR 0194](specification/0194-try-from-conversion-and-result-tests.md)）。
 
 ### 11.2 AI 向けコンパイラ API
 
@@ -883,7 +883,7 @@ Playground は browser worker 上で parser/checker/interpreter/Wasm codegen を
 
 v0.2 開発版のネイティブ CLI は `shiki new`、`init`、`add <alias> --path <directory>`、`remove <alias>` とパッケージ単位の `check`、`run`、`test` を提供する。マニフェストの `[dependencies]` で `numbers = { path = "../numbers" }` のようにローカルパスを記述する。`import numbers` は依存先の `src/lib.shiki` を指す。各パッケージは自分の `src` と直接依存だけから import を解決する。
 
-v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。さらに [ADR 0098](specification/0098-git-dependencies.md) により、中央レジストリなしで Git / GitHub リポジトリを直接依存として指定できる（`shiki add <alias> --git <url> [--tag|--rev|--branch|--version] [--subdir]`）。コミットハッシュとパッケージ内容の SHA-256 の両方を `shiki.lock` に記録し、`--locked` でリタグ改ざんを検出、`--offline` でキャッシュのみから解決し、`shiki add` 時に要求される効果と権限の要約を表示する。以下は将来の拡張を含む設計案である。
+v0.9 開発版では `publish --registry DIR` でディレクトリに公開し、`add numbers --version '^0.1'` と `lock --registry DIR` で直接・間接依存の版と SHA-256 を `shiki.lock` に記録する。`--locked` は一致するロックを必須とし、`--offline` はさらにレジストリの参照を禁止する。`sbom` は検査後の依存グラフを CycloneDX 1.6 JSON で出力する。さらに [ADR 0098](specification/0098-git-dependencies.md) により、中央レジストリなしで Git / GitHub リポジトリを直接依存として指定できる（`shiki add <alias> --git <url> [--tag|--rev|--branch|--version] [--subdir]`）。コミットハッシュとパッケージ内容の SHA-256 の両方を `shiki.lock` に記録し、`--locked` でリタグ改ざんを検出、`--offline` でキャッシュのみから解決し、`shiki add` 時に要求される効果と権限の要約を表示する。末尾の `.git` や `/`、ホスト名の大文字小文字だけが違う URL は同じリポジトリとして扱う。以下は将来の拡張を含む設計案である。
 
 Semantic Versioning、workspace、依存解決、lockfile、再現可能ビルド、内容 hash、署名・provenance を設計に含める。source package を基本にし、prebuilt native/Wasm artifact は target・ABI・compiler version・features を記録。registry は namespaced package name（owner/name を候補）。依存は registry/git/path、git は commit pin。build script/macro は既定無権限で実行し、外部 IO を要求する場合は manifest で宣言して明示承認。依存パッケージが要求する effect と capability の一覧を表示し、lock 更新で権限が増える場合は警告。
 
@@ -1155,6 +1155,10 @@ v1.19 以降の機能は、関連する項目をまとめて開発版に収録�
 | [ADR 0469](specification/0469-postfix-await-expressions.md) | 式のどこでも使える後置の `.await` と、入れ子の前置 `await` を案内する lint（`SHK-W013`） |
 | [ADR 0470](specification/0470-trait-effect-parameters.md) | トレイトのエフェクトパラメータ（`trait Handler[effect e]`・`dyn Handler[Database]`） |
 | [ADR 0471](specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md) | クロージャの個数制限の廃止、標準ライブラリのインライン展開、ピボット判定の尺度 |
+| [ADR 0472](specification/0472-hostname-https-on-interpreter-and-native.md) | インタプリタと Native のホスト名限定 HTTPS 権限と社内アドレスの拒否 |
+| [ADR 0473](specification/0473-blocked-dense-kernels-and-accuracy.md) | 行列積・分解・多次元 FFT のブロック化、極端な値の統計の精度、非同期メソッドのレシーバー |
+| [ADR 0474](specification/0474-library-sql-policy.md) | ライブラリの SQL の配布（`[statements]`）、ポリシーの `statements_from`、`shiki policy bundle`、`main` から届く範囲の照合 |
+| [ADR 0475](specification/0475-non-finite-arrays-and-float-order.md) | `std.numpy` の NaN・無限大の伝播、浮動小数点の `cmp`、`to_exponential` と `repeat` の上限 |
 | [ADR 0477](specification/0477-wasm-map-tree-and-hash-table.md) | Wasm の `Map` を、16 件からハッシュ表で表す |
 | [ADR 0478](specification/0478-wasm-call-depth-and-heap-growth.md) | Wasm の呼び出しの深さ、小さな関数の展開、ヒープの伸長 |
 | [ADR 0479](specification/0479-wasi-bigint-guest-words.md) | WASI の `BigInt` の語をゲストに置き、和差と 1 語の積商を provider なしで計算する |

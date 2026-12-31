@@ -371,8 +371,13 @@ static uint64_t option_key(Frame *f, int some, double value) {
   assert(hash_key(f->counts, &immediate, &a) && hash_key(f->counts, &boxed, &b) && a == b);
   // Deep keys may exhaust the budget just before the payload.
   for (size_t n = 1; n <= 2; ++n) {
-    size_t left = n, right = n;
-    assert(key_hash(immediate, &left) == key_hash(boxed, &right) && left == right);
+    for (int checked = 0; checked <= 1; ++checked) {
+      int nested = 0;
+      size_t left = n, right = n;
+      assert(key_hash(immediate, &left, checked ? &nested : NULL) ==
+             key_hash(boxed, &right, checked ? &nested : NULL));
+      assert(left == right && !nested);
+    }
   }
   release(f, &boxed);
   release(f, &root);
@@ -1757,6 +1762,102 @@ static void byte_concat(Context *ctx, Frame *f) {
   free(s);
 }
 
+// Issue #1122. A key that holds a collection hashes and compares by content,
+// whether the hash meets the collection or stops before it. A flat key runs no
+// comparison with itself, so it reads no order.
+static void nested_keys(Frame *f) {
+  Counts before = *f->counts;
+  enum { WIDE = 80, N = 9 };
+  for (int far = 0; far <= 1; ++far) {
+    Slot fields[3][WIDE + 1], maps[3] = {{0}, {0}, {0}};
+    Desc named = {.name = "Key"}, map = {.name = "@WgMap"};
+    Header owner[3], held[3];
+    Slot keys[3];
+    size_t at = far ? WIDE : 0;
+    // The third has the entries of the others but for one value.
+    for (int k = 0; k < 3; ++k) {
+      owner[k] = (Header){.desc = &named, .strong = 1};
+      held[k] = (Header){.desc = &map, .strong = 1};
+      for (int i = 0; i < N; ++i) {
+        int64_t x = k ? N - 1 - i : i * 4 % N;
+        change(f, &maps[k], number(x), number(k == 2 && x == 3 ? -1 : x * x), 0);
+      }
+      for (size_t i = 0; i < at; ++i) fields[k][i] = number((int64_t)i);
+      held[k].fields = &maps[k];
+      held[k].len = 1;
+      held[k].depth = depth(maps[k]) + 1;
+      fields[k][at] = (Slot){.kind = RECORD, .owner = &held[k], .ptr = &maps[k], .u.len = 1};
+      owner[k].fields = fields[k];
+      owner[k].len = at + 1;
+      owner[k].depth = held[k].depth + 1;
+      keys[k] = (Slot){.kind = RECORD, .owner = &owner[k], .ptr = fields[k], .u.len = at + 1};
+    }
+    uint64_t a, b;
+    for (int k = 0; k < 2; ++k) assert(!sorted_buckets((Table *)maps[k].owner));
+    assert(hash_key(f->counts, &keys[0], &a) && hash_key(f->counts, &keys[1], &b) && a == b);
+    for (int k = 0; k < 2; ++k) assert(sorted_buckets((Table *)maps[k].owner));
+    // The hash reads the collection if it gets that far.
+    assert(hash_key(f->counts, &keys[2], &b) && (a != b) == !far);
+    Slot root = {0}, v;
+    change(f, &root, keys[0], number(5), 0);
+    assert(get_tree(f, &root, 0, keys[1], 32, &v) == 1 && project(v, 0).word == 5);
+    release(f, &v);
+    change(f, &root, keys[1], number(6), 0);
+    assert(tree_size(root) == 1);
+    assert(get_tree(f, &root, 0, keys[2], 32, &v) == 1 && !v.word);
+    change(f, &root, keys[2], number(7), 0);
+    assert(tree_size(root) == 2 && prepare_order(f->counts, root));
+    release(f, &root);
+    for (int k = 0; k < 3; ++k) release(f, &maps[k]);
+  }
+  assert(f->counts->alloc_count - before.alloc_count == f->counts->free_count - before.free_count);
+}
+
+// Issue #1120. Each range of a flat table, a HAMT and a tree with removed keys
+// against a scan, and the work of one: nothing is copied.
+static void tree_ranges(Frame *f) {
+  Slot root = {0};
+  Site site = {.dst = 0};
+  assert(seq_tree_range(f, &site, root, number(0), number(9), 1) != 1 || !tree_size(f->slots[0]));
+  release(f, &f->slots[0]);
+  int size = 0;
+  for (int step = 0; step < 3; ++step) {
+    for (int limit = step == 2 ? 0 : step ? 1500 : 40; size < limit; ++size)
+      change(f, &root, number(size * 733 % 1500 * 2), number(size), 0);
+    if (step == 2)
+      for (int i = 0; i < 1500; i += 3) change(f, &root, number(i * 2), number(0), 1);
+    assert(prepare_order(f->counts, root));
+    size_t copied = f->counts->copy_bytes, made = f->counts->alloc_count;
+    for (int64_t lo = -3; lo <= 3003; lo += 97) {
+      for (int64_t len = -5; len <= 700; len = len * 3 + 16) {
+        for (int inclusive = 0; inclusive <= 1; ++inclusive) {
+          int64_t hi = lo + len, previous = INT64_MIN;
+          assert(seq_tree_range(f, &site, root, number(lo), number(hi), inclusive) == 1);
+          Slot part = f->slots[0];
+          size_t expected = 0;
+          for (int64_t k = lo; k < hi + inclusive; ++k) {
+            Slot v;
+            if (k < 0 || k % 2 || k >= 3000) continue;
+            assert(get_tree(f, &root, 0, number(k), 32, &v) == 1);
+            expected += v.word != 0;
+            release(f, &v);
+          }
+          assert(tree_size(part) == expected);
+          const Rank *order = part.ptr;
+          for (size_t i = 0; i < expected; ++i) {
+            int64_t k = ordered_field(part, order[i], 0).word;
+            assert(k >= lo && k < hi + inclusive && k > previous);
+            previous = k;
+          }
+          release(f, &f->slots[0]);
+        }
+      }
+    }
+    assert(f->counts->copy_bytes == copied && f->counts->alloc_count == made);
+  }
+  release(f, &root);
+}
+
 int main(void) {
   hash_views();
   Slot crc = seq_crc32((Slot){.kind = BYTE_ARRAY, .ptr = "123456789", .u.len = 9});
@@ -1799,6 +1900,8 @@ int main(void) {
   persistent_maps(root);
   map_collisions(root);
   map_views(root);
+  nested_keys(root);
+  tree_ranges(root);
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
   parallel_maps();
   parallel_deques();

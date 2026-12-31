@@ -51,6 +51,7 @@ impl Rejection {
     fn locate(&self, event: &mut Value) {
         event["feature"] = json!(self.message);
         event["span"] = json!(self.span);
+        event["span"]["file"] = json!(super::shown_path(&self.span.file));
         event["line"] = json!(self.line);
         event["column"] = json!(self.column);
     }
@@ -139,7 +140,8 @@ pub fn report(
         }
     } else {
         if let Some(d) = rejection {
-            eprint!("{}:{}:{}: ", d.span.file, d.line, d.column);
+            let path = super::shown_path(&d.span.file);
+            eprint!("{path}:{}:{}: ", d.line, d.column);
         }
         eprintln!("{severity}[{code}]: {message}");
     }
@@ -217,6 +219,8 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
         if internal || recheck && rejection.code != "SHK-B001" {
             // Standalone compiler without a parent checker, or its own bug.
             if json {
+                let named = super::name_bundled(problem);
+                let problem = named.as_ref();
                 if let Ok(val) = serde_json::from_str::<Value>(problem) {
                     if !crate::json_capture::push_diagnostic(val) {
                         eprintln!("{problem}");
@@ -227,7 +231,7 @@ pub(super) fn finish(args: &[&str]) -> io::Result<Vec<String>> {
             } else {
                 eprintln!(
                     "{}:{}:{}: error[{}]: {}",
-                    rejection.span.file,
+                    super::shown_path(&rejection.span.file),
                     rejection.line,
                     rejection.column,
                     rejection.code,

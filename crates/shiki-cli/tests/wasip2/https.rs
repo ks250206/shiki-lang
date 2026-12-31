@@ -584,6 +584,24 @@ fn chunked_upload_download_and_split_events_in_both_worlds() {
     }
 }
 
+/// #1128. An upload with a declared length has no chunks. One that does not
+/// match its length is aborted.
+#[test]
+fn an_upload_declares_its_length() {
+    for g in guests() {
+        g.file("grants.json", STREAM_GRANTS);
+        for proxy in [false, true] {
+            program(&g, proxy, include_str!("body_length.shiki"));
+            let (calls, server) = run(&g, proxy, "stream");
+            assert_eq!(calls.matches("hook https api.test /sized\n").count(), 4);
+            assert_eq!(calls.matches("hook https api.test /short\n").count(), 3);
+            // The reset of a request may overtake its connection.
+            assert!(!server.contains("accepted a short upload"), "{server}");
+            assert!(server.matches("aborted sized upload 4").count() <= 3);
+        }
+    }
+}
+
 #[test]
 fn proxy_streams_incoming_and_outgoing_bodies_and_reuses_its_store() {
     for g in guests() {

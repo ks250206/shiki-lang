@@ -35,6 +35,8 @@ fn verify_page(path: &Path, fence: &str) -> usize {
         // `selfhost_phase17_linear` (ADR 0405) and `selfhost_postfix_await`
         // (ADR 0469) run such examples.
         let stage2 = opener.split_whitespace().any(|word| word == "stage2");
+        // Tests that need a policy (#1164) are checked here but not run.
+        let policy = opener.split_whitespace().any(|word| word == "policy");
         let location = format!("{}:{}", path.display(), line + 1);
         let mut source = String::new();
         loop {
@@ -70,9 +72,11 @@ fn verify_page(path: &Path, fence: &str) -> usize {
                 .run(&mut output)
                 .unwrap_or_else(|e| panic!("{location}: {e:?}"));
         }
-        checked
-            .tests(&mut output)
-            .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        if !policy {
+            checked
+                .tests(&mut output)
+                .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        }
         while lines.next_if(|(_, s)| s.trim().is_empty()).is_some() {}
         if lines
             .next_if(|(_, s)| *s == output_tag || *s == output_tag_en)
@@ -172,7 +176,7 @@ fn is_inline_policy_kv(s: &str) -> bool {
 }
 
 /// Extract and validate every fenced JSON block (```` ```json ```` or `~~~json`)
-/// and inline policy JSON snippet in `text` against `Policy::load`.
+/// and inline policy JSON snippet in `text` against the parser of `Policy`.
 fn validate_policy_doc(
     rel: &str,
     text: &str,
@@ -182,8 +186,10 @@ fn validate_policy_doc(
     let data_dir_str = data_dir.to_string_lossy().replace('\\', "\\\\");
     let validate = |line_no: usize, raw: &str| -> Result<(), String> {
         let rendered = raw.replace("/abs/path/to/data", &data_dir_str);
-        fs::write(policy_path, &rendered).map_err(|e| e.to_string())?;
-        shiki_interpreter::Policy::load(policy_path.to_str().unwrap())
+        // The CLI resolves `statements_from` (ADR 0474). Any library will do here.
+        let path = policy_path.to_str().unwrap();
+        let mut library = |_: &str, _: &str| Ok(shiki_interpreter::Statements::new());
+        shiki_interpreter::Policy::parse_with(path, rendered.as_bytes(), &mut library)
             .map(|_| ())
             .map_err(|e| {
                 format!("{rel}:{line_no}: invalid policy JSON snippet:\n{rendered}\nerror: {e}")
@@ -243,7 +249,7 @@ fn validate_policy_doc(
 
 /// Extract and validate every fenced JSON policy block and inline policy JSON
 /// snippet in the EN/JA effects reference, effects guide, and getting-started
-/// docs against the real `Policy::load` parser so broken policy docs cannot recur.
+/// docs against the real parser of `Policy` so broken policy docs cannot recur.
 #[test]
 fn effects_and_guide_policy_json_are_valid() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src/content/docs");

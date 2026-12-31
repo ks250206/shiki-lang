@@ -48,6 +48,20 @@ impl Endpoint {
     }
 }
 
+/// The verifying client for a host that `https_hosts` names. A `tls` entry for
+/// the same name and address still decides which certificates count, so the CA
+/// of an internal service, or a narrower one, also applies here (ADR 0472).
+pub(in crate::host) fn host_config(
+    tls: &[Endpoint],
+    name: &str,
+    address: SocketAddr,
+) -> Result<ClientConfig> {
+    let entry = tls
+        .iter()
+        .find(|e| super::canonical(e.address) == address && e.name.eq_ignore_ascii_case(name));
+    client_config(entry.and_then(|e| e.ca_der.as_deref()))
+}
+
 // Certificate and PKCS#8 key files belong to the policy, never to the program.
 // Resolve them once, relative to that same policy, before any listener starts.
 #[derive(Deserialize)]

@@ -402,12 +402,24 @@ pub fn convex_hull_2d(points: Array[Vec2]) -> Array[Int] {
 pub struct SpatialGrid3D {
   cell_size: F64,
   points: Array[Vec3],
-  buckets: Map[String, Array[Int]],
+  buckets: Map[Int, Array[Int]],
   invariant cell_size > 0.0
 }
 
-fn cell_key(ix: Int, iy: Int, iz: Int) -> String {
-  ix.to_string() + "," + iy.to_string() + "," + iz.to_string()
+// 21 bits of each coordinate. A query looks at 33 cells or fewer on each axis,
+// so its own cells have different keys. A cell that shares one of these keys is
+// millions of cells away, and `neighbors_within` drops its points by distance.
+fn cell_key(ix: Int, iy: Int, iz: Int) -> Int {
+  (ix & 2097151) << 42 | (iy & 2097151) << 21 | iz & 2097151
+}
+
+// Whether `d` is no longer than `radius`, for a radius of any size. A radius of
+// zero admits only the zero vector.
+fn within_radius(d: Vec3, radius: F64) -> Bool {
+  if d.x.abs() > radius || d.y.abs() > radius || d.z.abs() > radius {
+    return false
+  }
+  radius == 0.0 || Vec3 { x: d.x / radius, y: d.y / radius, z: d.z / radius }.norm_sq() <= 1.0
 }
 
 fn cell_coord(x: F64, cell_size: F64) -> Result[Int, String] {
@@ -419,14 +431,14 @@ pub fn spatial_grid3d(points: Array[Vec3], cell_size: F64) -> Result[SpatialGrid
     return Err("cell_size must be positive")
   }
   let n = points.len()
-  let mut keyed: Array[(String, Int)] = []
+  let mut keyed: Array[(Int, Int)] = []
   for i in 0..<n {
     let p = points[i]
     let key = cell_key(cell_coord(p.x, cell_size)?, cell_coord(p.y, cell_size)?, cell_coord(p.z, cell_size)?)
     keyed = keyed.push((key, i))
   }
-  let sorted = keyed.sort_by_key(fn(pair: (String, Int)) { pair.0 })
-  let mut buckets: Map[String, Array[Int]] = Map.new()
+  let sorted = keyed.sort_by_key(fn(pair: (Int, Int)) { pair.0 })
+  let mut buckets: Map[Int, Array[Int]] = Map.new()
   let mut i = 0
   while i < n {
     let key = sorted[i].0
@@ -458,15 +470,19 @@ impl SpatialGrid3D {
     let cy = cell_coord(query.y, self.cell_size)?
     let cz = cell_coord(query.z, self.cell_size)?
     let r2 = radius * radius
+    // Squares that overflow or lose digits cannot tell a near point from one in
+    // a distant cell with the same key. Compare in units of the radius then.
+    let scaled = !(r2 >= 1.0e-300 && r2.is_finite())
     let mut found: Array[Int] = []
     for dx in (-span)..=span {
       for dy in (-span)..=span {
         for dz in (-span)..=span {
-          let key = cell_key(cx + dx, cy + dy, cz + dz)
-          match self.buckets.get(key) {
+          match self.buckets.get(cell_key(cx + dx, cy + dy, cz + dz)) {
             Some(indices) => {
               for idx in indices {
-                if self.points[idx].sub(query).norm_sq() <= r2 {
+                let d = self.points[idx].sub(query)
+                let near = if scaled { within_radius(d, radius) } else { d.norm_sq() <= r2 }
+                if near {
                   found = found.push(idx)
                 }
               }

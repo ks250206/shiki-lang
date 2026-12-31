@@ -101,20 +101,43 @@ static int final_sigma(const unsigned char *p, size_t start, size_t end, size_t 
   }
   return 1;
 }
+/* The case of an ASCII run changes only its letters, one byte each. Without a
+   branch per byte the loop vectorizes. */
+static void ascii_case(unsigned char *out, const unsigned char *p, size_t n, int upper) {
+  const unsigned char first = upper ? 'a' : 'A';
+  for (size_t i = 0; i < n; ++i)
+    out[i] = (unsigned char)(p[i] ^ (((unsigned char)(p[i] - first) < 26) << 5));
+}
+static size_t ascii_run(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  for (uint64_t word; n - i >= sizeof word; i += sizeof word) {
+    memcpy(&word, p + i, sizeof word);
+    if (word & UINT64_C(0x8080808080808080)) break;
+  }
+  while (i < n && p[i] < 128) ++i;
+  return i;
+}
 /* Write at most `limit` bytes, but count the whole result in `size`: an
    oversized conversion reports it without the memory for it. */
 static int change_case(Sink *sink, Slot a, int upper, size_t limit, size_t *size) {
   const unsigned char *p = a.ptr;
   *size = 0;
   for (size_t i = 0; i < a.u.len;) {
-    size_t start = i;
-    U c = p[i++];
-    if (c >= 128) {
-      size_t rest = c < 224 ? 1 : c < 240 ? 2 : 3;
-      c &= 63u >> rest;
-      if (rest > a.u.len - i) return 0;
-      while (rest--) c = (c << 6) | (p[i++] & 63);
+    size_t start = i, run = ascii_run(p + i, a.u.len - i);
+    if (run) {
+      i += run;
+      *size += run;
+      if (*size > limit) continue;
+      unsigned char *out = sink_space(sink, run);
+      if (!out) return 1; // The caller reports the failed sink.
+      ascii_case(out, p + start, run, upper);
+      continue;
     }
+    U c = p[i++];
+    size_t rest = c < 224 ? 1 : c < 240 ? 2 : 3;
+    c &= 63u >> rest;
+    if (rest > a.u.len - i) return 0;
+    while (rest--) c = (c << 6) | (p[i++] & 63);
     size_t lo = 0, hi = sizeof case_map / sizeof *case_map;
     while (lo < hi) {
       size_t m = lo + (hi-lo)/2;

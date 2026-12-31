@@ -45,7 +45,9 @@ pub fn complex_neg(z: Complex[F64]) -> Complex[F64] { Complex(-z.real(), -z.imag
 pub fn complex_conj(z: Complex[F64]) -> Complex[F64] { Complex(z.real(), -z.imag()) }
 pub fn complex_is_finite(z: Complex[F64]) -> Bool { z.real().is_finite() && z.imag().is_finite() }
 pub fn complex_arg(z: Complex[F64]) -> F64 { z.imag().atan2(z.real()) }
-pub fn complex_abs(z: Complex[F64]) -> F64 { complex_length(z.real(), z.imag()) }
+pub fn complex_abs(z: Complex[F64]) -> F64 { z.real().hypot(z.imag()) }
+// The scaled length inside sqrt, ln, asin and atan. It may differ from hypot in
+// the last bit.
 fn complex_length(x: F64, y: F64) -> F64 {
   let s = x.abs().max(y.abs())
   if s == 0.0 || !s.is_finite() {

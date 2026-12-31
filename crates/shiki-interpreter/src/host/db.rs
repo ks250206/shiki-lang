@@ -24,6 +24,14 @@ use std::{
 };
 
 pub(crate) use crate::schema::TIMESTAMP;
+/// SQL by statement name.
+pub type Statements = BTreeMap<String, String>;
+
+/// Whether a policy may approve this SQL at all (ADR 0102).
+pub fn approve_statement(sql: &str) -> std::result::Result<(), String> {
+    approved(sql).map_err(|e| e.to_string())
+}
+
 /// One entry of the policy's `databases` map.
 #[derive(Deserialize)]
 #[serde(tag = "driver", rename_all = "lowercase")]
@@ -42,6 +50,45 @@ impl Grant {
             approved(sql)?;
         }
         Ok(())
+    }
+
+    /// Add the statements of the libraries in `statements_from` (ADR 0474).
+    /// `library` gives those of one library for one driver. No name may
+    /// appear twice, even with the same SQL: the policy would not say whose
+    /// statement it approves.
+    pub(super) fn import(
+        &mut self,
+        library: &mut dyn FnMut(&str, &str) -> std::result::Result<Statements, String>,
+    ) -> std::result::Result<(), String> {
+        let (driver, statements, from) = match self {
+            Self::Sqlite(c) => ("sqlite", &mut c.statements, &mut c.statements_from),
+            Self::Postgres(c) => ("postgres", &mut c.statements, &mut c.statements_from),
+        };
+        let mut origin: BTreeMap<String, String> = BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for name in std::mem::take(from) {
+            if !seen.insert(name.clone()) {
+                return Err(format!("statements_from names '{name}' twice"));
+            }
+            for (statement, sql) in library(&name, driver)? {
+                if statements.contains_key(&statement) {
+                    let other = match origin.get(&statement) {
+                        Some(library) => format!("of library '{library}'"),
+                        None => "of the policy itself".to_owned(),
+                    };
+                    return Err(format!(
+                        "statement '{statement}' of library '{name}' has the name of a statement {other}"
+                    ));
+                }
+                origin.insert(statement.clone(), name.clone());
+                statements.insert(statement, sql);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn statements(&self) -> &Statements {
+        self.driver().statements()
     }
 
     fn driver(&self) -> &dyn Driver {

@@ -961,3 +961,14 @@ pub fn all_close(a: Array[F64], b: Array[F64], opts: CloseOptions) -> Result[Boo
   }
   Ok(true)
 }
+
+// The exponent notation of an F64: one digit, `digits` more after the point,
+// and an exponent such as `e-7`, as `{:.3e}` of `format` writes it. None for a
+// NaN or an infinity, and unless `digits` is in 0..=18, as for `F64.to_fixed`.
+pub trait Exponential {
+  fn to_exponential(self: Self, digits: Int) -> Option[String]
+}
+
+impl Exponential for F64 {
+  fn to_exponential(self: Self, digits: Int) -> Option[String] { self.format("." + digits.to_string() + "e") }
+}

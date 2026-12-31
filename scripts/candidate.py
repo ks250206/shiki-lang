@@ -642,7 +642,7 @@ def smoke(work, version, target, revision=None):
             and abs(fit["peak_hz"] - 100) < 1e-10 and fit["rms_ohm"] < 1e-10, "EIS fit mismatch")
     tests = subprocess.run([work / EXE, "test", "examples/factorial.shiki", "--format=json"], cwd=work,
                            check=True, capture_output=True, timeout=30)
-    summary = json.loads(tests.stderr)
+    summary = json.loads(tests.stdout)
     require(
         summary.get("schemaVersion") == 1
         and summary.get("passed") == 1

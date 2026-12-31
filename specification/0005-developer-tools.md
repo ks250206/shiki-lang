@@ -10,7 +10,7 @@ Status — accepted for the development interpreter.
 
 ## Interactive execution
 
-`shiki repl` accepts declarations, statements and expressions. Each submission is checked in the context of previous successful inputs. Evaluation runs the new statements only. Failed inputs leave prior bindings intact. Already printed output cannot be undone. `:type` performs no evaluation. `:reset` discards the session. Imports are file-based and excluded from the REPL.
+`shiki repl` accepts declarations, statements and expressions. Each submission is checked in the context of previous successful inputs. Evaluation runs the new statements only. Failed inputs leave prior bindings intact. Already printed output cannot be undone. `:type` performs no evaluation. `:reset` discards the session. An import is a submission of its own and finds the standard library and the modules in the current directory, as `shiki run` does for a file there (added in v0.14.3, #1137).
 
 The browser editor has static completions. Formatting uses the current file in a fresh WASI instance, keeps the original document on errors and supports undo. No language server runs in the browser.
 

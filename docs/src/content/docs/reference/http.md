@@ -131,6 +131,46 @@ UDP は TCP の `network` とは別に、待受アドレスごとに通信相手
 
 `Https.get` は許可したアドレスへ直接接続し、`name` を証明書と照合します。DNS を使う場合も、名前解決だけでは新しい接続先は許可されません。[独自 CA と接続先を指定する例](../../guide/concurrency/)を参照してください。
 
+## ホスト名で許可する HTTPS
+
+公開 API の IP アドレスは予告なく変わります。`https_hosts` にホスト名を書き、宛先に `https://` とその名前を渡すと、アドレスを書かずに接続できます。`shiki run`、`--target native`、`--target wasip2` で同じ書き方を使えます。
+
+```shiki title="status.shiki"
+import std.http
+import std.web
+
+async fn main() effects { Async, Console, Network } {
+  let reply = await web.request("https://example.com", http.get("/"))
+  println(reply.map(fn(r: http.Response) { r.status }))
+}
+```
+
+```json title="policy.json"
+{"https_hosts": ["example.com"]}
+```
+
+```sh
+shiki run status.shiki --policy policy.json
+shiki policy check status.shiki --policy policy.json
+```
+
+- ASCII のホスト名と任意のポートを完全一致で照合します。ポートの既定値は 443 で、大文字と小文字は区別しません。ワイルドカード、IP アドレス、スキーム、パスを書くと `SHK-I005` になります。
+- 名前解決、接続、その名前での証明書の検証は 1 回の操作で行います。プログラムはアドレスを見ることも差し替えることもできません。
+- `Http.get`、`Http.post`、`Http.request`、`Http.connect` と、同じ宛先やクライアントを受け取る `std.web` の関数、`web.fetch` で使えます。`Https.*`、`web.https`、`Tcp.connect_tls`、WebSocket は従来どおり IP アドレスを指定し、`network` と `tls` で許可します。
+- `web.fetch` はリダイレクトのたびに許可を調べます。途中のホスト名とポートも、それぞれ `https_hosts` に書いてください。HTTPS から HTTP への転送は拒否します。
+- プロキシは使いません。環境変数のプロキシ設定も読みません。
+
+インタプリタと Native では、名前が `127.0.0.1`、`10.0.0.5`、`169.254.169.254` のような内部のアドレスを指すと接続を拒否します。許可した名前から社内のネットワークに入られるのを防ぐためです。社内のサーバーに接続するときは、そのアドレスとポートも `network` に書きます。独自の認証局の証明書を使っている場合は、同じ名前とアドレスの `tls` を加え、`ca_der` に証明書を指定します。
+
+```json
+{
+  "https_hosts": ["api.corp.example:8443"],
+  "network": ["10.0.0.5:8443"]
+}
+```
+
+WASI 0.2 では、名前解決と通信の制御をホストが担います。詳しい規則は [ADR 0472](https://github.com/ks250206/shiki-lang/blob/main/specification/0472-hostname-https-on-interpreter-and-native.md) にあります。
+
 ## WASI 0.2 の HTTP ハンドラー
 
 [`--target wasip2` でビルドする例](../../guide/http-server/) の公開関数 `handle(req: http.Request)` は、後ろに `scheme: String, authority: String` を追加できます。値がない場合は空文字列です。戻り値は `http.Response` または `Result[http.Response, String]` で、`Err` は本文のない 500 になります。ヘッダー値は UTF-8 です。アダプターはホストのメモリ制限内で最大 16 MiB の入力を蓄え、応答のバイト配列をクライアントが受け取る速さに合わせてストリームに書き込みます。非同期のハンドラーは複数の通信を同時に進め、`Task.timeout` で時間を制限できます。この一括処理形式では、本文の送受信の制限時間をホストで設定します。

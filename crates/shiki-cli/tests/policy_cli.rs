@@ -3,7 +3,7 @@
 //! - Fail-closed capability explanation (pure, Console/Fs/Network/Env/Clock/Random/Db,
 //!   dependency packages, dynamic `unknown` targets, host handlers, non-executing).
 //! - Pre-execution policy checking reusing `compiler_host.rs` target validators
-//!   across `--target interpreter`, `--target native`, `--target wasi`, and
+//!   across `--target interpreter`, `--target native`, `--target wasm`, and
 //!   `--target wasip2`.
 //! - Unused/overly-broad grant diagnostics, malformed/missing policy rejection,
 //!   and Phase 17 syntax compatibility (strictly non-executing `module-info`
@@ -99,7 +99,7 @@ fn help_and_usage_errors_follow_fail_closed_cli_contract() {
     // Missing subcommand -> exit 2
     let out = run(d, &["policy"]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(text(&out.stderr).contains("expected 'explain' or 'check'"));
+    assert!(text(&out.stderr).contains("expected 'explain', 'check' or 'bundle'"));
 
     // `policy init` is intentionally rejected (fail-closed)
     let out = run(d, &["policy", "init"]);
@@ -455,7 +455,7 @@ fn check_valid_missing_denied_and_malformed_policies() {
     )
     .unwrap();
 
-    // Exact minimal valid policy -> passes on interpreter, native, wasi, and wasip2!
+    // Exact minimal valid policy -> passes on interpreter, native, wasm, and wasip2!
     let valid_policy = d.join("valid.json");
     fs::write(
         &valid_policy,
@@ -463,7 +463,7 @@ fn check_valid_missing_denied_and_malformed_policies() {
     )
     .unwrap();
 
-    for target in ["interpreter", "native", "wasi", "wasip2"] {
+    for target in ["interpreter", "native", "wasm", "wasip2"] {
         let out = run(
             d,
             &[
@@ -623,7 +623,7 @@ fn check_reuses_compiler_host_target_validators() {
     let net_policy = d.join("net.json");
     fs::write(&net_policy, r#"{"network":["127.0.0.1:8080"]}"#).unwrap();
 
-    // Fails on `--target wasi` via wasi_policy::snapshot(..., false)
+    // Fails on `--target wasm` via wasi_policy::snapshot(..., false)
     let out_wasi = run(
         d,
         &[
@@ -633,7 +633,7 @@ fn check_reuses_compiler_host_target_validators() {
             "--policy",
             net_policy.to_str().unwrap(),
             "--target",
-            "wasi",
+            "wasm",
             "--json",
         ],
     );
@@ -692,7 +692,7 @@ fn check_reuses_compiler_host_target_validators() {
             "--policy",
             proc_policy.to_str().unwrap(),
             "--target",
-            "wasi",
+            "wasm",
             "--json",
         ],
     );
@@ -777,7 +777,7 @@ fn check_reuses_compiler_host_target_validators() {
     );
 
     // 4. Clock semantics differ by target: omitted clock is allowed on interpreter,
-    //    but denied on native/wasi; explicit `clock: false` is denied everywhere.
+    //    but denied on native/wasm; explicit `clock: false` is denied everywhere.
     fs::write(
         d.join("clock.shiki"),
         "async fn main() effects { Async, Clock } {\n  let _ = await Clock.now_millis()\n}\n",
@@ -822,7 +822,7 @@ fn check_reuses_compiler_host_target_validators() {
         .code(),
         Some(1)
     );
-    for target in ["native", "wasi"] {
+    for target in ["native", "wasm"] {
         assert_eq!(
             run(
                 d,
@@ -1562,7 +1562,7 @@ fn check_rejects_target_unsupported_operations_even_when_grant_exists() {
     )
     .unwrap();
 
-    // Must FAIL on --target wasi even though `files` grants read + modify!
+    // Must FAIL on --target wasm even though `files` grants read + modify!
     let out_wasi = run(
         d,
         &[
@@ -1572,7 +1572,7 @@ fn check_rejects_target_unsupported_operations_even_when_grant_exists() {
             "--policy",
             files_policy.to_str().unwrap(),
             "--target",
-            "wasi",
+            "wasm",
             "--json",
         ],
     );
@@ -1831,6 +1831,101 @@ async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{
             "{r}"
         );
         assert!(r["unusedGrants"].to_string().contains("api.test:443"));
+    }
+}
+
+/// ADR 0472. `shiki run` and native programs grant HTTPS by hostname too, but
+/// plain HTTP and every other socket still by address.
+#[test]
+fn hostname_https_grants_apply_to_the_interpreter_and_native() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for target in ["interpreter", "native"] {
+        let check = |call: &str, policy: &str, success: bool| {
+            fs::write(
+                d.join("main.shiki"),
+                format!(
+                    r#"import std.web
+import std.http
+async fn main() -> Result[Unit, String] effects {{ Async, Network }} {{
+  let c = web.client(web.client_options())?
+  let a = "https://api.test"
+  let _ = await {call}?
+  Ok(())
+}}"#
+                ),
+            )
+            .unwrap();
+            fs::write(d.join("policy.json"), policy).unwrap();
+            let mut args = vec!["policy", "check", "main.shiki", "--target", target];
+            args.extend(["--policy", "policy.json", "--json"]);
+            let out = run(d, &args);
+            assert_eq!(
+                out.status.success(),
+                success,
+                "{target} {call} {policy}: {out:?}"
+            );
+            parse_json(&out.stdout)
+        };
+        // `network` and `tls` let the second host be internal.
+        let grants = r#"{"https_hosts":["Api.Test","api.test:8443"],
+            "network":["10.0.0.5:8443","10.0.0.5:80"],
+            "tls":[{"address":"10.0.0.5:8443","name":"api.test","ca_der":null}]}"#;
+        for (call, unused) in [
+            (r#"Http.get("https://API.test:443","/")"#, 4),
+            (r#"Http.connect("https://api.test:8443")"#, 2),
+            (r#"web.request("https://api.test", http.get("/"))"#, 4),
+            (
+                r#"web.request_stream("https://api.test:8443", http.get("/"), web.stream_options())"#,
+                2,
+            ),
+        ] {
+            let r = check(call, grants, true);
+            assert_eq!(
+                r["requirements"][0]["policyFields"],
+                serde_json::json!(["https_hosts"]),
+                "{r}"
+            );
+            assert_eq!(r["unusedGrants"].as_array().unwrap().len(), unused, "{r}");
+        }
+        for call in [
+            r#"Http.get("https://api.test:444","/")"#,
+            r#"Http.get("https://other.test","/")"#,
+            r#"Http.get("https://10.0.0.5:8443","/")"#,
+            r#"Http.get("api.test:443","/")"#,
+            r#"Tcp.connect("https://api.test")"#,
+            r#"Tcp.connect_tls("api.test","10.0.0.5:443")"#,
+        ] {
+            let r = check(call, grants, false);
+            assert_eq!(r["errors"][0]["kind"], "denied_target", "{r}");
+        }
+        let hosts = r#"{"https_hosts":["api.test"]}"#;
+        for call in [r#"Http.get(a,"/")"#, r#"web.fetch_at(c,a,http.get("/"),0)"#] {
+            let r = check(call, hosts, true);
+            assert_eq!(r["unusedGrants"], serde_json::json!([]), "{r}");
+            let fields = r["requirements"][0]["policyFields"].to_string();
+            assert!(fields.contains("https_hosts") && !fields.contains("\"http\""));
+            let r = check(call, "{}", false);
+            assert_eq!(r["errors"][0]["kind"], "missing_capability", "{r}");
+        }
+        // Plain HTTP by hostname stays a grant of wasip2.
+        check(
+            r#"Http.get("api.test:80","/")"#,
+            r#"{"http":["api.test:80"]}"#,
+            false,
+        );
+        for hosts in [
+            r#"["*.test"]"#,
+            r#"["10.0.0.5"]"#,
+            r#"["a.test","A.test:443"]"#,
+        ] {
+            let r = check(
+                r#"Http.get(a,"/")"#,
+                &format!(r#"{{"https_hosts":{hosts}}}"#),
+                false,
+            );
+            assert_eq!(r["errors"][0]["kind"], "target_policy_invalid", "{r}");
+        }
     }
 }
 

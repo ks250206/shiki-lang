@@ -1043,3 +1043,16 @@ pub fn parse_proto(text: String) -> Result[Schema, String] {
   }
   Ok(Schema { syntax: syntax, package: package, messages: messages, enums: acc.enums })
 }
+
+// ----- the same operations for `Bytes`, which holds one byte per element
+
+pub fn encode_fields_bytes(fields: Array[Field]) -> Result[bytes.Bytes, String] { bytes.from_array(encode_fields(fields)?) }
+pub fn decode_fields_bytes(data: bytes.Bytes) -> Result[Array[Field], String] { decode_fields(data.to_array()) }
+pub fn encode_message_bytes(s: Schema, v: Value) -> Result[bytes.Bytes, String] { bytes.from_array(encode_message(s, v)?) }
+pub fn decode_message_bytes(s: Schema, type_name: String, data: bytes.Bytes) -> Result[Value, String] {
+  decode_message(s, type_name, data.to_array())
+}
+// `varint_bytes` as `Bytes`.
+pub fn varint_to_bytes(n: Int) -> bytes.Bytes { bytes.from_array(varint_bytes(n)).unwrap() }
+// `raw_bytes` with the payload as `Bytes`.
+pub fn bytes_field(number: Int, data: bytes.Bytes) -> Field { raw_bytes(number, data.to_array()) }

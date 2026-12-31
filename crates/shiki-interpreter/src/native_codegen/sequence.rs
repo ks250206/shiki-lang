@@ -19,11 +19,15 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
     for (name, codes) in [
         ("JOIN", 0x1108..=0x1108),
         ("SPLIT", 0x110a..=0x110a),
+        ("SPLITN", 0x1126..=0x1126),
         ("REPLACE", 0x110b..=0x110b),
+        ("REPLACEN", 0x1127..=0x1127),
         ("FFT", 0x110c..=0x110f),
         ("SORT_BY", 0x1110..=0x1110),
         ("PAR_CALLBACK", 0x1111..=0x1112),
         ("CRC32", 0x111b..=0x111b),
+        ("DENSE", 0x111c..=0x1121),
+        ("FFT_AXES", 0x1122..=0x1124),
     ] {
         if used.range(codes).next().is_none() {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
@@ -42,6 +46,9 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
 pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> Option<u32> {
     let s = &f.signature;
     if option_repr && let Some(op) = fft_kernel(p, f) {
+        return Some(0x1100 + op);
+    }
+    if let Some(op) = dense_kernel(p, f) {
         return Some(0x1100 + op);
     }
 
@@ -114,6 +121,11 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
         matches!((t, &s.result), (IrTy::Adt(id, args), IrTy::Array(e))
             if p.adts[id.0].item.name == format!("{module}::WgTree") && args.get(i) == Some(&**e))
     };
+    // `WgOr[T]`, whose failures the portable body words.
+    let checked = |t: &IrTy| {
+        matches!(&s.result, IrTy::Adt(id, args)
+            if p.adts[id.0].item.name == format!("{module}::WgOr") && args.as_slice() == [t.clone()])
+    };
     let op = match (name, params.as_slice()) {
         ("array_sorted", [IrTy::Array(_)]) if *params[0] == s.result => 1,
         ("sort_keyed", [IrTy::Array(_), IrTy::Array(_)]) if *params[0] == s.result => 2,
@@ -142,9 +154,7 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
             10
         }
         ("string_replace", [IrTy::String, IrTy::String, IrTy::String])
-            if matches!(&s.result, IrTy::Adt(id, args)
-                if p.adts[id.0].item.name == format!("{module}::WgOr")
-                    && args.as_slice() == [IrTy::String]) =>
+            if checked(&IrTy::String) =>
         {
             11
         }
@@ -166,9 +176,59 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
                 18
             }
         }
+        ("tree_range", [t, lo, hi, IrTy::Bool])
+            if lo == hi
+                && **t == s.result
+                && matches!(*t, IrTy::Adt(id, args)
+                    if p.adts[id.0].item.name == format!("{module}::WgTree")
+                        && args.first() == Some(*lo)) =>
+        {
+            37
+        }
+        ("string_splitn", [IrTy::String, IrTy::Int, IrTy::String])
+            if checked(&IrTy::Array(Box::new(IrTy::String))) =>
+        {
+            38
+        }
+        ("string_replacen", [IrTy::String, IrTy::String, IrTy::String, IrTy::Int])
+            if checked(&IrTy::String) =>
+        {
+            39
+        }
+        ("string_reverse", [IrTy::String]) if s.result == IrTy::String => 40,
         _ => return None,
     };
     Some(0x1100 + op)
+}
+
+/// Loops over F64 lanes in std.numpy, std.linalg and std.fft (ADR 0473). Their
+/// bodies are ordinary Shiki with the same order of operations.
+fn dense_kernel(p: &Program<Function>, f: &Function) -> Option<u32> {
+    let s = &f.signature;
+    let reals = |t: &IrTy| matches!(t, IrTy::Array(e) if **e == IrTy::F64);
+    if s.effects != ir::Effects::default() || !reals(&s.result) {
+        return None;
+    }
+    let params = s.params.iter().map(|v| &v.ty).collect::<Vec<_>>();
+    match (s.item.name.as_str(), params.as_slice()) {
+        (
+            "std.numpy::matrix_product" | "std.linalg::matrix_product",
+            [a, b, IrTy::Int, IrTy::Int, IrTy::Int],
+        ) if reals(a) && reals(b) => Some(28),
+        ("std.linalg::householder_qr", [a, IrTy::Int, IrTy::Int]) if reals(a) => Some(29),
+        ("std.linalg::reduce_symmetric", [a, IrTy::Int, IrTy::Bool]) if reals(a) => Some(30),
+        ("std.linalg::rotate_rows", [a, IrTy::Int, IrTy::Array(rows), turns])
+            if reals(a) && **rows == IrTy::Int && reals(turns) =>
+        {
+            Some(31)
+        }
+        ("std.linalg::eliminate", [a, IrTy::Int, scales]) if reals(a) && reals(scales) => Some(32),
+        ("std.linalg::substitute_rows", [a, b, IrTy::Int]) if reals(a) && reals(b) => Some(33),
+        ("std.fft::real_parts", [IrTy::Array(e)]) if matches!(&**e, IrTy::Adt(id, _) if p.adts[id.0].item.name == "@Complex") => {
+            Some(36)
+        }
+        _ => None,
+    }
 }
 
 // Only the ordinary owner-backed Result layout can wrap the packed buffer.
@@ -188,6 +248,22 @@ fn fft_kernel(p: &Program<Function>, f: &Function) -> Option<u32> {
     let IrTy::Array(input) = &s.params.first()?.ty else {
         return None;
     };
+    if let Some(name) = s.item.name.strip_prefix("std.fft::transform_") {
+        let (IrTy::Int, true) = (&**input, complex(output)) else {
+            return None;
+        };
+        return match (name, s.params.as_slice()) {
+            ("axes", [_, xs, skip, inverse])
+                if xs.ty == IrTy::Array(output.clone())
+                    && skip.ty == IrTy::Bool
+                    && inverse.ty == IrTy::Bool =>
+            {
+                Some(34)
+            }
+            ("real", [_, xs]) if xs.ty == IrTy::Array(Box::new(IrTy::F64)) => Some(35),
+            _ => None,
+        };
+    }
     match (f.prelude_item().map(|(_, name)| name), s.params.as_slice()) {
         (Some("complex_fft"), [_]) if complex(input) && input == output => Some(12),
         (Some("complex_ifft"), [_]) if complex(input) && input == output => Some(13),

@@ -4,6 +4,7 @@
 //! owns the notebook, so cell evaluation, edits and saves happen in order.
 use super::document::{Part, Segment, segment, split};
 use super::{cell, diagnostic, widget_input};
+use crate::assist::Problem;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use shiki_interpreter::{Notebook, NotebookOptions, Policy, Widget, WidgetInput};
@@ -22,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Result<T> = std::result::Result<T, String>;
+type Result<T, E = String> = std::result::Result<T, E>;
 
 const SOURCE_LIMIT: usize = 4 << 20;
 const BODY_LIMIT: usize = 8 << 20;
@@ -51,11 +52,11 @@ impl Settings {
         &mut self,
         flag: &str,
         value: &mut impl Iterator<Item = &'a str>,
-    ) -> Result<bool> {
+    ) -> Result<bool, Problem> {
         let mut next = || {
             value
                 .next()
-                .ok_or_else(|| format!("{flag} expects a value"))
+                .ok_or_else(|| Problem::usage(format!("{flag} expects a value")))
         };
         match flag {
             "--approve" => {
@@ -68,15 +69,21 @@ impl Settings {
             "--policy" if self.policy.is_none() => {
                 let path = next()?;
                 let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-                self.policy = Some(Policy::load(path)?);
-                self.policy_fingerprint = Sha256::digest(&bytes).to_vec();
+                let policy = shiki_compiler::library_sql::parse(path, &bytes)?;
+                let mut fingerprint = Sha256::new_with_prefix(&bytes);
+                // The SQL of a library can change without the file (ADR 0474).
+                for (database, statements) in policy.database_statements() {
+                    fingerprint.update(json!([database, statements]).to_string());
+                }
+                self.policy = Some(policy);
+                self.policy_fingerprint = fingerprint.finalize().to_vec();
             }
             "--timeout-ms" if self.timeout_ms.is_none() => {
                 let ms = next()?
                     .parse::<u64>()
                     .ok()
                     .filter(|ms| (1..=600_000).contains(ms))
-                    .ok_or("--timeout-ms expects 1 to 600000")?;
+                    .ok_or_else(|| Problem::usage("--timeout-ms expects 1 to 600000"))?;
                 self.timeout_ms = Some(ms);
             }
             _ => return Ok(false),
@@ -867,10 +874,15 @@ impl Drop for Slot {
 
 /// `shiki notebook serve FILE [--port N] [--app] [--policy FILE] [--approve NAME …]
 /// [--modules FILE.json] [--timeout-ms N]`
-pub(crate) fn command(args: &[&str]) -> Result<()> {
+pub(crate) fn command(args: &[&str]) -> Result<(), Problem> {
     let [file, flags @ ..] = args else {
-        return Err("usage: shiki notebook serve FILE [--port N] [--app] [--policy FILE] [--approve NAME ...]".into());
+        return Err(Problem::usage(
+            "usage: shiki notebook serve FILE [--port N] [--app] [--policy FILE] [--approve NAME ...]",
+        ));
     };
+    if file.starts_with('-') {
+        return Err(Problem::unexpected("notebook", file));
+    }
     let mut settings = Settings::default();
     let (mut port, mut app) = (None, false);
     let mut rest = flags.iter().copied();
@@ -881,11 +893,11 @@ pub(crate) fn command(args: &[&str]) -> Result<()> {
                 port = Some(
                     rest.next()
                         .and_then(|p| p.parse::<u16>().ok())
-                        .ok_or("--port expects 0 to 65535")?,
+                        .ok_or_else(|| Problem::usage("--port expects 0 to 65535"))?,
                 )
             }
             _ if settings.flag(flag, &mut rest)? => {}
-            _ => return Err(format!("unexpected notebook serve option '{flag}'")),
+            _ => return Err(Problem::unexpected("notebook", flag)),
         }
     }
     // Saves go to the file the link pointed at when the server started.

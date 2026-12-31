@@ -140,7 +140,7 @@ fn main() effects { Console } { println(binary(10)) }
 1010
 ```
 
-Methods that build a long string from a count, such as `repeat` and `pad_start`, limit the result to 1 MiB of UTF-8 and stop with `SHK-R007` beyond it. `replace`, `replacen`, `to_upper` and `to_lower` make up to 16 MiB (1 MiB on Wasm), counted even when nothing matches. Their error names the operation, the size of the result and the limit:
+Methods that build a long string from a count, such as `repeat` and `pad_start`, limit the count to 1,048,576 and the result to 1 MiB of UTF-8 and stop with `SHK-R007` beyond it. `replace`, `replacen`, `to_upper` and `to_lower` make up to 16 MiB (1 MiB on Wasm), counted even when nothing matches. Their error names the operation, the size of the result and the limit:
 
 ```text
 SHK-R007: String.replace output is 17825792 bytes, over the limit of 16777216 bytes (16 MiB)
@@ -361,6 +361,14 @@ abc
 ```
 
 Use `join(",")` on an array to insert a separator. For conversions between integers and strings in base `r`, use `to_string_radix(r)` and `Int.parse_radix(s, r)`. See [Values and types](../values/).
+
+### Write a number in exponent notation
+
+With `import std.math`, `x.to_exponential(3)` writes an `F64` with three digits after the point: `1234.5678` gives `Some("1.235e3")`. As for `to_fixed`, the result is `None` for a NaN or an infinity, and unless the count is in 0 to 18. Negative zero keeps its sign, as in `-0.000e0`.
+
+### Decode HTML character references
+
+`html.unescape` of `std.html` decodes `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and numeric references such as `&#65;` and `&#x1F600;`. The numbers 0, surrogates and numbers beyond U+10FFFF become U+FFFD, as HTML requires. Other names, such as `&nbsp;`, and references without `;` stay as written.
 
 ## Choose a fallback value
 

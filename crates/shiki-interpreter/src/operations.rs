@@ -1859,6 +1859,17 @@ pub trait Operations: Sized {
                 };
                 Value::Lit(Literal::Int(x.total_cmp(&y) as i64))
             }
+            (Value::Lit(Literal::Float(_) | Literal::Narrow(..)) | Value::Tracked(..), "cmp") => {
+                let y = match &args[0] {
+                    Value::Tracked(y, _) => Value::Lit(Literal::Float(*y)),
+                    other => other.clone(),
+                };
+                let x = match &base {
+                    Value::Tracked(x, _) => Value::Lit(Literal::Float(*x)),
+                    other => other.clone(),
+                };
+                Value::Lit(Literal::Int(order(&x, &y) as i64))
+            }
             (Value::Array(xs, _), "coordinates") => {
                 use shiki_syntax::Numeric;
                 // The static array element type already guarantees one dimension.
