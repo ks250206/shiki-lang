@@ -310,8 +310,8 @@ jobs:
           path: target/selfhost-bootstrap/failure-repro
           if-no-files-found: ignore
 
-  # Stage 2 == Stage 3 and the conformance cases of every stage. The jobs that use Stage 2 do not
-  # wait for this one, but ci-required does: nothing merges with an unverified compiler (ADR 0461).
+  # Build both sides of the fixed point on this VM. Runner images can have different linkers.
+  # Stage 2 consumers can start immediately. ci-required and Pages wait for parity (ADR 0461).
   selfhost-fixed-point:
     needs: [scope, selfhost-bootstrap]
     if: needs.scope.outputs.selfhost == 'true' && needs.scope.outputs.draft != 'true'
@@ -332,7 +332,9 @@ jobs:
         with:
           name: shiki-bootstrap-state
           path: target/selfhost-bootstrap/state
-      - name: Build Stage 3, compare it with Stage 2 and run the conformance cases
+      - name: Rebuild Stage 2 from Stage 1, compare with Stage 3 and run conformance
+        env:
+          SHIKI_CORE_GROWTH_REVIEWED: ${{ vars.SHIKI_CORE_REVIEWED_SHA == github.sha && '1' || '0' }}
         run: |
           ulimit -s 65536 || true
           python3 scripts/selfhost_bootstrap.py --verify target/selfhost-bootstrap/state --report target/selfhost-bootstrap/report.json --failure-artifacts target/selfhost-bootstrap/failure-repro

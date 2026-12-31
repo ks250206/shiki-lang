@@ -451,7 +451,7 @@ def bootstrap(
             keep_stage2_standalone(binaries[2], lib, keep_standalone)
 
     if until_stage2:
-        # The verifying job shows that these are the fixed point. Until it passes they are candidates.
+        # The verifying job checks this Core against its own Stage 2 before testing parity.
         require(compiler_sources() == report["sources"], "compiler sources changed during bootstrap")
     else:
         verify(work, report, host, binaries, lib)
@@ -497,8 +497,8 @@ def native_stage(i, work, report, host, binaries, lib):
     elapsed = time.monotonic_ns() - start
     build_ms = round(elapsed / 1_000_000)
     stage = stages[f"stage{i}"] = dict(buildMs=build_ms, **info(root / name))
+    stage["coreInstances"] = meta["coreInstances"]
     if i == 2:
-        stage["coreInstances"] = meta["coreInstances"]
         stage["coreGrowthReviewed"] = os.getenv("SHIKI_CORE_GROWTH_REVIEWED") == "1"
         check_core_instances(stage["coreInstances"], stage["coreGrowthReviewed"])
     timings[f"stage{i}"] = {
@@ -529,6 +529,9 @@ def verify(work, report, host, binaries, lib):
     report["parity"] = parity(*(work / STAGE_ROOTS[i] for i in (2, 3)))
     timings["parityMs"] = _elapsed_ms(parity_start)
     diff = report["parity"]["firstDifference"]
+    if diff is None:
+        require(stages["stage2"]["coreInstances"] == stages["stage3"]["coreInstances"],
+                "Stage 2/3 Core instance counts differ")
     for row in report["measurements"]:
         row.update(outputVerified=diff is None,
                    status="verified" if diff is None else "checksum_mismatch")
@@ -573,7 +576,7 @@ def save_state(work, binaries, lib, report, host, destination):
 
 
 def resume(state, work, report):
-    """Verify the Stage 2 that `save_state` kept. The files must be the ones that it recorded."""
+    """Rebuild Stage 2 from the saved Stage 1 so both sides of parity use this VM's tools."""
     start = time.monotonic_ns()
     saved = json.loads((state / "state.json").read_text(encoding="utf-8"))
     require(saved["revision"] == git_revision(), "the saved stages belong to another commit")
@@ -581,12 +584,28 @@ def resume(state, work, report):
         require(info(state / name) == expected, f"the saved stages have another {name}")
         (work / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(state / name, work / name)
-    binaries = [work / name for name in saved["binaries"]]
+    # Keep the original capture for diagnostics, separate from both local builds.
+    uploaded = work / "bootstrap-stage2"
+    (work / STAGE_ROOTS[2]).rename(uploaded)
+    binaries = [work / name for name in saved["binaries"][:2]]
     for path in binaries:
         path.chmod(0o755)  # Workflow artifacts lose the mode.
+    # Only the two local builds can be marked verified by the comparison below.
+    saved["report"].pop("host", None)
     report.update(saved["report"])
-    verify(work, report, saved["host"], binaries, work / saved["library"])
+    report["measurements"] = []
     timings = report["timings"]
+    timings["bootstrapStage2"] = timings.pop("stage2")
+    host = metadata(saved["host"]["profile"])
+    lib = work / saved["library"]
+    binaries.append(native_stage(2, work, report, host, binaries, lib))
+    for name in ("core.txt", "core.json"):
+        require(
+            (uploaded / "artifacts" / name).read_bytes()
+            == (work / STAGE_ROOTS[2] / "artifacts" / name).read_bytes(),
+            f"uploaded and rebuilt Stage 2 differ in {name}",
+        )
+    verify(work, report, host, binaries, lib)
     timings["verifyMs"] = _elapsed_ms(start)
     timings["totalMs"] += timings["verifyMs"]
     print("Timings", json.dumps(report["timings"]), flush=True)
@@ -616,7 +635,7 @@ def main():
     split.add_argument("--until-stage2", type=Path, metavar="DIR",
                        help="stop after Stage 2 and keep the stages for --verify. Nothing is verified yet")
     split.add_argument("--verify", type=Path, metavar="DIR",
-                       help="only build Stage 3, compare and run the conformance cases, for the stages kept in DIR")
+                       help="rebuild Stage 2 from Stage 1 in DIR, check its Core, then verify Stage 3 and conformance")
     parser.add_argument("--release", action="store_true")
     parser.add_argument(
         "--report", type=Path, default=Path("target/selfhost-bootstrap/report.json")

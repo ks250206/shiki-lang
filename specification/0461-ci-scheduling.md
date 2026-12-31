@@ -8,17 +8,25 @@ Shorten a pull request's CI without removing a check. The run of #817
 took 69 minutes, and 101 with one repeated job. Its slowest paths waited
 for work they did not need, or ran one process on a machine with four cores.
 
-**Start on Stage 2.** `selfhost-bootstrap` ends after Stage 2.
-[`selfhost-fixed-point`](../scripts/selfhost_bootstrap.py) builds Stage 3,
-compares it with Stage 2 byte for byte and runs the conformance cases on
-all four stages. It checks the digest of every file it receives and the
-commit. The jobs that use Stage 2 run at the same time. `ci-required` and
-the Pages artifact need the fixed point, so an unverified compiler is
-neither merged nor published. A tagged release still builds and verifies
-all stages in one job before it packages anything.
+**Start on Stage 2.** `selfhost-bootstrap` builds through Stage 2 and
+uploads the compilers, packaging inputs and `shiki-bootstrap-state`.
+Jobs that use Stage 2 start as soon as this job finishes. `ci-required`
+and Pages wait for the fixed point. A tagged release still builds and
+verifies all stages in one job before it packages anything.
 
-The two jobs run on two machines. If their C compiler or linker differs,
-the comparison fails at `toolchain`. That is intended. Run the job again.
+**Build both sides of the fixed point on one VM** (#1193). Two
+`ubuntu-latest` runners can have different versions of `ld` during an
+image rollout. [`selfhost-fixed-point`](../scripts/selfhost_bootstrap.py)
+checks the commit and each saved file's digest, then uses the saved
+Stage 1 and bridge to rebuild Stage 2. Both Stage 2 builds enforce the
+same Core instance limits and must produce byte-identical `core.txt`
+and `core.json`. Only these Core files are compared across VMs.
+
+The rebuilt Stage 2 builds Stage 3 on the same VM. Their full
+`manifest.json` toolchain records, including `linker_sha256`, must match.
+The job compares both Core files, `program.o`, `runtime.o` and the executable
+byte for byte and runs conformance on the saved Stages 0 and 1 and the
+locally built Stages 2 and 3.
 
 **Split by time.** [`shard_tests.py`](../scripts/shard_tests.py) lists a
 nextest suite, gives the longest test to the least loaded shard and starts

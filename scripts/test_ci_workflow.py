@@ -479,7 +479,7 @@ class WorkflowStructureTests(unittest.TestCase):
         for path in sorted(WORKFLOWS_DIR.glob("*.yml")):
             for name, job in _load_yaml(path)["jobs"].items():
                 for step in job.get("steps", []):
-                    if "selfhost_bootstrap.py --release" not in step.get("run", ""):
+                    if "scripts/selfhost_bootstrap.py " not in step.get("run", ""):
                         continue
                     found.setdefault(path.name, []).append(name)
                     if path.name == "native-perf.yml":
@@ -495,7 +495,7 @@ class WorkflowStructureTests(unittest.TestCase):
         self.assertEqual(
             found,
             {
-                "ci.yml": ["selfhost-bootstrap"],
+                "ci.yml": ["selfhost-bootstrap", "selfhost-fixed-point"],
                 "native-perf.yml": ["measure"],
                 "release.yml": ["selfhost-bootstrap"],
             },
@@ -701,10 +701,23 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
 
     def test_stage2_users_do_not_wait_for_the_fixed_point_but_merging_and_publishing_do(self):
         """ADR 0461."""
-        first = "\n".join(s.get("run", "") for s in self.jobs["selfhost-bootstrap"]["steps"])
-        second = "\n".join(s.get("run", "") for s in self.jobs["selfhost-fixed-point"]["steps"])
-        self.assertIn("--until-stage2 target/selfhost-bootstrap/state", first)
-        self.assertIn("--verify target/selfhost-bootstrap/state", second)
+        bootstrap = self.jobs["selfhost-bootstrap"]
+        fixed = self.jobs["selfhost-fixed-point"]
+        self.assertEqual(set(fixed["needs"]), {"scope", "selfhost-bootstrap"})
+        self.assertEqual(fixed["if"], bootstrap["if"])
+        uploads = {s["with"]["name"]: s["with"]["path"] for s in bootstrap["steps"]
+                   if s.get("uses", "").startswith("actions/upload-artifact@")}
+        self.assertTrue({"shiki-stage1", "shiki-stage2", "shiki-stage2-standalone",
+                         "shiki-stage2-artifacts", "shiki-bootstrap-state"} <= uploads.keys())
+        state = uploads["shiki-bootstrap-state"]
+        first = "\n".join(s.get("run", "") for s in bootstrap["steps"])
+        self.assertIn(f"--until-stage2 {state}", first)
+        self.assertNotIn("--verify", first)
+        downloads = [s["with"] for s in fixed["steps"]
+                     if s.get("uses", "").startswith("actions/download-artifact@")]
+        self.assertEqual([(d["name"], d["path"]) for d in downloads], [("shiki-bootstrap-state", state)])
+        second = "\n".join(s.get("run", "") for s in fixed["steps"])
+        self.assertIn(f"scripts/selfhost_bootstrap.py --verify {state}", second)
         waiting = {name for name, job in self.jobs.items() if "selfhost-fixed-point" in job.get("needs", [])}
         self.assertEqual(waiting, {"pages", "ci-required"})
         self.assertIn("needs.selfhost-fixed-point.result == 'success'", self.jobs["pages"]["if"])
