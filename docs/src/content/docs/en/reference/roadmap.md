@@ -17,7 +17,7 @@ Following ADR 0317's transition to SemVer 0.x, the following milestones are comp
 
 ### Planned for `0.14.3`
 
-This release is planned to improve the core of scientific computing ([ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md)) and small values in loops ([ADR 0478](https://github.com/ks250206/shiki-lang/blob/main/specification/0478-prelude-inlining-carried-records-and-scalar-facts.md)).
+This release is planned to improve the core of scientific computing ([ADR 0471](https://github.com/ks250206/shiki-lang/blob/main/specification/0471-closure-lifetime-library-inlining-and-pivot-scales.md)) and small values in loops ([ADR 0482](https://github.com/ks250206/shiki-lang/blob/main/specification/0482-prelude-inlining-carried-records-and-scalar-facts.md)).
 
 - On Native, axis reductions in `std.numpy` and `np.map` become 16 to 30 times faster.
 - Wasm-GC, WASI, and the Core VM of the interpreter no longer stop after a program has made 65,536 closures.

@@ -3768,7 +3768,7 @@ function toNamed(path, value) {
   if (!types.length) return { tag };
   return { tag, value: types.length === 1 ? args[0] : args };
 }
-// What JavaScript holds of a std.js.Opaque (ADR 0479): a frozen object with
+// What JavaScript holds of a std.js.Opaque (ADR 0483): a frozen object with
 // nothing in it but a name for debuggers. Only these tables lead to the
 // value, so it can be neither read nor forged. An Opaque keeps its handle.
 const opaqueValues = new WeakMap(), opaqueHandles = new WeakMap();

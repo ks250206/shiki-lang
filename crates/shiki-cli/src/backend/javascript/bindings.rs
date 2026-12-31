@@ -411,7 +411,7 @@ fn is_opaque(path: &str) -> bool {
 }
 
 /// A handle for a value of type `ty`, whose fields no binding has to describe
-/// (ADR 0479). The runtime and TypeScript compare the name of the type.
+/// (ADR 0483). The runtime and TypeScript compare the name of the type.
 fn opaque(module: &mut Module, ty: &Ty, span: Span) -> Fallible<Binding> {
     if module
         .binding_types

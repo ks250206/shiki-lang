@@ -105,7 +105,7 @@ struct Pin {
     /// that an update and a review of this file show which ones changed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     statements: BTreeMap<String, BTreeMap<String, String>>,
-    /// Present when the top-level `[patch]` chose this package (ADR 0480):
+    /// Present when the top-level `[patch]` chose this package (ADR 0484):
     /// what its users asked for instead. Empty when all of them already asked
     /// for the source of the patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,7 +565,7 @@ struct Target {
     old: Option<usize>,
 }
 
-/// An entry of the `[patch]` that applies to this graph (ADR 0480).
+/// An entry of the `[patch]` that applies to this graph (ADR 0484).
 struct Patch {
     dependency: Dependency,
     /// The manifest that it is from.

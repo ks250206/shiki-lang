@@ -133,7 +133,7 @@ shiki add sub  --git github.com/owner/monorepo --tag v1.2.0 --subdir packages/su
 
 ### 依存の版の衝突を `[patch]` で解決する
 
-アプリとライブラリが同じ Git パッケージの別のコミットを求めると、`shiki lock` は `conflicting versions` で止まり、どのパッケージがどのコミットを求めたかを示します。アプリの `shiki.toml` に `[patch]` を書くと、依存全体で使うものを 1 つに決められます（[ADR 0480](https://github.com/ks250206/shiki-lang/blob/main/specification/0480-package-patches-and-token-fallback.md)）。
+アプリとライブラリが同じ Git パッケージの別のコミットを求めると、`shiki lock` は `conflicting versions` で止まり、どのパッケージがどのコミットを求めたかを示します。アプリの `shiki.toml` に `[patch]` を書くと、依存全体で使うものを 1 つに決められます（[ADR 0484](https://github.com/ks250206/shiki-lang/blob/main/specification/0484-package-patches-and-token-fallback.md)）。
 
 ```toml title="shiki.toml"
 [patch]

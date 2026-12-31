@@ -9,7 +9,7 @@ The native CLI lowers the linked, checked Shiki program to an ES module. The [lo
 - `shiki build FILE --target js --bindings typescript -o DIR` writes `index.js`, `index.js.map`, `index.d.ts` and `package.json`. This library supports a program without `main`. Writes require an empty, new or previously generated directory. The manifest uses a private, local version `0.0.0`, the `esm-v1` marker and an ESM-only exports map. `index.js` holds only the runtime declarations that the exported program can reach, and only the conversion arms of its boundary types (issue #1139). Publishing is separate. TypeScript 5.6+ supports quoted export aliases, including JS keywords.
 - The source map records a UTF-16 source column for each lowered line and includes all original source texts. Treat the map as source code when distributing a package. The build's `--format=json` digest identifies the ES module alone.
 
-[ADR 0479](0479-javascript-reachable-runtime-and-opaque-handles.md) applies to every output, `-o FILE.js` included. A module holds only the runtime declarations that its program reaches. `--minify` leaves out comments and unneeded whitespace. `std.js.Opaque[T]` crosses the boundary as a handle instead of a converted value.
+[ADR 0483](0483-javascript-reachable-runtime-and-opaque-handles.md) applies to every output, `-o FILE.js` included. A module holds only the runtime declarations that its program reaches. `--minify` leaves out comments and unneeded whitespace. `std.js.Opaque[T]` crosses the boundary as a handle instead of a converted value.
 
 ## Semantics
 

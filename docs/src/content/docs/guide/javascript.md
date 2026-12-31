@@ -196,7 +196,7 @@ JavaScript が受け取るのは空のオブジェクトです。中身を読む
 
 同じ `Opaque` を返す関数からは同じオブジェクトが返るので、`===` で変化を調べられます。`Opaque.new` を呼ぶと、中身が等しくても別のオブジェクトになります。`null`、普通のオブジェクト、別の型の `Opaque`、別のモジュールが作った `Opaque` を渡すと `TypeError` になります。TypeScript では `Opaque<"Model">` 型になり、違いをコンパイル時にも検出します。
 
-`Opaque` を使う公開関数があるプログラムは `--pipeline core` では `SHK-B001` になるので、既定の `auto` でビルドします。JavaScript 以外の実行先では、1 フィールドの構造体として動きます（[ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-javascript-reachable-runtime-and-opaque-handles.md)）。
+`Opaque` を使う公開関数があるプログラムは `--pipeline core` では `SHK-B001` になるので、既定の `auto` でビルドします。JavaScript 以外の実行先では、1 フィールドの構造体として動きます（[ADR 0483](https://github.com/ks250206/shiki-lang/blob/main/specification/0483-javascript-reachable-runtime-and-opaque-handles.md)）。
 
 ## 必要なぶんだけ値を取り出す
 

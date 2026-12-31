@@ -51,7 +51,7 @@ SSA 上の既知のクロージャは実引数の置換後にも追跡する。�
 展開による追加量はモジュール予算で抑えられる。これは IR のコストであり、
 機械語のバイト数はターゲットやレジスタ割り当てにも依存する。
 
-一覧にない prelude の関数([ADR 0478](0478-prelude-inlining-carried-records-and-scalar-facts.md))、
+一覧にない prelude の関数([ADR 0482](0482-prelude-inlining-carried-records-and-scalar-facts.md))、
 名前で専用の処理を選ぶ標準ライブラリの関数([ADR 0471](0471-closure-lifetime-library-inlining-and-pivot-scales.md))、宣言、local 引数、転送アダプタ、既に tail jump を
 含む関数は境界を保つ。配列・スライス引数があり、更新、複数の呼び出し、
 または添字アクセスと計数ループを含む関数は、呼び出し元による所有者の保持と

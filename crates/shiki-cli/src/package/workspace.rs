@@ -173,7 +173,7 @@ pub fn find_root(start: Option<&Path>) -> Result<Option<PathBuf>> {
 }
 
 /// The `[patch]` of the workspace that lists `dir` as a member, with the
-/// manifest it is from (ADR 0480). Members have locks of their own, but share
+/// manifest it is from (ADR 0484). Members have locks of their own, but share
 /// the overrides of their workspace.
 pub(super) fn inherited_patches(
     dir: &Path,

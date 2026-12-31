@@ -609,7 +609,7 @@ fn parse_dependency(what: &str, alias: &str, item: &Item, file: &Path) -> Result
     Ok(dep)
 }
 
-/// The `[patch]` table of a top-level manifest (ADR 0480): the source to use
+/// The `[patch]` table of a top-level manifest (ADR 0484): the source to use
 /// for every package of a name. Only the top level calls this, so whatever a
 /// dependency writes there is ignored, also when it is malformed.
 fn parse_patches(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, Dependency>> {

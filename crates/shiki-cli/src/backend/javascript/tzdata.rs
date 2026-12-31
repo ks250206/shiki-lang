@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 /// A JavaScript declaration of the packed database, which `calDatabase` in
-/// calendar.mjs reads (ADR 0479).
+/// calendar.mjs reads (ADR 0483).
 pub(super) fn module() -> String {
     let packed = shiki_interpreter::deflate(&columns());
     format!("const TZ_DATA_BLOB = \"{}\";\n", base64(&packed))

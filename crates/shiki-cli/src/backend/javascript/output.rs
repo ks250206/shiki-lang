@@ -1,5 +1,5 @@
 //! The parts of an emitted JavaScript module and how they become its text
-//! (ADR 0479): the reachable runtime first, then the program. The Rust driver
+//! (ADR 0483): the reachable runtime first, then the program. The Rust driver
 //! and the host of the self-hosted compiler share it.
 mod lex;
 mod minify;

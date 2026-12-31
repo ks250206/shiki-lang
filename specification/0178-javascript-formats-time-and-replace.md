@@ -34,7 +34,7 @@ false
 ## 決定
 
 - **`Toml`・`Yaml`**: `formats.mjs` と `yamlread.mjs` に、インタプリタの `standard/formats.rs` と、それが使う TOML・YAML の読み取り器の手順を移植する。型の形（shape）は ADR 0172 の `codec.mjs` と共有する。[ADR 0144](0144-std-module-limits-time-url-yaml.md) の拡張（`String` で受ける YAML の素の値など）と、入力 4 MiB・出力 4 MiB・TOML の入れ子 80 段・YAML の深さ 48 段とアンカーの予算、エラーの位置と抜粋の表示もインタプリタと同じにする。
-- **`std.time`**: `calendar.mjs` に `Calendar.*` を移植する。RFC 3339 の解析、`strftime`・`strptime` 形式の書式（`%.f`・`%3f`・`%:z` などを含む）、時間帯の変換、夏時間の隙間（`Gap`）と重なり（`Fold`）、年 0〜9999 の範囲とエラーの文言はインタプリタと同じ。時間帯データはインタプリタと同じ版の `jiff-tzdb` から TZif を埋め込み（`tzdata.rs`）、時間帯を使う関数（`strftime`・`strptime`・`format`・`resolve`・`parts`）を呼ぶプログラムにだけ付ける（約 280 KB。[ADR 0479](0479-javascript-reachable-runtime-and-opaque-handles.md) で約 30 KB に圧縮）。最後の遷移より後は TZif の POSIX TZ 規則で計算する。`Clock.now_millis` と `Clock.monotonic_nanos` はホストの時計を使う。
+- **`std.time`**: `calendar.mjs` に `Calendar.*` を移植する。RFC 3339 の解析、`strftime`・`strptime` 形式の書式（`%.f`・`%3f`・`%:z` などを含む）、時間帯の変換、夏時間の隙間（`Gap`）と重なり（`Fold`）、年 0〜9999 の範囲とエラーの文言はインタプリタと同じ。時間帯データはインタプリタと同じ版の `jiff-tzdb` から TZif を埋め込み（`tzdata.rs`）、時間帯を使う関数（`strftime`・`strptime`・`format`・`resolve`・`parts`）を呼ぶプログラムにだけ付ける（約 280 KB。[ADR 0483](0483-javascript-reachable-runtime-and-opaque-handles.md) で約 30 KB に圧縮）。最後の遷移より後は TZif の POSIX TZ 規則で計算する。`Clock.now_millis` と `Clock.monotonic_nanos` はホストの時計を使う。
 - **`Fs.replace_text`・`Fs.replace_bytes`**: ポリシーの `modify`（`files.allow` または従来の `modify_root`）で許可する。同じディレクトリの一時ファイル `.<名前>.<pid>-<連番>.shiki-tmp` に書いて `fsync` し、名前を変えて置き換える。失敗したときは自分が作った一時ファイルだけを消す。既存のファイルの許可属性を引き継ぎ、ファイル以外は `expected a regular file`、存在しないファイルを作るのは `files` で `create` と `modify` の両方を許可したときだけ（インタプリタの `host/files.rs` と同じ）。テキストは `file_limit`、バイト列は `file_limit` と 512 KiB の小さい方が上限。
 
 ## 実装
@@ -43,7 +43,7 @@ false
 
 ## 互換性
 
-これまで `SHK-B001` だったプログラムが JavaScript でビルドできるようになる。ほかのターゲットとすでにビルドできていたプログラムの出力は変わらない。時間帯を使うプログラムの JavaScript 出力は約 280 KB 大きくなる（ADR 0479 の圧縮後は約 30 KB）。`shiki compat` の結果は変わらない。
+これまで `SHK-B001` だったプログラムが JavaScript でビルドできるようになる。ほかのターゲットとすでにビルドできていたプログラムの出力は変わらない。時間帯を使うプログラムの JavaScript 出力は約 280 KB 大きくなる（ADR 0483 の圧縮後は約 30 KB）。`shiki compat` の結果は変わらない。
 
 ## 試験
 

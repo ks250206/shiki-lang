@@ -1,4 +1,4 @@
-# ADR 0480 — `NDArray` と `linalg.Matrix` の演算子、`a[(i, j)]`、`std.numpy` の関数の追加
+# ADR 0485 — `NDArray` と `linalg.Matrix` の演算子、`a[(i, j)]`、`std.numpy` の関数の追加
 
 - **状態** 採択
 - **日付** 2026-12-31

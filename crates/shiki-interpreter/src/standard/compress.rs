@@ -14,7 +14,7 @@ pub fn call(name: &str, args: &[V], span: Span) -> Fallible<V> {
     super::result(run(name, args), span)
 }
 
-/// Raw DEFLATE data for `input`, as small as possible (ADR 0479).
+/// Raw DEFLATE data for `input`, as small as possible (ADR 0483).
 pub fn deflate(input: &[u8]) -> Vec<u8> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
     encoder

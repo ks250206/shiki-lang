@@ -40,7 +40,7 @@ For a private GitHub repository, set `GITHUB_TOKEN` or `GH_TOKEN`, or sign in wi
 
 ### Settle Version Conflicts with `[patch]`
 
-When an application and a library ask for different commits of one Git package, `shiki lock` stops with `conflicting versions` and lists which package asks for which commit. A `[patch]` section in the `shiki.toml` of the application chooses one source for the whole dependency graph ([ADR 0480](https://github.com/ks250206/shiki-lang/blob/main/specification/0480-package-patches-and-token-fallback.md)):
+When an application and a library ask for different commits of one Git package, `shiki lock` stops with `conflicting versions` and lists which package asks for which commit. A `[patch]` section in the `shiki.toml` of the application chooses one source for the whole dependency graph ([ADR 0484](https://github.com/ks250206/shiki-lang/blob/main/specification/0484-package-patches-and-token-fallback.md)):
 
 ```toml title="shiki.toml"
 [patch]

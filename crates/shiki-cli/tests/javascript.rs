@@ -5648,7 +5648,7 @@ pub fn push(m: Opaque[Array[Int]], x: Int) -> Opaque[Array[Int]] {
 pub fn read(m: Opaque[Array[Int]]) -> Array[Int] { m.value() }
 "#;
 
-/// ADR 0479: a handle has one identity, tells nothing and cannot be made.
+/// ADR 0483: a handle has one identity, tells nothing and cannot be made.
 #[test]
 fn opaque_values_pass_as_handles() {
     let temp = tempdir().unwrap();

@@ -100,7 +100,7 @@ JavaScript receives an empty object. To show part of the state, export a functio
 
 A function that returns the same `Opaque` returns the same object, so `===` tells whether the state changed. `Opaque.new` always makes a new object, even for equal contents. Passing `null`, a plain object, an `Opaque` of another type or one from another module throws a `TypeError`. TypeScript sees `Opaque<"Model">` and reports such mistakes at compile time.
 
-Programs that export functions with `Opaque` need the default `--pipeline auto`. `core` rejects them with `SHK-B001`. On other targets, `Opaque` is a struct with one field. See [ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-javascript-reachable-runtime-and-opaque-handles.md).
+Programs that export functions with `Opaque` need the default `--pipeline auto`. `core` rejects them with `SHK-B001`. On other targets, `Opaque` is a struct with one field. See [ADR 0483](https://github.com/ks250206/shiki-lang/blob/main/specification/0483-javascript-reachable-runtime-and-opaque-handles.md).
 
 ## Browser Wasm & Wasm Component Model (WIT)
 

@@ -1,6 +1,6 @@
 module std.js
 
-// ADR 0479. Types that say how an exported function meets JavaScript.
+// ADR 0483. Types that say how an exported function meets JavaScript.
 
 /// A value that JavaScript holds without seeing inside it. An exported
 /// function that takes or returns one passes a handle in constant time,

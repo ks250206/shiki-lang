@@ -1,4 +1,4 @@
-//! `[patch]` in the top-level `shiki.toml` (ADR 0480, #1173), and tokens that
+//! `[patch]` in the top-level `shiki.toml` (ADR 0484, #1173), and tokens that
 //! GitHub refuses (#1174).
 #![cfg(not(target_family = "wasm"))]
 
