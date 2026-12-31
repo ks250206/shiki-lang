@@ -6478,10 +6478,51 @@ fn direct_prelude(cx: Context, s: State, at: ir.Span, name: String, args: Array[
       let (s, len) = cfg.emit(s, at, Ty.Int, Op.Length(vs[0]))
       Ok(Some(equals(s, at, len, 0)))
     },
-    "<prelude>.option_is_some" | "<prelude>.option_is_none" => {
-      Ok(Some(cfg.emit(s, at, Ty.Bool, Op.IsVariant(vs[0], if name == "<prelude>.option_is_some" { 1 } else { 0 }))))
+    "<prelude>.array_first" | "<prelude>.array_last" => {
+      // Keep array_get's bounds check and Option construction. On an
+      // empty array the last index is -1, which also produces None.
+      let (s, index) = if name == "<prelude>.array_first" {
+        int_value(s, at, 0)
+      } else {
+        let (s, len) = cfg.emit(s, at, Ty.Int, Op.Length(vs[0]))
+        let (s, one) = int_value(s, at, 1)
+        emit(cx, s, at, Ty.Int, Op.CheckedSub(len, one))?
+      }
+      Ok(Some(prelude_target(cx, s, at, "array_get", [args[0], types.Ty.TyInt], [vs[0], index], result)?))
     },
-    "<prelude>.map_new" | "<prelude>.map_put" | "<prelude>.map_get" => {
+    "<prelude>.option_is_some" | "<prelude>.option_is_none" | "<prelude>.result_is_ok" | "<prelude>.result_is_err" => {
+      let tag = if name == "<prelude>.option_is_some" || name == "<prelude>.result_is_err" { 1 } else { 0 }
+      if !cx.p.table.wasm {
+        return Ok(Some(cfg.emit(s, at, Ty.Bool, Op.IsVariant(vs[0], tag))))
+      }
+      // Let thread_results bypass the test after inlining a Wasm producer.
+      // None passes no payload. Accept and discard Ok's implicit payload.
+      let (s, zero) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(tag == 0)))
+      let (s, one) = cfg.emit(s, at, Ty.Bool, Op.Literal(Literal.Bool(tag == 1)))
+      let dest = s.blocks.len()
+      let s = cfg.join(s, at, Some(Ty.Bool), [])
+      let hit = ir.Edge { target: dest, args: [zero] }
+      let (s, edge) = if name.starts_with("<prelude>.result_") {
+        let ok = s.blocks.len()
+        let s = cfg.join(s, at, Some(mono.close(cx.p, types.parts(args[0])[0], at)?), [])
+        let done = cfg.finish(State { current: ok, ..s }, at, Exit.Jump(hit))
+        (State { current: s.current, ..done }, cfg.plain(ok))
+      } else { (s, hit) }
+      let cases = [ir.SwitchCase { variant: 0, edge }]
+      let other = ir.Edge { target: dest, args: [one] }
+      Ok(Some(joined(cfg.finish(s, at, Exit.Switch(vs[0], cases, Some(other))), dest)))
+    },
+    "<prelude>.option_unwrap_or" | "<prelude>.result_unwrap_or" => {
+      // The default is eager. Only Some/Ok transfers a payload. The
+      // default edge discards any Err payload and passes the saved value.
+      let tag = if name == "<prelude>.option_unwrap_or" { 1 } else { 0 }
+      let dest = s.blocks.len()
+      let s = cfg.join(s, at, Some(ty), [])
+      let cases = [ir.SwitchCase { variant: tag, edge: cfg.plain(dest) }]
+      let other = ir.Edge { target: dest, args: [vs[1]] }
+      Ok(Some(joined(cfg.finish(s, at, Exit.Switch(vs[0], cases, Some(other))), dest)))
+    },
+    "<prelude>.map_new" | "<prelude>.map_put" | "<prelude>.map_get" | "<prelude>.map_len" | "<prelude>.map_is_empty" | "<prelude>.map_for_items" | "<prelude>.map_value_items" => {
       // The compute prelude has a different map with a version cell.
       match cx.p.g.records.get("<prelude>.WgMap") {
         Some(record) if record.fields.len() == 1 && record.fields[0].name == "root" => (),
@@ -6492,18 +6533,30 @@ fn direct_prelude(cx: Context, s: State, at: ir.Span, name: String, args: Array[
       let (s, root) = if name == "<prelude>.map_new" {
         emit(cx, s, at, tree, Op.Variant(0, []))?
       } else {
-        let get = name == "<prelude>.map_get"
-        let source = match cx.p.by_name.get(if get { "<prelude>.tree_get" } else { "<prelude>.tree_put" }) {
+        // Request the tree primitive directly. Native size reads the count
+        // without sorting, and both iteration columns use the same index.
+        let (target, output) = match name {
+          "<prelude>.map_put" => ("<prelude>.tree_put", tree),
+          "<prelude>.map_get" => ("<prelude>.tree_get", ty),
+          "<prelude>.map_for_items" => ("<prelude>.sorted_keys", ty),
+          "<prelude>.map_value_items" => ("<prelude>.sorted_values", ty),
+          _ => ("<prelude>.size", Ty.Int),
+        }
+        let source = match cx.p.by_name.get(target) {
           Some(i) => i,
           None => return Ok(None),
         }
         let (jobs, index) = mono.request_instance(s.jobs, source, parts, at)?
         let (s, root) = cfg.emit(State { jobs, ..s }, at, tree, Op.Field(vs[0], 0))
-        let call = Op.Call(ir.Callee.Direct(index), if get { [root, vs[1]] } else { [root, vs[1], vs[2]] }, ir.pure())
-        if get {
-          return Ok(Some(emit(cx, s, at, ty, call)?))
+        let inputs = ir.updated(vs, 0, root)
+        let (s, value) = emit(cx, s, at, output, Op.Call(ir.Callee.Direct(index), inputs, ir.pure()))?
+        if name == "<prelude>.map_is_empty" {
+          return Ok(Some(equals(s, at, value, 0)))
         }
-        emit(cx, s, at, tree, call)?
+        if name != "<prelude>.map_put" {
+          return Ok(Some((s, value)))
+        }
+        (s, value)
       }
       Ok(Some(emit(cx, s, at, ty, Op.Record([(0, root)]))?))
     },

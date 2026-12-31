@@ -1,6 +1,7 @@
 //! Lower to statements and fresh temporaries in evaluation order. In
 //! particular, an argument is captured before evaluating the next argument.
 //! All early returns branch through the function's postconditions.
+use super::bindings::width;
 use super::*;
 use shiki_interpreter::Ty;
 use shiki_syntax::*;
@@ -902,18 +903,6 @@ fn element_extras(ty: Option<&Ty>) -> String {
         Some(Ty::Narrow(dt)) => format!(", {unit}, '{dt:?}'"),
         _ if unit != "undefined" => format!(", {unit}"),
         _ => String::new(),
-    }
-}
-
-pub(super) fn width(ty: Option<&Ty>) -> i32 {
-    match ty {
-        Some(Ty::Int) => -64,
-        Some(Ty::Fixed(w)) => {
-            let suffix = w.suffix();
-            let bits: i32 = suffix[1..].parse().unwrap();
-            if suffix.starts_with('i') { -bits } else { bits }
-        }
-        _ => 0,
     }
 }
 

@@ -416,6 +416,16 @@ fn main() effects { Console } {
   println(old.get(Key.Z))
   println(new.get(Key.Z))
   println(new.keys().collect())
+  println(new.values().collect())
+  println((base(empty).is_empty(), base(m).len(), base(m).is_empty()))
+  let xs: Array[Int] = []
+  println((xs.first(), xs.last(), [1, 2].first(), [1, 2].last()))
+  println(base(m).get(mark(1)).unwrap_or(mark(3)))
+  println(base(m).get(mark(2)).unwrap_or(mark(4)))
+  let good: Result[Int, String] = Ok(mark(5))
+  let bad: Result[Int, String] = Err("missing")
+  println((good.is_ok(), good.is_err(), good.unwrap_or(mark(6))))
+  println((bad.is_ok(), bad.is_err(), bad.unwrap_or(mark(7))))
 }
 "#;
     let file = "collections.shiki";
@@ -436,6 +446,16 @@ fn main() effects { Console } {
         .collect();
     for wrapper in [
         "array_is_empty",
+        "array_first",
+        "array_last",
+        "option_unwrap_or",
+        "result_unwrap_or",
+        "result_is_ok",
+        "result_is_err",
+        "map_for_items",
+        "map_value_items",
+        "map_len",
+        "map_is_empty",
         "option_is_some",
         "option_is_none",
         "map_new",
@@ -449,12 +469,103 @@ fn main() effects { Console } {
             "{names:?}"
         );
     }
-    for primitive in ["tree_get", "tree_put", "tree_get_named", "tree_put_named"] {
+    for primitive in [
+        "tree_get",
+        "tree_put",
+        "tree_get_named",
+        "tree_put_named",
+        "size",
+        "sorted_keys",
+        "sorted_values",
+        "array_get",
+    ] {
         assert!(
             names.contains(format!("<prelude>::{primitive}").as_str()),
             "{names:?}"
         );
     }
+}
+
+/// ADR 0482. Inspect the inlined caller. The out-of-line producers and
+/// map setup legitimately construct objects elsewhere in the same module.
+#[test]
+fn wasm_gc_threads_prelude_projections() {
+    use wasmparser::{Operator, Parser, Payload};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let source = r#"fn parse(i: Int) -> Result[Int, Int] { if i % 2 == 0 { Ok(i) } else { Err(i) } }
+fn sum(xs: Array[Int], m: Map[Int, Int]) -> Int {
+  let mut total = 0
+  for i in 0..<123457 {
+    total += xs.get(i).unwrap_or(0) + xs.first().unwrap_or(0)
+    total += m.get(i).unwrap_or(0)
+    if parse(i).is_ok() { total += 1 }
+  }
+  total
+}
+fn main() effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  for k in 0..<32 { m = m.insert(k, k + 1) }
+  println(sum([3, 5], m))
+}
+"#;
+    fs::write(dir.join("sum.shiki"), source).unwrap();
+    printed(
+        run(
+            compiler(),
+            dir,
+            &[
+                "build",
+                "sum.shiki",
+                "--target",
+                "wasm-gc",
+                "-o",
+                "sum.wasm",
+            ],
+        ),
+        "sum.shiki",
+    );
+    let module = fs::read(dir.join("sum.wasm")).unwrap();
+    let mut found = false;
+    for payload in Parser::new(0).parse_all(&module) {
+        if let Payload::CodeSectionEntry(body) = payload.unwrap() {
+            // Identify sum by its unique loop bound, independent of function indices.
+            let mut sum = false;
+            let mut allocations = 0;
+            for op in body.get_operators_reader().unwrap() {
+                match op.unwrap() {
+                    Operator::I64Const { value: 123457 } => sum = true,
+                    Operator::StructNew { .. } | Operator::StructNewDefault { .. } => {
+                        allocations += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if sum {
+                found = true;
+                assert_eq!(allocations, 0, "boxed Option or Result in sum");
+            }
+        }
+    }
+    assert!(found, "missing sum loop");
+}
+
+#[test]
+fn unwrap_defaults_remain_eager_on_success() {
+    let tmp = tempfile::tempdir().unwrap();
+    scalar_parity(
+        tmp.path(),
+        r#"fn mark(i: Int) -> Int effects { Console } { println(i); i }
+fn main() effects { Console } {
+  println([7].get(mark(0)).unwrap_or(mark(1)))
+  let r: Result[Int, String] = Ok(mark(2))
+  println(r.unwrap_or(mark(3)))
+  println(r.unwrap_or(1 / 0))
+}
+"#,
+        Some("SHK-R002"),
+    );
 }
 
 /// The first value too deep to insert still fits in the variable itself.

@@ -1,0 +1,2 @@
+enum Event { Message { n: Int } }
+fn main() effects { Console } { println(Json.encode(Event.Message { n: 2 }).unwrap()) }

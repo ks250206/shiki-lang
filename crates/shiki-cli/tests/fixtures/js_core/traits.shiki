@@ -1,0 +1,9 @@
+struct Meter { n: Int }
+impl Default for Meter { fn default() -> Meter { Meter { n: 7 } } }
+impl Display for Meter { fn to_string(self: Meter) -> String { self.n.to_string() + "m" } }
+fn fresh[T: Default]() -> T { T.default() }
+fn show[T: Display](x: T) -> String { x.to_string() }
+fn main() effects { Console } {
+  let step = fresh[Meter]()
+  println(show(step))
+}

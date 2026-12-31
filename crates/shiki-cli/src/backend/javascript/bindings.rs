@@ -17,6 +17,19 @@ const OPAQUE: &str = r#"declare const opaque: unique symbol;
 export interface Opaque<Name extends string> { readonly [opaque]: Name }
 "#;
 
+/// The runtime encodes signed integer widths as negative bit counts.
+pub(super) fn width(ty: Option<&Ty>) -> i32 {
+    match ty {
+        Some(Ty::Int) => -64,
+        Some(Ty::Fixed(w)) => {
+            let suffix = w.suffix();
+            let bits: i32 = suffix[1..].parse().unwrap();
+            if suffix.starts_with('i') { -bits } else { bits }
+        }
+        _ => 0,
+    }
+}
+
 struct Binding {
     shape: Value,
     input: String,
@@ -148,7 +161,7 @@ fn binding(module: &mut Module, checked: &Checked<'_>, ty: &Ty, span: Span) -> F
         Ty::F64 => scalar("F64", "number"),
         Ty::Narrow(dtype) => scalar(&format!("{dtype:?}"), "number"),
         Ty::Int | Ty::Fixed(_) => Binding {
-            shape: json!(lower::width(Some(ty))),
+            shape: json!(width(Some(ty))),
             input: "bigint | number".into(),
             output: "bigint".into(),
         },

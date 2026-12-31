@@ -1,0 +1,4 @@
+pub newtype Port = Int where self > 0 && self < 65536
+/// Scale the port number.
+pub fn scale(port: Port, by: U8, offset: I16) -> Int { port.value() * Int.from(by) + Int.from(offset) }
+fn main() effects { Console } { println(scale(Port.try_from(12).unwrap(), 2u8, -1i16)) }

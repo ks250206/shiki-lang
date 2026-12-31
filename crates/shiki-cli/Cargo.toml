@@ -393,6 +393,10 @@ name = "selfhost_js_core_effects"
 path = "tests/selfhost_js_core_effects.rs"
 
 [[test]]
+name = "selfhost_js_core_parity"
+path = "tests/selfhost_js_core_parity.rs"
+
+[[test]]
 name = "selfhost_soa"
 path = "tests/selfhost_soa.rs"
 

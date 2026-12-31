@@ -838,15 +838,18 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
         for (j, d) in callee.blocks[0].params.iter().enumerate() { ids = ids.insert(d.id, args[j]) }
         next += size(callee)
         if library { library_left -= size(callee) + 1 } else { left -= size(callee) + 1 }
-        // Literal defaults of unwrap_or can precede the producer.
+        // Keep the join empty for thread_results, whether unwrap_or is
+        // still a call or already a switch. Only literals can move across
+        // the producer. A computed default must run after it, even on Some/Ok.
         let mut end = k + 1
         while end < b.instructions.len() {
           if let Op.Literal(_) = b.instructions[end].op { end += 1 } else { break }
         }
-        // Other literals would only keep this block from being empty.
         let mut taken = false
         if end < b.instructions.len() {
           if let Op.Call(_, xs, _) = b.instructions[end].op { taken = xs.first() == Some(i.result.id) }
+        } else if let Exit.Switch(v, _, _) = b.terminator.unwrap().kind {
+          taken = v == i.result.id
         }
         if !taken { end = k + 1 }
         let start = b.instructions[0..<k].concat(b.instructions[k + 1..<end])

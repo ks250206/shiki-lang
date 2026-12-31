@@ -1,0 +1,5 @@
+fn unused(n: Int) -> Int { n + 99137 }
+fn twice(n: Int) -> Int { n + n }
+/// Double a reading.
+pub fn adjust(value: Int) -> Int { twice(value) }
+fn main() effects { Console } { println(42) }

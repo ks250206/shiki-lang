@@ -1,0 +1,6 @@
+fn bump(n: Int) -> Int requires n > 0 ensures result > n { n + 1 }
+fn main() effects { Console } {
+  defer { println("cleanup") }
+  println(bump(2))
+  println(bump(0))
+}
