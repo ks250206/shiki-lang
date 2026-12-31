@@ -44,8 +44,8 @@ pub(in crate::native_codegen) enum Pass {
     /// Closure environment owner and function index.
     Closure,
     Result([i64; 2]),
-    /// Terminal scalar-only constructor with projection-only callers.
-    Fields(usize),
+    /// Closed records and tuples, in declaration order.
+    Fields(fields::Fields),
 }
 
 impl Pass {
@@ -83,15 +83,25 @@ impl Pass {
             Self::Presence | Self::Boxed(_) => (I64, 1),
             Self::Result(_) | Self::Closure => (I64, 2),
             Self::View(_) => (I64, 3),
-            Self::Fields(n) => (I64, n),
+            Self::Fields(shape) => (I64, shape.len()),
         };
-        std::iter::repeat_n(ty, n)
+        (0..n).map(move |i| match self {
+            Self::Fields(shape) => shape.lane(i),
+            _ => ty,
+        })
     }
 
+    pub(super) fn owner_lane(self) -> Option<usize> {
+        match self {
+            Self::Fields(shape) => shape.owner.map(usize::from),
+            _ => self.owner().then_some(0),
+        }
+    }
+    /// Whether the original plan has an ownership action for this operand.
     pub(super) fn owner(self) -> bool {
         matches!(
             self,
-            Self::Boxed(_) | Self::RowVariant | Self::View(_) | Self::Closure
+            Self::Boxed(_) | Self::RowVariant | Self::View(_) | Self::Closure | Self::Fields(_)
         )
     }
     pub(super) fn is_composite(self) -> bool {
@@ -317,7 +327,7 @@ pub(in crate::native_codegen) fn direct_calls(
     composite: bool,
     loops: bool,
     is_adapter: impl Fn(usize) -> bool,
-) -> Vec<Result<DirectCall, Exclusion>> {
+) -> (Vec<Result<DirectCall, Exclusion>>, Vec<fields::Shapes>) {
     let funcs = &p.functions;
     let mut callers = vec![vec![]; funcs.len()];
     let mut out: Vec<_> = funcs
@@ -329,7 +339,7 @@ pub(in crate::native_codegen) fn direct_calls(
             convention(f, plan, composite, adapter).or_else(|(why, r)| {
                 if heap_calls
                     && composite
-                    && let Some(call) = heap::convention(p, f, plan, adapter, loops)
+                    && let Some(call) = heap::convention(p, n, plan, adapter, loops)
                 {
                     return Ok(call);
                 }
@@ -354,12 +364,6 @@ pub(in crate::native_codegen) fn direct_calls(
             }
         }
     }
-    for id in dynamic {
-        if callers[id].is_empty() {
-            out[id] = Err(Exclusion::Root("dynamic-method", None));
-        }
-    }
-    heap::select_results(p, plans, &mut out);
     // Carry the parent chunk through the whole component, including
     // functions which only forward scalar and immediate arguments.
     let mut heap_work: Vec<_> = (0..funcs.len())
@@ -368,7 +372,7 @@ pub(in crate::native_codegen) fn direct_calls(
     while let Some(id) = heap_work.pop() {
         for &n in &callers[id] {
             if out[n].as_ref().is_ok_and(|c| c.heap.is_none()) {
-                out[n] = heap::convention(p, &funcs[n], &plans[n], is_adapter(n), loops)
+                out[n] = heap::convention(p, n, &plans[n], is_adapter(n), loops)
                     .ok_or_else(|| Exclusion::Callee(funcs[id].signature.item.name.clone()));
                 if out[n].is_ok() {
                     heap_work.push(n);
@@ -376,29 +380,59 @@ pub(in crate::native_codegen) fn direct_calls(
             }
         }
     }
-    for call in out.iter_mut().flatten() {
-        call.registers = composite && !call.uniform() && call.result.lanes().count() <= max_results;
-    }
-    // Reject oversized layouts before propagating exclusions through
-    // callers, so no member of a recursive component keeps a stale ABI.
-    for (id, f) in funcs.iter().enumerate() {
-        if let Ok(call) = &out[id]
-            && let Some(layout) = &call.heap
-            && !layout.fits_stack(f, &plans[id], &out)
-        {
-            out[id] = Err(Exclusion::Root("stack-budget", None));
+    // Mixed-use methods also have a uniform vtable entry. That body
+    // receives real boxes and must return real boxes, so never share a
+    // virtual parameter or result with it.
+    for id in dynamic {
+        if callers[id].is_empty() || out[id].as_ref().is_ok_and(|c| c.heap.is_some()) {
+            out[id] = Err(Exclusion::Root("dynamic-method", None));
         }
     }
-    let mut work: Vec<_> = (0..funcs.len()).filter(|&n| out[n].is_err()).collect();
-    while let Some(id) = work.pop() {
-        for &n in &callers[id] {
-            if out[n].is_ok() {
-                out[n] = Err(Exclusion::Callee(funcs[id].signature.item.name.clone()));
-                work.push(n);
+    // Rejecting an oversized layout can invalidate callers and other
+    // field flows. Re-solve from boxed conventions until the set is closed.
+    loop {
+        let mut work: Vec<_> = (0..funcs.len()).filter(|&n| out[n].is_err()).collect();
+        while let Some(id) = work.pop() {
+            for &n in &callers[id] {
+                if out[n].is_ok() {
+                    out[n] = Err(Exclusion::Callee(funcs[id].signature.item.name.clone()));
+                    work.push(n);
+                }
             }
         }
+        let mut selected = out.clone();
+        let shapes = if selected.iter().flatten().any(|c| c.heap.is_some()) {
+            fields::select(p, plans, &mut selected)
+        } else {
+            vec![fields::Shapes::new(); funcs.len()]
+        };
+        for call in selected.iter_mut().flatten() {
+            call.registers =
+                composite && !call.uniform() && call.result.lanes().count() <= max_results;
+        }
+        let mut changed = false;
+        for (id, call) in selected.iter_mut().enumerate() {
+            if let Ok(call) = call
+                && let Some(layout) = &mut call.heap
+                && !std::sync::Arc::make_mut(layout).finish(&plans[id], call.result)
+            {
+                out[id] = Err(Exclusion::Root("aggregate-layout", None));
+                changed = true;
+            }
+        }
+        for (id, f) in funcs.iter().enumerate() {
+            if let Ok(call) = &selected[id]
+                && let Some(layout) = &call.heap
+                && !layout.fits_stack(f, &plans[id], &selected)
+            {
+                out[id] = Err(Exclusion::Root("stack-budget", None));
+                changed = true;
+            }
+        }
+        if !changed {
+            return (selected, shapes);
+        }
     }
-    out
 }
 
 /// An option in the registers of a frameless function. An inspected
@@ -464,7 +498,7 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.unpack_slot(id, pass)
                 }
             }
-            Pass::Fields(_) => self.fields[&id].clone(),
+            Pass::Fields(shape) => self.field_lanes(id, shape),
             _ => self.bundle(id, pass),
         }
     }
@@ -606,6 +640,15 @@ impl<M: Module> Slots<'_, '_, M> {
         for ((&v, &pass), &pin) in args.iter().zip(&call.params).zip(&call.borrowed) {
             if pass.owner() || pass == Pass::Presence {
                 let moved = actions.next() == Some(&Action::Move(v));
+                let Some(owner) = pass.owner_lane() else {
+                    // Scalar fields and Presence need no RC. A box at the caller
+                    // still owns its reference until the call has completed.
+                    if moved && !self.fields.contains_key(&v) {
+                        deferred.push(v);
+                    }
+                    at += pass.lanes().count();
+                    continue;
+                };
                 if pin {
                     if moved {
                         deferred.push(v);
@@ -618,12 +661,12 @@ impl<M: Module> Slots<'_, '_, M> {
                 {
                     // A sibling argument still borrows the caller's reference.
                     // The callee can consume this copy before its final read.
-                    self.retain_owner(argv[at]);
+                    self.retain_owner(argv[at + owner]);
                     deferred.push(v);
                 } else if moved {
                     self.forget(v);
                 } else if !self.literals.contains(&v) {
-                    self.retain_owner(argv[at]);
+                    self.retain_owner(argv[at + owner]);
                 }
             }
             at += pass.lanes().count();
@@ -651,9 +694,6 @@ impl<M: Module> Slots<'_, '_, M> {
         };
         let dst = inst.result.id;
         match call.result {
-            Pass::Fields(_) => {
-                self.fields.insert(dst, values);
-            }
             Pass::Option { kind, .. } if !self.pairs.contains_key(&dst) => {
                 self.store_option(dst, kind, (values[0], values.get(1).copied()))?;
             }
@@ -678,6 +718,7 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn bind(&mut self, id: ValueId, pass: Pass, lanes: &[Value]) {
         match pass {
             Pass::Scalar(_) => self.define(id, lanes[0]),
+            Pass::Fields(shape) => self.bind_fields(id, shape, lanes),
             Pass::Option { .. } | Pass::Result(_) | Pass::Presence => {
                 self.define_pair(id, (lanes[0], lanes.get(1).copied()))
             }
@@ -776,7 +817,7 @@ fn main() effects { Console } { println(flip(Dir.Up)) }
 "#,
         );
         let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
-        let calls = direct_calls(&p, true, 1, &plan.functions, true, true, |_| false);
+        let (calls, _) = direct_calls(&p, true, 1, &plan.functions, true, true, |_| false);
         let flip = p
             .functions
             .iter()
@@ -810,7 +851,7 @@ fn main() effects { Console } {
             ("aarch64-apple-darwin", 4),
             ("aarch64-unknown-linux-gnu", 4),
         ] {
-            let calls = direct_calls(
+            let (calls, _) = direct_calls(
                 &p,
                 true,
                 direct_result_limit(target),
@@ -837,6 +878,107 @@ fn main() effects { Console } {
     }
 
     #[test]
+    fn typed_field_layouts_are_shared_by_both_sides_and_bounded() {
+        let p = core(
+            r#"
+struct Vec3 { x: F64, y: F64, z: F32 }
+struct Ray { orig: Vec3, dir: Vec3 }
+fn ray(x: F64) -> Ray {
+  let v = Vec3 { x: x, y: -0.0, z: x.to_f32() }
+  Ray { orig: v, dir: v }
+}
+fn first(r: Ray) -> Vec3 { r.orig }
+fn mixed(n: Int, a: Array[Int]) -> (Int, F64, Bool, Char, Array[Int]) {
+  (n, 1.0, false, 'a', a)
+}
+fn escapes(x: F64) -> Vec3 { Vec3 { x: x, y: 0.0, z: x.to_f32() } }
+fn main() effects { Console } {
+  let v = first(ray(1.0))
+  let (n, x, b, c, a) = mixed(1, [7])
+  println((v.x, n, x, b, c, a, escapes(2.0)))
+}
+"#,
+        );
+        let verified = ir::verify(&p).unwrap();
+        let mut plan = abi::lower(&verified).unwrap();
+        abi::plan_moves(&verified, &mut plan);
+        abi::plan_reuse(&verified, &mut plan);
+        for target in [
+            "x86_64-unknown-linux-gnu",
+            X64_MSVC,
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            let limit = direct_result_limit(target);
+            let (calls, _) = direct_calls(&p, true, limit, &plan.functions, true, true, |_| false);
+            let get = |name: &str| {
+                let id = p
+                    .functions
+                    .iter()
+                    .position(|f| f.signature.item.name == name)
+                    .unwrap();
+                calls[id].as_ref().unwrap()
+            };
+            let ray = get("ray");
+            assert_eq!(ray.result.lanes().collect::<Vec<_>>(), [F64; 6]);
+            assert!(!ray.registers);
+            let first = get("first");
+            assert_eq!(first.params, [ray.result]);
+            assert_eq!(first.result.lanes().collect::<Vec<_>>(), [F64; 3]);
+            assert_eq!(first.registers, limit >= 3);
+            let mixed = get("mixed");
+            assert_eq!(
+                mixed.result.lanes().collect::<Vec<_>>(),
+                [I64, F64, I64, I64, I64, I64, I64]
+            );
+            assert_eq!(mixed.result.owner_lane(), Some(4));
+            assert!(!mixed.registers);
+            assert!(matches!(get("escapes").result, Pass::Boxed(_)));
+
+            // Exercise actual register assignment and the area-based return
+            // path on every ISA included in this Cranelift build.
+            if let Ok(builder) = isa::lookup_by_name(target) {
+                let isa = finish_object_isa(builder, true).unwrap();
+                let bytes =
+                    bridge_object_with_isa(&verified, |_, _| Ok(vec![]), None, false, true, isa)
+                        .unwrap();
+                assert!(!bytes.is_empty(), "{target}");
+            }
+        }
+    }
+
+    #[test]
+    fn field_selection_stops_at_register_and_ownership_limits() {
+        let p = core(
+            r#"
+struct V { x: F64, y: F64, z: F64 }
+struct A { x: Array[Int], y: Array[Int] }
+fn sample(a: V, b: V, c: V) -> F64 { a.x + b.y + c.z }
+fn share(a: Array[Int]) -> A { A { x: a, y: a } }
+fn main() effects { Console } {
+  let v = V { x: 1.0, y: 2.0, z: 3.0 }
+  println((sample(v, v, v), share([1]).x))
+}
+"#,
+        );
+        let verified = ir::verify(&p).unwrap();
+        let mut plan = abi::lower(&verified).unwrap();
+        abi::plan_moves(&verified, &mut plan);
+        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+        for (f, call) in p.functions.iter().zip(calls) {
+            match f.signature.item.name.as_str() {
+                "sample" => {
+                    let call = call.unwrap();
+                    assert_eq!(call.lanes().filter(|&t| t == F64).count(), 6);
+                    assert!(matches!(call.params.last(), Some(Pass::Boxed(_))));
+                }
+                "share" => assert!(matches!(call.unwrap().result, Pass::Boxed(_))),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
     fn adapter_ids_require_frames_even_with_direct_eligible_bodies() {
         let p = core(
             r#"
@@ -846,10 +988,10 @@ fn main() {}
 "#,
         );
         let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
-        let calls = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
         assert!(calls[0].as_ref().unwrap().heap.is_none());
         assert!(calls[1].as_ref().unwrap().heap.is_some());
-        let adapters = direct_calls(&p, true, 4, &plan.functions, true, true, |n| n < 2);
+        let (adapters, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |n| n < 2);
         for call in &adapters[..2] {
             assert!(matches!(call, Err(Exclusion::Root("ad-adapter", None))));
         }
@@ -869,7 +1011,7 @@ fn main() {}
             for (f, name) in p.functions.iter_mut().zip(["char_offset", "array_join"]) {
                 f.signature.item.name = format!("{module}::{name}");
             }
-            let calls = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+            let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
             let builtin = module != "user";
             assert_eq!(
                 prelude_kernel(&p, &p.functions[0], Repr::Number(Scalar::I64)),

@@ -6,7 +6,7 @@ use scalar::{INNER, KIND, LEN, OWNER, PTR};
 use shiki_rt::layout::{SLOTS, STRIDE};
 
 const MAX_OPERANDS: usize = 8;
-const MAX_ARGUMENT_WORDS: usize = 12;
+pub(super) const MAX_ARGUMENT_WORDS: usize = 12;
 
 pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass> {
     if let Some(pass) = Pass::of(ty, Some(repr), true) {
@@ -66,11 +66,12 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
 
 pub(super) fn convention(
     p: &Program<Function>,
-    f: &Function,
+    n: usize,
     plan: &abi::Frame,
     adapter: bool,
     loops: bool,
 ) -> Option<DirectCall> {
+    let f = p.functions.get(n)?;
     if adapter
         || !plan.rc_elision
         || f.lifted.is_some()
@@ -84,13 +85,6 @@ pub(super) fn convention(
         // The Slot entry invokes the columnar kernel before its portable
         // body. In particular, pack_nullable is an identity in Core.
         || crate::native_codegen::columnar::kernel(p, f).is_some()
-        || plan.blocks.iter().any(|b| {
-            !b.tokens.is_empty()
-                || b.exits.iter().any(|edge| !edge.acquire.is_empty())
-                || b.steps
-                    .iter()
-                    .any(|s| s.acquire.is_some() || s.consume.is_some())
-        })
     {
         return None;
     }
@@ -111,19 +105,28 @@ pub(super) fn convention(
                     || enum_layout(p, item).is_some())
             })
     });
-    if specialized_buffer
+    let needs_fields = specialized_buffer
         && control_flow(f).0.iter().any(|(b, _)| {
             !matches!(
                 f.blocks[*b].terminator.as_ref().unwrap().kind,
                 Exit::TailJump(_)
             )
         })
-        && !(loops && version::reads_only(p, f, plan))
+        && !(loops && version::reads_only(p, f, plan));
+    // Recursive array transformers may instead thread their owner
+    // through a field result. Confirm that choice after solving call sites.
+    if needs_fields
+        && !f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .any(|i| matches!(i.op, Op::Call { target: Callee::Direct(id), .. } if id.0 == n))
     {
         return None;
     }
     let mut values = BTreeMap::new();
     let mut scratch = 0;
+    let mut constructors = Vec::new();
     let mut result = None;
     for (values_index, b) in f.blocks.iter().enumerate() {
         for d in b
@@ -131,7 +134,7 @@ pub(super) fn convention(
             .iter()
             .chain(b.instructions.iter().map(|i| &i.result))
         {
-            values.insert(d.id, pass(p, &d.ty, plan.values[&d.id])?);
+            values.insert(d.id, pass(p, &d.ty, *plan.values.get(&d.id)?)?);
         }
         for (i, step) in b.instructions.iter().zip(&plan.blocks[values_index].steps) {
             match &i.op {
@@ -152,11 +155,18 @@ pub(super) fn convention(
                     target: Callee::Direct(_),
                     ..
                 } => (),
+                Op::Record(fields) => constructors.push((i.result.id, fields.len() + 1)),
+                Op::Intrinsic(op, _)
+                    if matches!(values.get(&i.result.id), Some(Pass::Scalar(_)))
+                        && scalar::inline_intrinsic(*op)
+                        && ir::seq::operands(&i.op)
+                            .iter()
+                            .all(|v| matches!(values.get(v), Some(Pass::Scalar(_)))) => {}
                 Op::Field(v, _) if !step.take || plan.escape.pinned.contains(v) => (),
                 Op::Variant(..)
                     if matches!(
-                        plan.values[&i.result.id],
-                        Repr::InlineResult(_) | Repr::InlineOption(_)
+                        plan.values.get(&i.result.id),
+                        Some(Repr::InlineResult(_) | Repr::InlineOption(_))
                     ) => {}
                 Op::Literal(_)
                 | Op::Not(_)
@@ -184,9 +194,15 @@ pub(super) fn convention(
     if !values.values().any(|p| p.is_composite()) {
         return None;
     }
-    let params: Vec<_> = f.blocks[0].params.iter().map(|d| values[&d.id]).collect();
+    let params: Vec<_> = f
+        .blocks
+        .first()?
+        .params
+        .iter()
+        .map(|d| values.get(&d.id).copied())
+        .collect::<Option<_>>()?;
     let result = result
-        .map(|v| values[&v])
+        .and_then(|v| values.get(&v).copied())
         .or_else(|| Pass::of(&f.signature.result, None, true))?;
     if params.iter().flat_map(|p| p.lanes()).count() > MAX_ARGUMENT_WORDS {
         return None;
@@ -208,6 +224,8 @@ pub(super) fn convention(
                 values,
                 pins,
                 scratch,
+                constructors,
+                needs_fields,
             }
             .into(),
         ),
@@ -219,6 +237,8 @@ pub(super) struct Layout {
     pub values: BTreeMap<ValueId, Pass>,
     pub pins: BTreeSet<ValueId>,
     pub scratch: usize,
+    constructors: Vec<(ValueId, usize)>,
+    needs_fields: bool,
 }
 
 pub(super) struct Bundles {
@@ -228,6 +248,27 @@ pub(super) struct Bundles {
 }
 
 impl Layout {
+    /// A virtual source has no storage to donate, even to a boxed result.
+    /// Otherwise keep the original Slot convention and its token protocol.
+    pub(super) fn finish(&mut self, plan: &abi::Frame, result: Pass) -> bool {
+        let fields = |v| matches!(self.values.get(&v), Some(Pass::Fields(_)));
+        for &(id, size) in &self.constructors {
+            if !fields(id) {
+                self.scratch = self.scratch.max(size);
+            }
+        }
+        self.scratch <= MAX_OPERANDS + 1
+            && (!self.needs_fields || matches!(result,Pass::Fields(s) if s.owner.is_some()))
+            && plan.blocks.iter().all(|b| {
+                b.exits
+                    .iter()
+                    .flat_map(|e| &e.acquire)
+                    .all(|t| fields(t.slot))
+                    && b.steps.iter().all(|s| {
+                        s.acquire.is_none_or(|t| fields(t.slot)) && s.consume.is_none_or(fields)
+                    })
+            })
+    }
     pub(super) fn scratch_bytes(&self) -> usize {
         if self.scratch == 0 {
             0
@@ -256,7 +297,7 @@ impl Layout {
                 target: Callee::Direct(id),
                 ..
             } = i.op
-                && let Ok(call) = &calls[id.0]
+                && let Some(Ok(call)) = calls.get(id.0)
             {
                 // A legacy scalar callee may have more arguments than
                 // the heap convention permits in its outgoing area.
@@ -272,14 +313,16 @@ impl Layout {
         }
         let fixed = OVERHEAD + self.scratch_bytes() + area;
         let width = |id: &ValueId| {
-            widths
-                .get(id)
-                .copied()
-                .unwrap_or_else(|| self.values[id].lanes().count())
+            widths.get(id).copied().unwrap_or_else(|| {
+                self.values
+                    .get(id)
+                    .map_or(MAX_ARGUMENT_WORDS + 1, |p| p.lanes().count())
+            })
         };
         if fixed + 8 * self.values.keys().map(width).sum::<usize>() <= BUDGET {
             return true;
         }
+        let split = self.values.values().any(|p| matches!(p, Pass::Fields(_)));
         let live_in = ir::seq::live_in(f, |_| true);
         for (block, bp) in f.blocks.iter().zip(&plan.blocks) {
             let mut live: BTreeSet<_> = ir::successors(block)
@@ -287,33 +330,48 @@ impl Layout {
                 .flat_map(|id| live_in[id.0].iter().copied())
                 .collect();
             live.extend(ir::seq::exit_uses(&block.terminator.as_ref().unwrap().kind));
-            // Even a dead value may still own a reference at the exit.
-            live.extend(bp.inputs.iter().copied());
-            live.extend(
-                bp.steps
-                    .iter()
-                    .map(|s| s.result)
-                    .filter(|v| self.values[v].owner()),
-            );
-            let mut bytes = fixed + 8 * live.iter().map(width).sum::<usize>();
+            // Cleanup reads only the owner, not the pointer, length or
+            // scalar siblings of a dead bundle. Reserve that word even on
+            // failure. Charge the remaining lanes for their SSA lifetimes.
+            let owners: BTreeSet<_> = bp
+                .inputs
+                .iter()
+                .copied()
+                .chain(bp.steps.iter().map(|s| s.result))
+                .filter(|v| self.values.get(v).is_some_and(|p| p.owner_lane().is_some()))
+                .collect();
+            let reserved = |v: &ValueId| {
+                if !owners.contains(v) {
+                    0
+                } else if split {
+                    1
+                } else {
+                    width(v)
+                }
+            };
+            let extra = |v: &ValueId| width(v) - reserved(v);
+            let mut bytes = fixed
+                + 8 * (owners.iter().map(reserved).sum::<usize>()
+                    + live.iter().map(extra).sum::<usize>());
             if bytes > BUDGET {
                 return false;
             }
             for inst in block.instructions.iter().rev() {
                 for v in ir::seq::operands(&inst.op) {
                     if live.insert(v) {
-                        bytes += 8 * width(&v);
+                        bytes += 8 * extra(&v);
                     }
                 }
                 // Count inputs and output together, even for a dead result.
                 let d = inst.result.id;
-                let size = 8 * width(&d);
+                let size = 8 * extra(&d);
                 if live.remove(&d) {
                     bytes -= size;
                 }
                 if bytes + size > BUDGET {
                     return false;
                 }
+                bytes -= 8 * reserved(&d);
             }
         }
         true
@@ -322,7 +380,7 @@ impl Layout {
     pub fn declare(&self, b: &mut FunctionBuilder<'_>) -> Bundles {
         let mut vars = BTreeMap::new();
         for (&id, &pass) in &self.values {
-            if pass.owner() {
+            if pass.owner() && !matches!(pass, Pass::Fields(_)) {
                 vars.insert(
                     id,
                     (pass, pass.lanes().map(|ty| b.declare_var(ty)).collect()),
@@ -337,97 +395,6 @@ impl Layout {
     }
 }
 
-// Specialize only closed, projection-only return sites. No reboxing, and no
-// delayed allocation that could move an allocation failure into the caller.
-pub(super) fn select_results(
-    p: &Program<Function>,
-    plans: &[abi::Frame],
-    calls: &mut [Result<DirectCall, Exclusion>],
-) {
-    let mut candidates = BTreeMap::new();
-    for (n, f) in p.functions.iter().enumerate() {
-        let Ok(call) = &calls[n] else { continue };
-        if !matches!(call.result, Pass::Boxed(_) | Pass::RowVariant) {
-            continue;
-        }
-        let [b] = &f.blocks[..] else { continue };
-        let Some(i) = b.instructions.last() else {
-            continue;
-        };
-        if !matches!(b.terminator.as_ref().unwrap().kind,Exit::Return(v) if v==i.result.id) {
-            continue;
-        }
-        let fields = match &i.op {
-            Op::Record(fs) => fs.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
-            _ => continue,
-        };
-        if (1..=MAX_OPERANDS).contains(&fields.len())
-            && fields.iter().all(|v| {
-                matches!(
-                    plans[n].values[v],
-                    Repr::Number(Scalar::I64 | Scalar::U8 | Scalar::U32)
-                )
-            })
-        {
-            candidates.insert(n, fields.len());
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-    for (n, f) in p.functions.iter().enumerate() {
-        let mut uses = BTreeMap::<ValueId, Vec<Option<usize>>>::new();
-        for (bi, b) in f.blocks.iter().enumerate() {
-            for (i, s) in b.instructions.iter().zip(&plans[n].blocks[bi].steps) {
-                for v in ir::seq::operands(&i.op) {
-                    let field = matches!(i.op, Op::Field(..)) && s.acquire.is_none();
-                    uses.entry(v).or_default().push(field.then_some(bi));
-                }
-            }
-            for v in ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind) {
-                uses.entry(v).or_default().push(None);
-            }
-        }
-        for (bi, b) in f.blocks.iter().enumerate() {
-            for i in &b.instructions {
-                if let Op::Call {
-                    target: Callee::Direct(id),
-                    ..
-                } = i.op
-                    && (!uses
-                        .get(&i.result.id)
-                        .is_some_and(|u| u.iter().all(|x| *x == Some(bi)))
-                        || plans[n].blocks[bi]
-                            .exits
-                            .iter()
-                            .any(|e| e.acquire.iter().any(|t| t.slot == i.result.id)))
-                {
-                    candidates.remove(&id.0);
-                }
-            }
-        }
-    }
-    for (id, n) in candidates {
-        let call = calls[id].as_mut().unwrap();
-        call.result = Pass::Fields(n);
-        let f = &p.functions[id];
-        if f.blocks[0].instructions.iter().rev().skip(1).all(|i| {
-            matches!(
-                i.op,
-                Op::Literal(_)
-                    | Op::CheckedAdd(..)
-                    | Op::CheckedSub(..)
-                    | Op::CheckedMul(..)
-                    | Op::CheckedDiv(..)
-                    | Op::CheckedRem(..)
-                    | Op::CheckedNeg(..)
-            )
-        }) {
-            std::sync::Arc::make_mut(call.heap.as_mut().unwrap()).scratch = 0;
-        }
-    }
-}
-
 impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn retain_owner(&mut self, owner: Value) {
         self.body.helper("shiki_rt_retain", &[self.counts, owner]);
@@ -435,8 +402,10 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn forget(&mut self, id: ValueId) {
         let zero = self.body.b.ins().iconst(I64, 0);
         if let Some(h) = &self.heap {
-            if !h.pins.contains(&id) {
-                self.body.b.def_var(h.vars[&id].1[0], zero);
+            if !h.pins.contains(&id)
+                && let Some(var) = self.owner_var(id)
+            {
+                self.body.b.def_var(var, zero);
             }
         } else {
             let at = self.address(id);
@@ -446,12 +415,21 @@ impl<M: Module> Slots<'_, '_, M> {
                 .store(MemFlagsData::new(), zero, at, OWNER);
         }
     }
+    fn owner_var(&self, id: ValueId) -> Option<Variable> {
+        if let Some((shape, vars)) = self.fields.get(&id) {
+            return vars.get(usize::from(shape.owner?)).copied();
+        }
+        self.heap.as_ref()?.vars.get(&id)?.1.first().copied()
+    }
     pub(super) fn drop_owner(&mut self, id: ValueId) {
         let h = self.heap.as_ref().unwrap();
-        if h.pins.contains(&id) || self.fields.contains_key(&id) || self.literals.contains(&id) {
+        if h.pins.contains(&id) || self.literals.contains(&id) {
             return;
         }
-        let owner = self.body.b.use_var(h.vars[&id].1[0]);
+        let Some(var) = self.owner_var(id) else {
+            return;
+        };
+        let owner = self.body.b.use_var(var);
         self.body.helper("shiki_rt_release", &[self.counts, owner]);
         self.forget(id);
     }
@@ -878,12 +856,12 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.lanes(src, pass)
                 }
             };
-            if pass.owner()
+            if let Some(owner) = pass.owner_lane()
                 && retain
                 && !literal
                 && !self.heap.as_ref().unwrap().pins.contains(&d.id)
             {
-                self.retain_owner(values[0]);
+                self.retain_owner(values[owner]);
             }
             copies.push((d.id, pass, values));
         }

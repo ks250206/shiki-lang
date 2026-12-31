@@ -15,6 +15,8 @@ mod chains;
 mod chunks;
 mod direct;
 mod early;
+mod fields;
+pub(in crate::native_codegen) use fields::Shapes;
 mod flow;
 mod frames;
 mod general;
@@ -297,7 +299,7 @@ struct Slots<'a, 'b, M> {
     cursors: BTreeMap<ValueId, cranelift_frontend::Variable>,
     /// Text literals. Their owner is static, so no copy of one is counted.
     literals: BTreeSet<ValueId>,
-    fields: BTreeMap<ValueId, Vec<Value>>,
+    fields: fields::Variables,
     returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
     /// results. `None` gives each call its own, as before #610.
@@ -1553,7 +1555,11 @@ impl<M: Module> Slots<'_, '_, M> {
         // The token word follows the move flags. A field read hands over its
         // source and names the field count. A constructor takes the token of
         // the named physical Slot (#609).
-        let word = if let Some(v) = step.consume {
+        // A frameless call only admits virtual token sources. Their
+        // projections never detached storage, so the token is empty.
+        let word = if self.heap.is_some() {
+            None
+        } else if let Some(v) = step.consume {
             debug_assert!(matches!(op & 127, 5 | 6));
             Some(self.map.slot(v).0)
         } else {
@@ -2131,8 +2137,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let mut k = c.prefix();
             let mut owned = vec![];
             for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
-                if pass.owner() && !pin {
-                    owned.push(incoming[k]);
+                if let Some(owner) = pass.owner_lane()
+                    && !pin
+                {
+                    owned.push(incoming[k + owner]);
                 }
                 k += pass.lanes().count();
             }
@@ -2657,7 +2665,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             h.pins.extend(&payloads.unused);
             h
         }),
-        fields: BTreeMap::new(),
+        fields: if tracking {
+            BTreeMap::new()
+        } else {
+            fields::declare(&mut body.b, &body.rt.fields[n])
+        },
         returns,
         pairs,
         shared_lanes,
@@ -2961,7 +2973,6 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
         let bp = &plan.blocks[bi];
-        s.fields.clear();
         // Each failure edge sees exactly the owners acquired so far. Reset
         // block-local owner lanes on re-entry, including loop iterations.
         if let Some(layout) = layout {
@@ -3037,31 +3048,21 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     version::Version::Counted(_) => {}
                 }
             }
-            if let Op::Field(v, k) = inst.op
-                && let Some(values) = s.fields.get(&v)
-            {
-                s.define(d.id, values[k.0]);
-                continue;
-            }
-            if let Op::Record(fields) = &inst.op
-                && direct
-                    .as_ref()
-                    .is_some_and(|c| matches!(c.result, direct::Pass::Fields(_)))
-                && matches!(block.terminator.as_ref().unwrap().kind,Exit::Return(v) if v == d.id)
-            {
-                let mut lanes = vec![null; fields.len()];
-                for (k, v) in fields {
-                    lanes[k.0] = s.read(*v);
+            let early = early.get(bi).map(|steps| &steps[at]);
+            // Arrays which a later write in this block must find unshared.
+            let unread = early.map_or(&[][..], |e| &e.arrays);
+            if !s.fields.is_empty() && s.field_op(p, inst, step)? {
+                if layout.is_none() {
+                    if s.regs.contains_key(&d.id) && !early::inlined(inst, plan, &s.regs, early) {
+                        s.sync(&[d.id]);
+                    }
+                    s.transfer(&[], &[], 0, unread, &[], &[])?;
                 }
-                s.fields.insert(d.id, lanes);
                 continue;
             }
             if s.pair_variant(inst) {
                 continue;
             }
-            let early = early.get(bi).map(|steps| &steps[at]);
-            // Arrays which a later write in this block must find unshared.
-            let unread = early.map_or(&[][..], |e| &e.arrays);
             if let Op::Index(source, index) = inst.op
                 && (row_reads.scalar.contains_key(&d.id)
                     || row_reads.views.contains_key(&d.id)
@@ -3596,11 +3597,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if layout.is_some() {
                     let call = direct.as_ref().unwrap();
                     let t = &bp.exits[0];
-                    if call.result.owner()
+                    if let Some(lane) = call.result.owner_lane()
                         && t.args.contains(&Action::Retain(*v))
                         && !s.literals.contains(v)
                     {
-                        let owner = s.lanes(*v, call.result)[0];
+                        let owner = s.lanes(*v, call.result)[lane];
                         s.retain_owner(owner);
                     }
                     s.cleanup(&t.cleanup);

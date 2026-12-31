@@ -1,0 +1,38 @@
+struct Vec3 { x: F64, y: F64, z: F32 }
+struct Ray { orig: Vec3, dir: Vec3 }
+
+fn ray(x: F64, y: F64) -> Ray {
+  let a = Vec3 { z: 2.25.to_f32(), y: y, x: x }
+  let b = Vec3 { x: 4.0, y: 5.0, z: 6.0.to_f32() }
+  Ray { dir: b, orig: a }
+}
+
+fn project(r: Ray) -> Vec3 {
+  Vec3 { x: r.orig.x, y: r.orig.y, z: r.dir.z + r.orig.z }
+}
+
+struct Tape { pos: Int, data: Array[Int], scale: F64 }
+
+fn step(t: Tape, n: Int) -> Tape {
+  if n == 0 { return t }
+  let next = step(Tape { data: t.data.push(n), scale: t.scale, pos: t.pos + 1 }, n - 1)
+  Tape { pos: next.pos, data: next.data, scale: next.scale + 0.5 }
+}
+
+fn mixed(t: Tape) -> (Int, F64, Bool, Char, Array[Int]) {
+  (t.pos, t.scale, t.pos > 0, '水', t.data)
+}
+
+fn loss(x: F64) -> F64 {
+  let v = project(ray(x, x))
+  v.x * v.y
+}
+
+fn main() effects { Console } {
+  let v = project(ray(-0.0, F64.NAN))
+  println((1.0 / v.x < 0.0, v.y.is_nan(), v.z))
+  let a = [7]
+  let (i, x, b, c, data) = mixed(step(Tape { pos: 0, data: a, scale: 0.0 }, 3))
+  println((i, x, b, c, data, a))
+  println(3.0.grad(loss))
+}

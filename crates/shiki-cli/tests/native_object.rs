@@ -2104,3 +2104,100 @@ fn compact_row_dead_projection_without_dce_matches_jit_and_object() {
         assert_eq!(result.stdout, b"(4, true, [7])\n", "{cmd:?}");
     }
 }
+
+#[test]
+fn direct_fields_preserve_float_bits_and_balance_owners_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/fixtures/native_fields.shiki");
+    let expected = "(true, true, 8.25)\n(3, 1.5, true, '水', [7, 3, 2, 1], [7])\nOk(6)\n";
+    let run = |source: &str, disable: &str, native: &str, error: Option<&str>| {
+        fs::write(dir.join("式.shiki"), source).unwrap();
+        success(
+            build(dir, "fields.exe")
+                .env("SHIKI_OPT_DISABLE", disable)
+                .env("SHIKI_NATIVE_OPT_DISABLE", native)
+                .output()
+                .unwrap(),
+        );
+        let mut cmd = Command::new(dir.join("fields.exe"));
+        if error == Some("SHK-R009") {
+            cmd.env("SHIKI_NATIVE_TIMEOUT_MS", "10");
+        }
+        let out = cmd.env("SHIKI_NATIVE_COUNTS", "full").output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        if let Some(code) = error {
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(code), "{stderr}");
+        } else {
+            assert!(out.status.success(), "{stderr}");
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+        field_counts(&stderr).0
+    };
+    for disable in ["none", "dce", "inline", "reuse"] {
+        let boxed = run(src, &format!("{disable},heap-calls"), "none", None);
+        assert!(run(src, disable, "none", None) < boxed, "{disable}");
+    }
+    run(src, "all", "all", None);
+    run(src, "dce", "option-repr", None);
+    for (body, code) in [
+        (
+            "if n == 0 { return t }\n let u = dive(t, n - 1)\n Tape { i: u.data[9], data: u.data }",
+            "SHK-R007",
+        ),
+        (
+            "if n == 0 { return t }\n let u = dive(t, n + 1)\n Tape { i: u.i + 1, data: u.data }",
+            "SHK-R005",
+        ),
+        ("if n == 0 { return t }\n loop {}", "SHK-R009"),
+    ] {
+        let source = format!(
+            "struct Tape {{ i: Int, data: Array[Int] }}\nfn dive(t: Tape, n: Int) -> Tape {{ {body} }}\nfn main() effects {{ Console }} {{ println(dive(Tape {{ i: 0, data: [1] }}, 2).i) }}"
+        );
+        assert_eq!(run(&source, "inline", "none", Some(code)), 1);
+    }
+}
+
+fn field_counts(stderr: &str) -> (usize, usize) {
+    let count = |key: &str| {
+        stderr
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+    };
+    let alloc = count("alloc_count=");
+    assert_eq!(alloc, count("free_count="), "{stderr}");
+    assert_eq!(
+        alloc + count("retain_count="),
+        count("release_count="),
+        "{stderr}"
+    );
+    (alloc, count("retain_count="))
+}
+
+#[test]
+fn counted_loops_read_virtual_array_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/fixtures/native_field_loops.shiki");
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    for disable in ["none", "inline", "dce", "reuse", "slot-compression", "bce"] {
+        success(
+            build(dir, "loops.exe")
+                .env("SHIKI_OPT_DISABLE", disable)
+                .output()
+                .unwrap(),
+        );
+        let out = Command::new(dir.join("loops.exe"))
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{disable}: {stderr}");
+        assert_eq!(out.stdout, b"14\n24\n10.25\n20.5\n4\n", "{disable}");
+        assert_eq!(field_counts(&stderr), (2, 2), "{disable}: {stderr}");
+    }
+}

@@ -473,6 +473,7 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn load(&mut self, id: ValueId, offset: i32, ty: Type) -> Value {
+        debug_assert!(offset != PTR || !self.fields.contains_key(&id));
         if let Some(value) = self.heap_load(id, offset) {
             return value;
         }
@@ -895,15 +896,14 @@ impl<M: Module> Slots<'_, '_, M> {
             promotion.writeback.push((id, data));
         }
         for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
-            let (owner, data, len) = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {
-                let lanes = self.heap_field(parent, k, direct::Pass::View(4));
-                (lanes[0], lanes[1], lanes[2])
+            let [owner, data, len] = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {
+                self.array_field(parent, k)
             } else {
-                (
+                [
                     self.load(source, OWNER, I64),
                     self.load(source, PTR, I64),
                     self.load(source, LEN, I64),
-                )
+                ]
             };
             // With a nonnegative start, a taken edge implies bound > 0.
             // In particular never inspect the Header of an empty input.

@@ -329,7 +329,7 @@ impl<M: Module> Slots<'_, '_, M> {
         }
     }
 
-    fn mark_loan(&mut self, id: ValueId, out: Value) {
+    pub(super) fn mark_loan(&mut self, id: ValueId, out: Value) {
         if self.loans.contains(&id) {
             let one = self.body.number(1);
             self.body

@@ -1328,6 +1328,7 @@ fn main() effects { Console } {
                     true,
                     |_| false,
                 )
+                .0
                 .into_iter()
                 .map(Result::ok)
                 .collect();

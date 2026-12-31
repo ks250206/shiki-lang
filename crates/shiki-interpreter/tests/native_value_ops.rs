@@ -1713,3 +1713,118 @@ fn main() effects { Console } {
         assert!(seen.error.is_some());
     }
 }
+
+#[test]
+fn typed_direct_fields_match_the_evaluator_and_reduce_allocations() {
+    let src = include_str!("fixtures/native_fields.shiki");
+    agree(src);
+    let boxed = run(&raw_with(src, BOTH, "heap-calls"));
+    for disable in ["none", "dce", "inline", "reuse", "slot-compression"] {
+        let jit = raw_with(src, BOTH, disable);
+        let seen = run(&jit);
+        assert!(seen.error.is_none(), "{:?}", seen.error);
+        assert_eq!(seen.output, boxed.output);
+        assert!(
+            seen.counts.alloc_count < boxed.counts.alloc_count,
+            "{disable}"
+        );
+    }
+}
+
+#[test]
+fn owned_direct_fields_unwind_before_and_after_a_projection() {
+    for k in [-1, 0, 1] {
+        let src = format!(
+            r#"
+struct Tape {{ pos: Int, data: Array[Int] }}
+fn recurse(t: Tape, n: Int, k: Int) -> Tape {{
+  if n == 0 {{ return t }}
+  let x = recurse(Tape {{ pos: t.pos + 1, data: t.data.push(n) }}, n - 1, k)
+  let pos = x.pos + 1 / k
+  let a = x.data
+  Tape {{ data: a, pos: pos + a[k] }}
+}}
+fn main() effects {{ Console }} {{
+  let t = recurse(Tape {{ pos: 0, data: [9] }}, 3, {k})
+  println((t.pos, t.data))
+}}
+"#
+        );
+        let [seen, ..] = agree(&src);
+        assert_eq!(seen.error.is_some(), k <= 0);
+        for disable in ["dce", "inline", "reuse"] {
+            let raw = run(&raw_with(&src, BOTH, disable));
+            assert_eq!(raw.output, seen.output);
+            assert_eq!(
+                raw.error.as_ref().map(|d| (d.code, d.span, &d.backtrace)),
+                seen.error.as_ref().map(|d| (d.code, d.span, &d.backtrace))
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_fields_and_boxed_arguments_survive_sibling_moves() {
+    agree(
+        r#"
+struct P { x: F64, y: F64 }
+struct Label { name: String, value: Int }
+fn sum(p: P) -> F64 { p.x + p.y }
+fn make(n: Int, s: String) -> Label { Label { value: n, name: s } }
+fn combine(a: Label, b: Label) -> Label {
+  Label { name: a.name + b.name, value: a.value + b.value }
+}
+fn main() effects { Console } {
+  let p = P { x: 0.25, y: 0.5 }
+  println((sum(p), p))
+  let l = make(2, "a" + "b")
+  let r = combine(l, l)
+  println((r.name, r.value))
+}
+"#,
+    );
+}
+
+#[test]
+fn field_abi_does_not_cross_a_shared_vtable_entry() {
+    agree(
+        r#"
+struct Pair { x: F64, y: F64 }
+trait Flip { fn flip(self: Self) -> Pair }
+impl Flip for Pair {
+  fn flip(self: Self) -> Pair { Pair { x: self.y, y: self.x } }
+}
+fn main() effects { Console } {
+  let p = Pair { x: 1.0, y: 2.0 }
+  let d: dyn Flip = Pair { x: 3.0, y: 4.0 }
+  println((p.flip().x, d.flip().y))
+}
+"#,
+    );
+}
+
+#[test]
+fn counted_loops_read_virtual_array_fields() {
+    let src = include_str!("fixtures/native_field_loops.shiki");
+    // Disabling BCE forces all twelve projections through the framed path.
+    for disable in ["none", "inline", "dce", "reuse", "slot-compression", "bce"] {
+        let jit = raw_with(src, BOTH, disable);
+        assert_eq!(
+            jit.elided_checks().0,
+            if disable == "bce" { 0 } else { 4 },
+            "{disable}"
+        );
+        let seen = run(&jit);
+        assert!(seen.error.is_none(), "{disable}: {:?}", seen.error);
+        assert_eq!(seen.output, "14\n24\n10.25\n20.5\n4\n", "{disable}");
+        // Only the two arrays are allocated. Borrowed reads add no retains.
+        assert_eq!(seen.counts.alloc_count, 2, "{disable}");
+        assert_eq!(seen.counts.retain_count, 2, "{disable}");
+    }
+
+    // A failed length guard replays the loop with a borrowed view in a Slot.
+    let short = src.replacen("0..<3", "0..<5", 1);
+    let seen = run(&compile_raw(&short, BOTH));
+    assert_eq!(seen.error.unwrap().code, "SHK-R007");
+    assert!(seen.output.is_empty());
+}
