@@ -1408,6 +1408,7 @@ static RT_HOT int edit_collection(Frame *f, Slot *source, int consume, const Slo
   if (op >= 8) value = &unit; // a Set, or a removal, which ignores it
   Header *h = source->owner;
   Slot *previous = &h->fields[0], root;
+  Slot local; // `probe` can point here until the end
   // On the single-owner flat path the table and its wrapper never
   // change hands. Avoid a retain/release round trip for each of them.
   if (reuse && !previous->ptr && hashed(*previous) && sole(previous)) {
@@ -1415,7 +1416,7 @@ static RT_HOT int edit_collection(Frame *f, Slot *source, int consume, const Slo
     Flat *a = flat_of(t);
     if (a && !flat_base(t)) {
       if (op != 8 && depth(*value) >= SHIKI_VALUE_DEPTH) return -1;
-      Slot local, owned;
+      Slot owned;
       if (!probe) {
         uint64_t hash;
         size_t at = 0;

@@ -1762,6 +1762,43 @@ static void byte_concat(Context *ctx, Frame *f) {
   free(s);
 }
 
+// Records and variants as keys of a Map with one owner. The probe of the
+// single-owner path is read again when the general path takes over.
+static void record_keys(Frame *f) {
+  Counts before = *f->counts;
+  enum { N = 40 };
+  Header *h = allocate_fixed(f, 1);
+  assert(h);
+  h->desc->name = "WgMap";
+  h->len = 1;
+  h->depth = 1;
+  h->fields[0] = (Slot){0};
+  Slot map = {.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 1}, out, v;
+  for (int step = 0; step < 4 * N; ++step) {
+    int i = step * 7 % N, remove = step / N % 2;
+    Slot key = {.kind = TAG, .word = 1}, value = number(step);
+    if (i) {
+      Header *k = allocate_fixed(f, 1);
+      assert(k);
+      k->desc->name = "Key";
+      k->len = 1;
+      k->depth = 1;
+      k->fields[0] = number(i);
+      key = (Slot){.kind = i % 2 ? RECORD : VARIANT, .word = i % 2 ? 0 : 2, .owner = k,
+                   .ptr = k->fields, .u.len = 1};
+    }
+    assert(edit_collection(f, &map, 1, &key, &value, remove ? 8 : 6, NULL, &out) == 1);
+    map = out;
+    assert(tree_size(map.owner->fields[0]) == (size_t)(remove ? N - 1 - step % N : step % N + 1));
+    assert(get_tree(f, &map.owner->fields[0], 0, key, 32, &v) == 1);
+    assert(remove ? !v.word : project(v, 0).word == step);
+    release(f, &v);
+    release(f, &key);
+  }
+  release(f, &map);
+  assert(f->counts->alloc_count - before.alloc_count == f->counts->free_count - before.free_count);
+}
+
 // Issue #1122. A key that holds a collection hashes and compares by content,
 // whether the hash meets the collection or stops before it. A flat key runs no
 // comparison with itself, so it reads no order.
@@ -1900,6 +1937,7 @@ int main(void) {
   persistent_maps(root);
   map_collisions(root);
   map_views(root);
+  record_keys(root);
   nested_keys(root);
   tree_ranges(root);
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
