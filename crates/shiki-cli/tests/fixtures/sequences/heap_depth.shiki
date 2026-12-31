@@ -14,9 +14,11 @@ fn wrap(h: BinaryHeap[(Int, Deep)], n: Int) -> String {
   match x { Wrap.Next(_) => "ok", Wrap.Heap(_) => "heap" }
 }
 // A small heap, a large one whose deepest item came first, and a large one
-// that a deep item turns into a tree.
+// that a deep item turns into a tree. Shape 3 keeps stable keyed ranks.
 fn rest(k: Int, shape: Int, shared: Bool) -> BinaryHeap[(Int, Deep)] effects { Console } {
-  let mut h: BinaryHeap[(Int, Deep)] = BinaryHeap.min()
+  let mut h: BinaryHeap[(Int, Deep)] = if shape == 3 {
+    BinaryHeap.min_by_key(fn(x: (Int, Deep)) { x.0 })
+  } else { BinaryHeap.min() }
   if shape == 1 { h = h.push((0, deep(k))) }
   for i in 1..<(if shape == 0 { 40 } else { 300 }) { h = h.push((i, deep(i % 3))) }
   if shape != 1 { h = h.push((0, deep(k))) }
@@ -31,7 +33,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Environment } 
   let args = await Cli.args()?
   let n = args[0].to_int().unwrap()
   for k in [3, 5, 7, 8, 9, 20] {
-    for shape in 0..<3 {
+    for shape in 0..<4 {
       for shared in [false, true] { println((k, shape, shared, wrap(rest(k, shape, shared), n))) }
     }
   }

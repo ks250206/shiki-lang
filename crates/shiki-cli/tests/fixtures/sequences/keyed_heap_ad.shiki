@@ -1,0 +1,45 @@
+// Weight each item by its position so that swapping ties changes the gradient.
+fn drain(heap: BinaryHeap[(Int, Int)]) -> F64 {
+  let mut h = heap
+  let mut sum = 0
+  while let Some((item, rest)) = h.pop() {
+    sum += h.len() * item.1
+    h = rest
+  }
+  sum.to_f64()
+}
+fn main() effects { Console } {
+  let low = BinaryHeap.min_by_key(fn(p: (Int, Int)) { p.0 })
+  let ties = low.push((0, 1)).push((0, 2)).push((0, 3))
+  let second = ties.pop().unwrap().1.peek().unwrap().1
+  println((second, 1.0.grad(fn(x: F64) {
+    x * ties.pop().unwrap().1.peek().unwrap().1.to_f64()
+  })))
+  println(3.0.value_and_grad(fn(x: F64) {
+    let (_, rest) = ties.push((0, 4)).pop().unwrap()
+    x * rest.peek().unwrap().1.to_f64()
+  }))
+  let mut lo = low
+  let mut hi = BinaryHeap.max_by_key(fn(p: (Int, Int)) { p.0 })
+  for i in 0..<40 {
+    lo = lo.push((i % 3, i))
+    hi = hi.push((i % 3, i))
+  }
+  println(1.0.grad(fn(x: F64) { x * drain(lo.push((1, 40))) }))
+  println(1.0.grad(fn(x: F64) {
+    let mut sum = 0
+    for (i, item) in lo.iter().enumerate() { sum += (40 - i) * item.1 }
+    x * sum.to_f64()
+  }))
+  println(1.0.grad(fn(x: F64) { x * drain(hi) }))
+
+  // At x = 2 the keys tie but have different derivatives. Both the key and
+  // the payload must keep their tape IDs through push, pop and iteration.
+  let h = BinaryHeap.min_by_key(fn(p: (F64, F64)) { p.0 }).push((1.0, 0.0))
+  println(2.0.value_and_grad(fn(x: F64) {
+    let more = h.push((x * x, x)).push((x + x, x * x))
+    let (_, rest) = more.pop().unwrap()
+    let first = rest.peek().unwrap()
+    first.0 + first.1 + rest.iter().collect()[1].0
+  }))
+}

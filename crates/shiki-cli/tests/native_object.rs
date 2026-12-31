@@ -1788,6 +1788,16 @@ fn sequence_kernels_preserve_values_traps_and_ownership() {
     let dir = tmp.path();
     for (source, trap) in [
         (
+            r#"fn main() effects { Console } {
+  let h = BinaryHeap.min_by_key(fn(x: Int) { x }).push(1)
+  println(h)
+  let trapping = BinaryHeap.min_by_key(fn(x: Int) { let _ = 1 / x; x })
+  println(trapping.push(0))
+}
+"#,
+            "SHK-R002",
+        ),
+        (
             r#"import std.fft
 struct Row { key: Int, value: String }
 fn main() effects { Console } {

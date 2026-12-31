@@ -3204,7 +3204,8 @@ pub fn array_binary_search[T](xs: Array[T], x: T) -> Result[Int, Int] {
 // is a binary heap that reuses its buffer on the last use. That needs ties
 // that no program can tell apart and an order that runs no user code, so that
 // a sift may compare any two items: ±1 for Int, and ±2 for other items while
-// `heap_direction` allows it.
+// `heap_direction` allows it. For absolute directions >= 3 Native keeps
+// a primitive key and an insertion number beside each item instead.
 pub struct WgKeyHeap[T] {
   root: WgTree[Bool, T],
   order: fn(T, T) -> Int,
@@ -3262,11 +3263,20 @@ fn heap_sink[T](xs: Array[T], order: fn(T, T) -> Int, direction: Int) -> Array[T
 
 fn heap_sorted[T](items: Array[T], order: fn(T, T) -> Int, direction: Int) -> Array[T] { merge_sort(items, order) }
 
+// Keep the append and sift together so snapshots copy the ranks along
+// with the items. Only the Native kernel selects this representation.
+fn heap_push_keyed[T](items: Array[T], x: T, direction: Int, order: fn(T, T) -> Int) -> Array[T] {
+  heap_rise(items.push(x), order, direction)
+}
+
 fn binaryheap_add[T](h: WgKeyHeap[T], x: T) -> WgKeyHeap[T] {
   let enter = h.enter
   let order = h.order
   let mut direction = h.direction
   let mut root = h.root
+  if direction > 2 || direction < -2 {
+    return WgKeyHeap { root: WgEmpty, order, enter, direction, items: heap_push_keyed(h.items, x, direction, order) }
+  }
   if direction != 0 {
     let items = h.items.push(x)
     if direction % 2 == 0 { direction = heap_direction(items, order, direction) }

@@ -1219,11 +1219,16 @@ pub fn binaryheap_max[T]() -> WgKeyHeap[T] {
   let order = fn(a: T, b: T) { order_of(b, a) }
   WgKeyHeap { order, enter: fn(_: T) { () }, root: WgEmpty, direction: heap_direction([], order, -2), items: [] }
 }
+// Only Native recognizes a total primitive projection. All other keys
+// keep the tree, including the original calls of enter and order.
+fn heap_key_direction[T, K](key: fn(T) -> K, sign: Int) -> Int {
+  if sign == 0 { 0 } else { heap_key_direction(key, 0) }
+}
 pub fn binaryheap_min_by_key[T, K](key: fn(T) -> K) -> WgKeyHeap[T] {
-  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(a), key(b)) }, enter: fn(x: T) { compute(key(x)) }, root: WgEmpty, direction: 0, items: [] }
+  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(a), key(b)) }, enter: fn(x: T) { compute(key(x)) }, root: WgEmpty, direction: heap_key_direction(key, 1), items: [] }
 }
 pub fn binaryheap_max_by_key[T, K](key: fn(T) -> K) -> WgKeyHeap[T] {
-  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(b), key(a)) }, enter: fn(x: T) { compute(key(x)) }, root: WgEmpty, direction: 0, items: [] }
+  WgKeyHeap { order: fn(a: T, b: T) { order_of(key(b), key(a)) }, enter: fn(x: T) { compute(key(x)) }, root: WgEmpty, direction: heap_key_direction(key, -1), items: [] }
 }
 
 pub fn binaryheap_new_int[T]() -> WgKeyHeap[T] { binaryheap_max_int() }

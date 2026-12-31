@@ -142,10 +142,20 @@ static int is_heap(Slot v) {
 static int flat_heap(Slot v) { return is_heap(v) && project(v, 3).word; }
 static int value_compare(Counts *, Slot, Slot, int, int64_t *);
 static Slot logical_field(Slot v, size_t i);
+// The sign chooses the key order only. Equal keys leave in insertion order
+// for both directions, independently of the current physical heap shape.
+typedef struct { uint64_t key, seq; } HeapRank;
+typedef struct { uint64_t next; HeapRank at[]; } HeapRanks;
+static int keyed_heap(int64_t direction) { return direction > 2 || direction < -2; }
+static int rank_after(HeapRank a, HeapRank b, int64_t direction) {
+  if (a.key == b.key) return a.seq > b.seq;
+  return direction > 0 ? a.key > b.key : a.key < b.key;
+}
 // The order in which the items of a flat heap leave it, for display. Never
 // sort the heap itself, which snapshots can share. NULL if out of memory.
 static size_t *heap_order(Counts *counts, Slot items, int64_t direction) {
   size_t n = items.u.len;
+  const HeapRanks *ranks = n && keyed_heap(direction) ? (HeapRanks *)buffer(items.owner)->index : NULL;
   if (n > SIZE_MAX / 2 / sizeof(size_t) - 1) return NULL;
   size_t *order = rt_malloc(counts, (2 * n + 1) * sizeof *order);
   if (!order) return NULL;
@@ -156,7 +166,9 @@ static size_t *heap_order(Counts *counts, Slot items, int64_t direction) {
       size_t mid = step < n - start ? start + step : n, end = step < n - mid ? mid + step : n;
       for (size_t l = start, r = mid, j = start; j < end; ++j) {
         int64_t cmp = r == end ? -1 : l == mid ? 1 : 0;
-        if (!cmp) {
+        if (!cmp && ranks) {
+          cmp = rank_after(ranks->at[src[l]], ranks->at[src[r]], direction) ? 1 : -1;
+        } else if (!cmp) {
           if (!value_compare(counts, logical_field(items, src[l]), logical_field(items, src[r]), 1, &cmp)) {
             free(order);
             return NULL;

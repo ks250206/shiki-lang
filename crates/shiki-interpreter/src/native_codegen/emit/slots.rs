@@ -2207,7 +2207,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         option_repr
             .then(|| crate::native_codegen::columnar::kernel(p, f))
             .flatten()
-            .or_else(|| crate::native_codegen::sequence::kernel(p, f, option_repr))
+            .or_else(|| sequence::kernel(p, f, option_repr))
+            // A tracked callback can capture a heap built outside AD. Its
+            // portable operations need the AVL tree, so let heap_key_direction
+            // return zero in the ordinary pass too whenever adapters exist.
+            .filter(|&op| op != sequence::HEAP_KEY_DIRECTION || body.rt.adapters.is_empty())
             .or_else(|| crate::simd::native_kernel(&f.signature.item.name, params.len()))
     };
     let callback = kernel.is_some_and(crate::native_codegen::sequence::callback);
@@ -2420,6 +2424,31 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().return_(&[one]);
         if let Some(code) = kernel {
             body.b.switch_to_block(entry);
+            if code == sequence::HEAP_KEY_DIRECTION {
+                // Pass the proven projection (or zero for AVL) in the result
+                // scratch word, just as sort_by passes its column below.
+                use shiki_rt::layout::{SLOTS, STRIDE};
+                let flags = MemFlagsData::new();
+                let at = |i: usize| i64::from(SLOTS) + i as i64 * i64::from(STRIDE);
+                let arg = body
+                    .b
+                    .ins()
+                    .iadd_imm_s(local, at(map.slot(params[0]).0 as usize));
+                let id = body.b.ins().load(ptr, flags, arg, 0);
+                let mut key = null;
+                for (i, candidate) in p.functions.iter().enumerate() {
+                    if let Some(column) = crate::native_codegen::sequence::heap_key(
+                        candidate,
+                        &f.signature.params[0].ty,
+                    ) {
+                        let hit = body.b.ins().icmp_imm_s(IntCC::Equal, id, i as i64);
+                        let column = body.b.ins().iconst(ptr, column);
+                        key = body.b.ins().select(hit, column, key);
+                    }
+                }
+                let dst = body.b.ins().iadd_imm_s(local, at(size));
+                body.b.ins().store(flags, key, dst, 0);
+            }
             if callback {
                 use shiki_rt::layout::{SLOTS, STRIDE};
                 let flags = MemFlagsData::new();

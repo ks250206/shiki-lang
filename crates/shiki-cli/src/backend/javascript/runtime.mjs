@@ -1921,7 +1921,7 @@ const dynValue = Symbol("dyn");
 // Core programs keep collections in the types of ir/prelude.shiki. A tree
 // node holds its height, size, key, value and two subtrees.
 const CORE_COLLECTIONS = new Map(["<prelude>", "std::wasmgc_prelude"].flatMap(m =>
-  ["Map", "Set", "Deque", "EnumSet"].map(kind => [m + "::Wg" + kind, kind])));
+  ["Map", "Set", "Deque", "EnumSet", "KeyHeap"].map(kind => [m + "::Wg" + kind, kind])));
 function* treeNodes(tree) {
   const parents = [];
   while (parents.length || tree.fields.length) {
@@ -1932,6 +1932,14 @@ function* treeNodes(tree) {
   }
 }
 function showCoreCollection(out, kind, { root }, shape) {
+  // JS keeps WgKeyHeap on the AVL path. In-order traversal already has
+  // priority and FIFO order, without another call to the key function.
+  if (kind === "KeyHeap") {
+    const item = shape?.f?.root?.v?.WgNode?.[3];
+    out.push("BinaryHeap[");
+    showItems(out, treeNodes(root), node => showNested(out, node[3], item));
+    return out.push("]");
+  }
   out.push(kind);
   if (kind === "Deque") {
     const items = [];
