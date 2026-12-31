@@ -2,12 +2,16 @@ struct Tape { pos: Int, data: Array[Int] }
 struct Samples { data: Array[F64], pos: Int }
 
 fn make(n: Int, a: Array[Int]) -> Tape {
-  if n == 0 { return Tape { pos: n, data: a } }
+  if n == 0 {
+    return Tape { pos: n, data: a }
+  }
   make(n - 1, a.push(n))
 }
 
 fn samples(n: Int, a: Array[F64]) -> Samples {
-  if n == 0 { return Samples { data: a, pos: n } }
+  if n == 0 {
+    return Samples { data: a, pos: n }
+  }
   samples(n - 1, a.push(n.to_f64()))
 }
 

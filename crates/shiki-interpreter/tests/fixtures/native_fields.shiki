@@ -14,7 +14,9 @@ fn project(r: Ray) -> Vec3 {
 struct Tape { pos: Int, data: Array[Int], scale: F64 }
 
 fn step(t: Tape, n: Int) -> Tape {
-  if n == 0 { return t }
+  if n == 0 {
+    return t
+  }
   let next = step(Tape { data: t.data.push(n), scale: t.scale, pos: t.pos + 1 }, n - 1)
   Tape { pos: next.pos, data: next.data, scale: next.scale + 0.5 }
 }

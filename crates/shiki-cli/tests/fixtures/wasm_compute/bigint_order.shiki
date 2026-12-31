@@ -18,15 +18,15 @@ fn main() effects { Console } {
   let mut set: Set[K] = Set.new()
   let mut variants: Set[Wrapped] = Set.new()
   for text in ["10", "9", "-1", "-10", "1", "-2", "2", "-9", "-000",
-               "100000000000000000000", "-100000000000000000000",
-               "9223372036854775808", "-9223372036854775809",
-               "9223372036854775807", "-9223372036854775808",
-               "-1000000000000000000000000000000", "1000000000000000000000000000000"] {
-    let k = key(text)
-    map = map.insert(k, 1)
-    set = set.insert(k)
-    variants = variants.insert(Wrapped.P(k)).insert(Wrapped.N { key: k })
-  }
+    "100000000000000000000", "-100000000000000000000",
+    "9223372036854775808", "-9223372036854775809",
+    "9223372036854775807", "-9223372036854775808",
+    "-1000000000000000000000000000000", "1000000000000000000000000000000"] {
+      let k = key(text)
+      map = map.insert(k, 1)
+      set = set.insert(k)
+      variants = variants.insert(Wrapped.P(k)).insert(Wrapped.N { key: k })
+    }
   for k in map { println(k.n) }
   for k in set { println(k.n) }
 

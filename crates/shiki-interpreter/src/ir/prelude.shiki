@@ -1585,10 +1585,18 @@ fn deque_cursor[T](d: WgDeque[T], lo: Int, hi: Int, down: Bool, xs: Array[T], fi
   WgIter {
     run: fn(what: Int, s: WgState) -> WgStep[T] {
       let i = match s { WgAt(n) => n, _ => 0 }
-      if what == 1 { return WgView(deque_cursor(d, lo + i, hi, true, [], 0)) }
-      if what == 2 { return WgView(deque_cursor(d, lo, hi, down, xs, i)) }
-      if i >= hi - lo { return WgDone }
-      if i == xs.len() { return iter_moved(iter_pull(deque_refill(d, lo, hi, down, i))) }
+      if what == 1 {
+        return WgView(deque_cursor(d, lo + i, hi, true, [], 0))
+      }
+      if what == 2 {
+        return WgView(deque_cursor(d, lo, hi, down, xs, i))
+      }
+      if i >= hi - lo {
+        return WgDone
+      }
+      if i == xs.len() {
+        return iter_moved(iter_pull(deque_refill(d, lo, hi, down, i)))
+      }
       WgSame(xs[if down { xs.len() - 1 - i } else { i }], WgAt(i + 1))
     },
     state: WgAt(first),
@@ -3003,7 +3011,9 @@ fn byte_indices_from(text: String, first: Int) -> WgIter[(Int, Char)] {
   WgIter {
     run: fn(what: Int, s: WgState) -> WgStep[(Int, Char)] {
       let i = match s { WgAt(n) => n, _ => 0 }
-      if what != 0 { return WgView(byte_indices_from(text, i)) }
+      if what != 0 {
+        return WgView(byte_indices_from(text, i))
+      }
       if i < text.byte_len() { WgSame((i, decode(text, i)), WgAt(next_boundary(text, i))) } else { WgDone }
     },
     state: WgAt(first),

@@ -10,7 +10,10 @@ fn decode(root: Node, n: Int) -> Int {
       Node.Branch(_, l, r) => if i % 3 == 0 { r } else { l },
     }
     match cursor {
-      Node.Leaf(_, x) => { sum += x; cursor = root },
+      Node.Leaf(_, x) => {
+        sum += x
+        cursor = root
+      },
       Node.Branch(_, _, _) => {},
     }
     i += 1
