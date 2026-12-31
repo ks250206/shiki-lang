@@ -1305,7 +1305,7 @@ pub fn iter_collect_string_text(it: WgIter[String]) -> String {
 // Only std_write, std_filled and intrinsic_compute_poke change a value here,
 // and intrinsic_compute_peek reads what they change.
 struct WgTable[K, V] {
-  slots: Array[F64],
+  places: Array[F64],
   keys: Array[K],
   items: Array[V],
 }
@@ -1332,16 +1332,16 @@ fn map_next[K, V](m: WgMap[K, V], root: WgTree[K, V]) -> WgMap[K, V] {
   WgMap { root, count: size(root), cell: if m.cell.len() == 0 { m.cell } else { [WgOrdered] } }
 }
 
-// A slot holds 31 bits of the hash and the row plus one, or 0. The result is
-// the row of `k`, or -1 - i for the free slot `i` where it belongs. The probe
-// is bounded: keys that all collide have no free slot, and i is the length.
+// A place holds 31 bits of the hash and the row plus one, or 0. The result is
+// the row of `k`, or -1 - i for the free place `i` where it belongs. The probe
+// is bounded: keys that all collide have no free place, and i is the length.
 fn table_row[K, V](t: WgTable[K, V], k: K, h: Int) -> Int {
-  let slots = t.slots
-  let mask = intrinsic_compute_sub(slots.len(), 1)
+  let places = t.places
+  let mask = intrinsic_compute_sub(places.len(), 1)
   let mut i = h & mask
   let mut left = 128
   while left > 0 {
-    let word = intrinsic_compute_bits(intrinsic_compute_peek(slots, i))
+    let word = intrinsic_compute_bits(intrinsic_compute_peek(places, i))
     if word == 0 { return intrinsic_compute_sub(-1, i) }
     if intrinsic_compute_ushr(word, 32) == h {
       let row = intrinsic_compute_sub(word & 4294967295, 1)
@@ -1350,14 +1350,14 @@ fn table_row[K, V](t: WgTable[K, V], k: K, h: Int) -> Int {
     i = intrinsic_compute_add(i, 1) & mask
     left = intrinsic_compute_sub(left, 1)
   }
-  -1 - slots.len()
+  -1 - places.len()
 }
 fn table_word(h: Int, row: Int) -> F64 { intrinsic_compute_from_bits(intrinsic_compute_add(h << 32, row + 1)) }
 
-// The first `n` rows with room for `size`, a power of two. No slots if a key
+// The first `n` rows with room for `size`, a power of two. No places if a key
 // has too many collisions.
 fn table_of[K, V](keys: Array[K], items: Array[V], n: Int, size: Int) -> WgTable[K, V] {
-  let slots = std_filled(2 * size, 0.0)
+  let places = std_filled(2 * size, 0.0)
   let mask = 2 * size - 1
   let wide = std_filled(size, keys[0])
   let rest = std_filled(size, items[0])
@@ -1368,14 +1368,14 @@ fn table_of[K, V](keys: Array[K], items: Array[V], n: Int, size: Int) -> WgTable
     let h = intrinsic_compute_hash(k)
     let mut i = h & mask
     let mut left = 128
-    while left > 0 && intrinsic_compute_bits(intrinsic_compute_peek(slots, i)) != 0 {
+    while left > 0 && intrinsic_compute_bits(intrinsic_compute_peek(places, i)) != 0 {
       i = intrinsic_compute_add(i, 1) & mask
       left = intrinsic_compute_sub(left, 1)
     }
-    if left == 0 { return WgTable { slots: [], keys: wide, items: rest } }
-    intrinsic_compute_poke(slots, i, table_word(h, row))
+    if left == 0 { return WgTable { places: [], keys: wide, items: rest } }
+    intrinsic_compute_poke(places, i, table_word(h, row))
   }
-  WgTable { slots, keys: wide, items: rest }
+  WgTable { places, keys: wide, items: rest }
 }
 
 fn table_branch[K, V](t: WgTable[K, V], rows: Array[Int], lo: Int, hi: Int) -> WgTree[K, V] {
@@ -1386,8 +1386,8 @@ fn table_branch[K, V](t: WgTable[K, V], rows: Array[Int], lo: Int, hi: Int) -> W
 }
 fn table_tree[K, V](t: WgTable[K, V]) -> WgTree[K, V] {
   let mut n = 0
-  for i in 0..<t.slots.len() {
-    if intrinsic_compute_bits(intrinsic_compute_peek(t.slots, i)) != 0 { n += 1 }
+  for i in 0..<t.places.len() {
+    if intrinsic_compute_bits(intrinsic_compute_peek(t.places, i)) != 0 { n += 1 }
   }
   let mut rows = std_filled(n, 0)
   for i in 0..<n { rows = std_write(rows, i, i) }
@@ -1465,7 +1465,7 @@ fn map_put[K, V](m: WgMap[K, V], k: K, v: V) -> WgMap[K, V] {
       return WgMap { root, count, cell: m.cell }
     }
     let t = table_of(tree_all_keys(root), tree_all_values(root), count, 32)
-    if t.slots.len() == 0 { return WgMap { root, count, cell: m.cell } }
+    if t.places.len() == 0 { return WgMap { root, count, cell: m.cell } }
     return WgMap { root: node(k, v, WgEmpty, WgEmpty), count, cell: std_filled(1, WgLive(t)) }
   }
   let live = intrinsic_compute_peek(m.cell, 0)
@@ -1478,15 +1478,15 @@ fn map_put[K, V](m: WgMap[K, V], k: K, v: V) -> WgMap[K, V] {
       return out
     }
     let n = m.count
-    let slot = intrinsic_compute_sub(-1, at)
-    if slot < t.slots.len() {
+    let place = intrinsic_compute_sub(-1, at)
+    if place < t.places.len() {
       let room = if n < t.keys.len() { t } else { table_of(t.keys, t.items, n, 2 * n) }
-      let free = if n < t.keys.len() { slot } else if room.slots.len() == 0 { -1 } else { -1 - table_row(room, k, h) }
-      if free >= 0 && free < room.slots.len() {
+      let free = if n < t.keys.len() { place } else if room.places.len() == 0 { -1 } else { -1 - table_row(room, k, h) }
+      if free >= 0 && free < room.places.len() {
         let out = map_edited(m, if n < t.keys.len() { live } else { WgLive(room) }, n + 1, k, v, false)
         intrinsic_compute_poke(room.keys, n, k)
         intrinsic_compute_poke(room.items, n, v)
-        intrinsic_compute_poke(room.slots, free, table_word(h, n))
+        intrinsic_compute_poke(room.places, free, table_word(h, n))
         return out
       }
     }

@@ -2222,7 +2222,7 @@ static RT_NOINLINE RT_HOT U value_prelude(Context *ctx, Frame *f, const Site *s,
 }
 // The common operations need no frame here.
 RT_HOT U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
-  Slot *out = &f->slots[s->dst];
+  Slot *out; // A trap (30) can have no frame.
   switch (op & ~(U)TYPED_VALUE) {
   case 18 | 128:
     if (push_packed(f, s)) return 0;
@@ -2230,18 +2230,20 @@ RT_HOT U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
   case 261: { // A text literal (ADR 0420).
     if (f->counts) ++f->counts->opcode_count;
     Header *literal = (Header *)(void *)(s->ids + 1);
+    out = &f->slots[s->dst];
     *out = (Slot){.kind = TEXT, .owner = literal, .word = literal->tag,
                   .ptr = buffer(literal) + 1, .u.len = buffer(literal)->text_len};
     return 0;
   }
   case 264:
     if (f->counts) ++f->counts->opcode_count;
-    return build_text(f, s, out) ? 0 : report(ctx, s, 7, "allocation failed");
+    return build_text(f, s, &f->slots[s->dst]) ? 0 : report(ctx, s, 7, "allocation failed");
   case 32: { // An option or a result of a word.
     if (s->n != 1) break;
     const Slot *a = &f->slots[s->ids[0]];
     if (a->owner || a->kind == TEXT || a->kind == OCTETS || a->kind == ARRAY) break;
     if (f->counts) ++f->counts->opcode_count;
+    out = &f->slots[s->dst];
     *out = (Slot){.kind = INLINE, .inner = a->kind, .word = s->imm,
                   .ptr = s->ids + 1, .u.len = (size_t)a->word};
     return 0;

@@ -584,6 +584,8 @@ pub struct Extra {
   pub helpers: Array[Helper],
   pub declared: Array[Int],
   pub sites: Array[String],
+  // The number of a site. Inlining repeats many of them.
+  pub site_ids: Map[String, Int],
   pub data: Array[Array[Int]],
   // More globals of a library after the two of its imports, with their types.
   pub globals: Array[(Val, Array[Int])],
@@ -703,12 +705,21 @@ fn idx(b: Body, x: Int) -> Int {
 }
 
 fn site(b: Body, span: ir.Span, code: String, msg: String) -> Body {
-  let id = b.x.sites.len()
+  let (x, id) = site_id(b, span, code, msg)
+  put(Body { x, ..b }, [i32c(id)])
+}
+
+fn site_id(b: Body, span: ir.Span, code: String, msg: String) -> (Extra, Int) {
   let display = core_js.display_name(b.f.signature.item.name)
   let name = if display.starts_with("<prelude>.") { "std.wasmgc_prelude." + display.substring(10, display.len()).unwrap() } else { display }
   let entry = "[" + json(name) + "," + ir.index_text(span.file) + "," + ir.index_text(span.start) + "," + ir.index_text(span.end) + "," + json(code) + "," + json(msg) + "]"
-  let x = Extra { diagnostics: b.x.diagnostics.push((span, code, msg)), sites: b.x.sites.push(entry), ..b.x }
-  put(Body { x, ..b }, [i32c(id)])
+  if b.x.tune != wasm_opt.raw() {
+    if let Some(id) = b.x.site_ids.get(entry) {
+      return (b.x, id)
+    }
+  }
+  let id = b.x.sites.len()
+  (Extra { diagnostics: b.x.diagnostics.push((span, code, msg)), sites: b.x.sites.push(entry), site_ids: b.x.site_ids.insert(entry, id), ..b.x }, id)
 }
 
 // The first of the stack globals (ADR 0269 addendum):
@@ -1835,8 +1846,8 @@ fn capture_type(b: Body) -> (Body, Int) {
 // has checked that there is one.
 fn console_write(start: Body, value: Int, line: Bool, span: ir.Span) -> Result[Body, Unsupported] {
   let ty = local_ty(start, value)
-  let over = start.x.sites.len()
-  let mut b = Body { out: start.out, ..site(start, span, "SHK-R006", "Console.capture exceeds 64 KiB") }
+  let (x, over) = site_id(start, span, "SHK-R006", "Console.capture exceeds 64 KiB")
+  let mut b = Body { x, ..start }
   if ty == ir.Ty.String && !line {
     b = get(b, value)
   } else {
@@ -4496,9 +4507,17 @@ fn tree_access(b: Body, a: Int, args: Array[ir.Ty]) -> (Body, Int, Int, Int) {
   (Body { x: Extra { trees: x4.trees.insert(base, (size, at)), ..x4 }, ..b }, node, size, at)
 }
 
-// A Map may be a hash table (compute_collections.shiki). Replace local `i` by
-// the same Map as a tree.
+// A Map of the Wasm prelude may be a hash table (compute_collections.shiki).
+// Replace local `i` by the same Map as a tree. The Map of the other prelude,
+// which `describe` can get, has a single field and is a tree already.
 fn in_order(b: Body, t: ir.Ty, i: Int) -> Array[Int] {
+  let table = match t {
+    ir.Ty.Adt(a, _) => match b.p.adts[a].shape { ir.Shape.Record(fs) => fs.len() > 1, _ => false },
+    _ => false,
+  }
+  if !table {
+    return []
+  }
   for (id, f) in b.p.functions.iter().enumerate() {
     if f.signature.item.name.starts_with("<prelude>::map_settled") && f.signature.params[0].ty == t {
       return flat([raw_get(i), if b.x.fields.contains(id) { i32c(0) } else { [] }, call(b.x.fn_base + id), lset(i)])
@@ -6075,7 +6094,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
     if f.signature.item.name == "<prelude>::collect_buffer" { reserve = reserve.insert(i) }
     if f.signature.item.name == "<prelude>::array_filled" { filled = filled.insert(i) }
   }
-  let mut x = Extra { transfer, fields, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], data: [], globals: [], depths: Map.new(), levels: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
+  let mut x = Extra { transfer, fields, reserve, filled, tune, trailer, library, wasi, hosted, imports: symbols, runtime: symbols.len(), diagnostics: [], floats: false, handlers: -1, consoles, types: [], type_count: 0, next: t.definitions.len(), fn_base, first: fn_base + p.functions.len(), helpers: [], declared: [], sites: [], site_ids: Map.new(), data: [], globals: [], depths: Map.new(), levels: Map.new(), named: Map.new(), printers: Map.new(), trees: Map.new(), tasks: None, iters: None, lifters: derivatives.lifters }
   // Stack helpers, trap, print and the exception tag `() -> ()`.
   let (x1, ty_frame) = add_type(x, func_type([Val.I32], [Val.I32]))
   let (x2, ty_trap) = add_type(x1, func_type([Val.I32, Val.I64, Val.I64, Val.I64], []))
@@ -6417,7 +6436,7 @@ pub fn assemble(obj: Object, start: Extra, files: Array[(String, String)], bench
     let (next, start) = wasi_start(x, files, index_of(t, ir.Ty.String), obj.entry, main_export, main_export == obj.main + x.fn_base, obj.finish, state, bench)
     x = next
     funcs = funcs.concat(uleb(ty_exn))
-    code = code.concat(body_bytes(if bench.is_empty() { [] } else { [(3, Val.I32), (11, Val.I64)] }, start))
+    code = code.concat(body_bytes([(3, Val.I32)].concat(if bench.is_empty() { [] } else { [(11, Val.I64)] }), start))
     nfuncs += 1
   }
   let mut types: Array[Int] = []
@@ -7208,44 +7227,115 @@ fn wasi_start(start: Extra, files: Array[(String, String)], string: Int, fallbac
   let ended = if finish < 0 { [] } else { flat([call(finish), DROP]) }
   let unwound = if finish < 0 { [] } else { fresh(start).concat(ended) }
   out = out.concat(flat([ended, RETURN, END, END, assign_word(16, 128), assign_word(32, 0), word(EXIT), IF, unwound, word(EXIT), i32c(1), I32_SUB, imported(start, "proc_exit"), UNREACHABLE, END]))
-  let mut data = start.data
   let mut sources: Array[sourcemap.Source] = []
   for (path, src) in files { sources = sources.push(sourcemap.source(path, src)) }
-  let mut id = -1
+  let unknown = sourcemap.source("<prelude>", "")
+  // One segment holds every message in parts: the texts, each after its
+  // length, one row of references per place, and the row of every site.
+  // References below 8 are no texts: the end of a list, or MESSAGES.
+  let mut texts = Texts { blob: Array.filled(8, 0), known: Map.new() }
+  let mut rows: Array[Int] = []
+  let mut row_of: Map[String, Int] = Map.new()
+  let mut index: Array[Int] = []
+  let mut used: Set[Int] = Set.new()
   for (at, code, msg) in [(fallback, "SHK-R005", "call depth limit exceeded")].concat(start.diagnostics) {
-    if code != "" {
-      let source = sources.get(at.file).unwrap_or(sourcemap.source("<prelude>", ""))
-      let (row, col) = diagnostic_position(source, at.start)
-      let (last, end_col) = diagnostic_position(source, at.end)
-      let dynamic = msg == "computed" || code == "SHK-R007" && (msg == "index" || msg == "view")
-      let message = if dynamic { "@message@" } else { msg }
-      let plain = source.path + ":" + (row + 1).to_string() + ":" + (col + 1).to_string() + ": error[" + code + "]: " + message + "\n"
-      let structured = "{\"code\":" + sourcemap.quote(code) + ",\"column\":" + (col + 1).to_string() + ",\"endColumn\":" + (end_col + 1).to_string() + ",\"endLine\":" + (last + 1).to_string() + ",\"line\":" + (row + 1).to_string() + ",\"message\":" + sourcemap.quote(message) + ",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":" + at.end.to_string() + ",\"file\":" + sourcemap.quote(source.path) + ",\"startByte\":" + at.start.to_string() + "},\"suggestedFixes\":[]}\n"
-      out = out.concat(flat([word(20), i32c(id), I32_EQ, IF, word(28), IF]))
-      for s in [structured, plain] {
-        if s == plain { out = out.concat(ELSE) }
-        let pieces = if dynamic { s.split("@message@") } else { [s] }
-        for (part, piece) in pieces.iter().enumerate() {
-          if part == 1 { out = out.concat(diagnostic_value(start, base, string, msg, s == structured)) }
-          let bs = bytes(piece)
-          out = out.concat(flat([word(16), i32c(bs.len()), I32_ADD, call(base + RESERVE), word(16), i32c(0), i32c(bs.len()), [0xfc, 8], uleb(data.len()), [0]]))
-          if part == 0 && msg == "computed" {
-            let prefix = piece.split_once(code).unwrap().0.byte_len()
-            out = out.concat(flat([gget(0), text_len(start), i32c(9), I32_GE_U, IF]))
-            for j in 0..<8 {
-              out = out.concat(flat([word(16), i32c(prefix + j), I32_ADD, gget(0), i32c(j), array_get_u(string), STORE8]))
-            }
-            out = out.concat(END)
-          }
-          out = out.concat(flat([i32c(16), word(16), i32c(bs.len()), I32_ADD, STORE32]))
-          data = data.push(bs)
-        }
-      }
-      out = out.concat(flat([END, END]))
+    if code == "" {
+      index = index.push(-1)
+      continue
     }
-    id += 1
+    let place = ir.index_text(at.file) + ":" + at.start.to_string() + ":" + at.end.to_string() + ":" + code + ":" + msg
+    if let Some(row) = row_of.get(place) {
+      index = index.push(row)
+      continue
+    }
+    let source = sources.get(at.file).unwrap_or(unknown)
+    let (row, col) = diagnostic_position(source, at.start)
+    let (last, end_col) = diagnostic_position(source, at.end)
+    let kind = if msg == "computed" { 1 } else if code != "SHK-R007" { 0 } else if msg == "index" { 2 } else if msg == "view" { 3 } else { 0 }
+    let bare = fn(text: String) { sourcemap.quote(text).slice(1, sourcemap.quote(text).len() - 1).unwrap() }
+    let fields = [code, (col + 1).to_string(), (end_col + 1).to_string(), (last + 1).to_string(), (row + 1).to_string(), bare(msg), at.end.to_string(), bare(source.path), at.start.to_string(), msg, source.path]
+    row_of = row_of.insert(place, rows.len())
+    index = index.push(rows.len())
+    for (k, field) in fields.iter().enumerate() {
+      if kind > 0 && (k == 5 || k == 9) {
+        used = used.insert(kind)
+        rows = rows.concat(le32(kind))
+      } else {
+        let (next, ref) = shared_text(texts, field)
+        texts = next
+        rows = rows.concat(le32(ref))
+      }
+    }
   }
-  (Extra { data, ..start }, out.concat(flat([i32c(2), call(base + FLUSH), unwound, i32c(1), imported(start, "proc_exit"), END])))
+  // The two forms of a message. A number is a field of the row.
+  let forms: Array[(Array[Int], Array[String])] = [
+    ([0, 1, 2, 3, 4, 5, 6, 7, 8], ["{\"code\":\"", "\",\"column\":", ",\"endColumn\":", ",\"endLine\":", ",\"line\":", ",\"message\":\"", "\",\"schemaVersion\":1,\"severity\":\"error\",\"span\":{\"endByte\":", ",\"file\":\"", "\",\"startByte\":", "},\"suggestedFixes\":[]}\n"]),
+    ([10, 4, 1, 0, 9], ["", ":", ":", ": error[", "]: ", "\n"]),
+  ]
+  let mut lists: Array[Int] = []
+  let mut plain = 0
+  for (fields, around) in forms {
+    plain = lists.len()
+    for (k, text) in around.iter().enumerate() {
+      if text != "" {
+        let (next, ref) = shared_text(texts, text)
+        texts = next
+        lists = lists.concat(le32(ref))
+      }
+      if k < fields.len() { lists = lists.concat(le32(FIELD + 4 * fields[k])) }
+    }
+    lists = lists.concat(le32(0))
+  }
+  let list_base = texts.blob.len()
+  let row_base = list_base + lists.len()
+  let index_base = row_base + rows.len()
+  let mut blob = texts.blob.concat(lists).concat(rows)
+  for row in index { blob = blob.concat(le32(if row < 0 { 0 } else { row_base + row })) }
+  let segment = start.data.len()
+  let load = fn(to: Int, from: Array[Int]) { flat([i32c(to), from, i32c(4), [0xfc, 8], uleb(segment), [0]]) }
+  // Local 0 is the row, 1 the position in the list and 2 a reference.
+  let (row, at, ref) = (raw_get(0), raw_get(1), raw_get(2))
+  let mut print = flat([load(4, ref), word(16), word(4), I32_ADD, call(base + RESERVE),
+    word(16), ref, i32c(4), I32_ADD, word(4), [0xfc, 8], uleb(segment), [0],
+    i32c(16), word(16), word(4), I32_ADD, STORE32])
+  if used.contains(1) {
+    // The value can bring its own code: put it over the one just printed.
+    print = flat([print, load(8, at.concat(i32c(4)).concat(I32_SUB)), word(8), i32c(FIELD), I32_EQ, IF,
+      load(8, row.concat(i32c(20)).concat(I32_ADD)), word(8), i32c(1), I32_EQ, IF, gget(0), text_len(start), i32c(9), I32_GE_U, IF])
+    for j in 0..<8 { print = print.concat(flat([word(16), i32c(8 - j), I32_SUB, gget(0), i32c(j), array_get_u(string), STORE8])) }
+    print = print.concat(END).concat(END).concat(END)
+  }
+  for kind in used.to_array() {
+    let msg = MESSAGES[kind - 1]
+    let value = if kind == 1 { flat([word(28), IF, diagnostic_value(start, base, string, msg, true), ELSE, diagnostic_value(start, base, string, msg, false), END]) } else { diagnostic_value(start, base, string, msg, false) }
+    print = flat([ref, i32c(kind), I32_EQ, IF, value, ELSE, print, END])
+  }
+  out = out.concat(flat([word(20), i32c(1), I32_ADD, i32c(index.len()), I32_LT_U, IF,
+    load(0, flat([word(20), i32c(1), I32_ADD, i32c(4), I32_MUL, i32c(index_base), I32_ADD])), word(0), ltee(0), IF,
+    i32c(list_base), i32c(list_base + plain), word(28), SELECT, lset(1),
+    LOOP, load(0, at), at, i32c(4), I32_ADD, lset(1), word(0), ltee(2), IF,
+    ref, i32c(FIELD), I32_GE_U, IF, load(0, flat([ref, i32c(FIELD), I32_SUB, row, I32_ADD])), word(0), lset(2), END,
+    print, br(1), END, END, END, END]))
+  (Extra { data: start.data.push(blob), ..start }, out.concat(flat([i32c(2), call(base + FLUSH), unwound, i32c(1), imported(start, "proc_exit"), END])))
+}
+
+// The messages that `diagnostic_value` prints, by reference.
+const MESSAGES: Array[String] = ["computed", "index", "view"]
+const FIELD: Int = 1073741824
+
+struct Texts {
+  blob: Array[Int],
+  known: Map[String, Int],
+}
+
+fn le32(n: Int) -> Array[Int] { [n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216] }
+
+fn shared_text(all: Texts, text: String) -> (Texts, Int) {
+  if let Some(at) = all.known.get(text) {
+    return (all, at)
+  }
+  let at = all.blob.len()
+  (Texts { blob: all.blob.concat(le32(text.byte_len())).concat(bytes(text)), known: all.known.insert(text, at) }, at)
 }
 
 fn fp(v: F64) -> Array[Int] { double(ir.unsigned(v.to_bits().to_string()).unwrap()) }

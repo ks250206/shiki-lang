@@ -1895,6 +1895,13 @@ static void tree_ranges(Frame *f) {
   release(f, &root);
 }
 
+// A function without a frame reports its static trap through the same entry.
+static void frameless_trap(Context *ctx) {
+  Site trap = {.imm = 8};
+  expected_trap = 8;
+  assert(shiki_rt_value(ctx, NULL, &trap, 30) && !expected_trap);
+}
+
 int main(void) {
   hash_views();
   Slot crc = seq_crc32((Slot){.kind = BYTE_ARRAY, .ptr = "123456789", .u.len = 9});
@@ -1913,6 +1920,7 @@ int main(void) {
   Context ctx = {0};
   Counts counts = {0};
   Site params = {.imm = 4};
+  frameless_trap(&ctx);
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
   byte_concat(&ctx, root);
   deques(&ctx);
