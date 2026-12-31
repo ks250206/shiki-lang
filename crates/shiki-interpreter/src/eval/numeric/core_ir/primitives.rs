@@ -459,14 +459,19 @@ fn declared_order<'a>(
                     .unwrap_or(Ordering::Equal)
             };
             match (&shapes[id.0], a, b) {
-                (Shape::Record(fields), V::Record(_, xs, _), V::Record(_, ys, _)) => fields
-                    .iter()
-                    .map(|f| {
-                        let key = &f.item.name;
-                        compare(f, xs.get(key).unwrap(), ys.get(key).unwrap())
-                    })
-                    .find(|o| o.is_ne())
-                    .unwrap_or(Ordering::Equal),
+                (Shape::Record(fields), V::Record(name, xs, _), V::Record(_, ys, _)) => {
+                    if let Some(order) = crate::hooks::bigint_order(name, xs, ys) {
+                        return order;
+                    }
+                    fields
+                        .iter()
+                        .map(|f| {
+                            let key = &f.item.name;
+                            compare(f, xs.get(key).unwrap(), ys.get(key).unwrap())
+                        })
+                        .find(|o| o.is_ne())
+                        .unwrap_or(Ordering::Equal)
+                }
                 (Shape::Record(fields), V::Variant(_, xs, _), V::Variant(_, ys, _)) => {
                     payload(fields, xs, ys)
                 }

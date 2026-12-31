@@ -4595,11 +4595,8 @@ fn exact_digits(start: Body, number: ir.Ty, limbs: ir.Ty, span: ir.Span) -> Resu
   Ok((Body { x: Extra { named: next.named.insert("exact.digits", id), ..next }, ..b }, id))
 }
 
-// The order of two BigInt values inside a key on WASI. The facade of the other
-// targets holds an Int as decimal text, and a larger value as its sign byte
-// before the bytes of the magnitude, low first. Keep the order of those bytes.
-// Locals 2 and 3 are the numbers of records, or the result on a tie and an
-// index, 4 and 5 two words, 6 and 7 the powers of ten above them.
+// ADR 0479. Empty word arrays carry a signed Int. Otherwise value is
+// the sign (+1 or -1), and no high record of the magnitude is all zero.
 fn exact_order(start: Body, number: ir.Ty, limbs: ir.Ty) -> (Body, Int) {
   let v = value_of(start.t, number)
   let (x, sig) = add_type(start.x, func_type([v, v], [Val.I32]))
@@ -4608,33 +4605,24 @@ fn exact_order(start: Body, number: ir.Ty, limbs: ir.Ty) -> (Body, Int) {
   let record = match limbs { ir.Ty.Array(e) => index_of(start.t, e), _ => 0 }
   let value = [raw_get(0).concat(read(base, 1)), raw_get(1).concat(read(base, 1))]
   let words = [raw_get(0).concat(read(base, 2)), raw_get(1).concat(read(base, 2))]
-  // -1 if the test that follows holds, else 1.
-  let first = i32c(-1).concat(i32c(1))
-  let mut o = flat([words[0], ARRAY_LEN, ltee(2), I32_EQZ, words[1], ARRAY_LEN, ltee(3), I32_EQZ, I32_NE, IF, first, raw_get(2), SELECT, RETURN, END,
-    raw_get(2), I32_EQZ, IF,
-    value[0], i64c(0), I64_LT_S, value[1], i64c(0), I64_LT_S, I32_NE, IF, first, value[0], i64c(0), I64_LT_S, SELECT, RETURN, END])
-  for i in 0..<2 {
-    o = o.concat(flat([i64c(0), value[i], I64_SUB, value[i], value[i], i64c(0), I64_LT_S, SELECT, lset(4 + i), i64c(10), lset(6 + i),
-      BLOCK, LOOP, raw_get(6 + i), raw_get(4 + i), I64_GT_U, br_if(1), raw_get(6 + i), i64c(10), I64_MUL, lset(6 + i), br(0), END, END]))
-  }
-  // Pad the text with fewer digits. It comes first if nothing else differs.
-  for i in 0..<2 {
-    o = o.concat(flat([BLOCK, LOOP, raw_get(6 + i), raw_get(7 - i), I64_GE_U, br_if(1), raw_get(6 + i), i64c(10), I64_MUL, lset(6 + i),
-      raw_get(4 + i), i64c(10), I64_MUL, lset(4 + i), i32c(2 * i - 1), lset(2), br(0), END, END]))
-  }
-  o = o.concat(flat([raw_get(2), first, raw_get(4), raw_get(5), I64_LT_U, SELECT, raw_get(4), raw_get(5), I64_EQ, SELECT, RETURN, END,
-    value[0], value[1], I64_NE, IF, first, value[0], value[1], I64_GT_S, SELECT, RETURN, END,
-    BLOCK, LOOP, raw_get(8), raw_get(2), I32_GE_U, br_if(1), raw_get(8), raw_get(3), I32_GE_U, br_if(1)]))
+  let negative = flat([value[0], i64c(0), I64_LT_S])
+  // Compare signs first. With equal signs, even one record exceeds every
+  // inline magnitude of that sign. Reverse magnitude order for negatives.
+  let direction = flat([i32c(-1), i32c(1), negative, SELECT])
+  let mut o = flat([
+    negative, value[1], i64c(0), I64_LT_S, I32_NE, IF, direction, RETURN, END,
+    words[0], ARRAY_LEN, ltee(2), words[1], ARRAY_LEN, ltee(3), I32_NE, IF,
+    i32c(-1), i32c(1), raw_get(2), raw_get(3), I32_LT_U, SELECT, direction, I32_MUL, RETURN, END,
+    raw_get(2), I32_EQZ, IF, value[0], value[1], I64_GT_S, value[0], value[1], I64_LT_S, I32_SUB, RETURN, END,
+    BLOCK, LOOP, raw_get(2), i32c(1), I32_SUB, lset(2)])
+  // Most significant record first, then its most significant unsigned word.
   for j in 0..<16 {
-    for i in 0..<2 { o = o.concat(flat([words[i], raw_get(8), array_get(array), AS_NON_NULL, read(record, j + 1), lset(4 + i)])) }
+    for i in 0..<2 { o = o.concat(flat([words[i], raw_get(2), array_get(array), AS_NON_NULL, read(record, 16 - j), lset(4 + i)])) }
     o = o.concat(flat([raw_get(4), raw_get(5), I64_NE, br_if(1)]))
   }
-  o = o.concat(flat([raw_get(8), i32c(1), I32_ADD, lset(8), br(0), END, END,
-    // The lowest byte that differs decides, else the length.
-    raw_get(4), raw_get(5), [0x85], ltee(6), I64_EQZ, IF, raw_get(2), raw_get(3), I32_GT_U, raw_get(2), raw_get(3), I32_LT_U, I32_SUB, RETURN, END,
-    raw_get(6), [0x7a], i64c(56), I64_AND, lset(6), first]))
-  for i in 0..<2 { o = o.concat(flat([raw_get(4 + i), raw_get(6), I64_SHR_U, i64c(255), I64_AND])) }
-  let (next, id) = add_helper(x, sig, [(2, Val.I32), (4, Val.I64), (1, Val.I32)], flat([o, I64_LT_U, SELECT, END]))
+  o = o.concat(flat([raw_get(2), br_if(0), i32c(0), RETURN, END, END,
+    i32c(-1), i32c(1), raw_get(4), raw_get(5), I64_LT_U, SELECT, direction, I32_MUL, END]))
+  let (next, id) = add_helper(x, sig, [(2, Val.I32), (2, Val.I64)], o)
   (Body { x: next, ..start }, id)
 }
 
@@ -4854,11 +4842,23 @@ fn structural(start: Body, t: ir.Ty, eq: Bool, span: ir.Span) -> Result[(Body, I
     }
   } else if b.t.bigint >= 0 && index_of(b.t, t) == b.t.bigint {
     let field = read(b.t.bigint, 1)
-    // Derived Map/Set keys compare the declared String field structurally.
-    // Equality can compare canonical integers directly. BigInt.compare
-    // and relational operators go through bigint_op, outside this path.
-    let op = if eq { "bigint.compare" } else { "bigint.compare_text" }
-    o = flat([raw_get(0), field, raw_get(1), field, imported(b.x, op), if eq { I32_EQZ } else { [] }])
+    o = flat([raw_get(0), field, raw_get(1), field, imported(b.x, "bigint.compare"), if eq { I32_EQZ } else { [] }])
+  } else if !eq && verify.text_bigint(b.p, t) {
+    // Generated decoders can keep the text facade (ADR 0440). Compare
+    // canonical decimals by sign, length and digits, preserving raw ties.
+    let (next, digits) = structural(b, ir.Ty.String, false, span)?
+    b = next
+    let field = read(index_of(b.t, t), 1)
+    let a = raw_get(0).concat(field)
+    let c = raw_get(1).concat(field)
+    for (i, text) in [a, c].iter().enumerate() {
+      o = o.concat(flat([text, text_len(b.x), ltee(3 + i), IF_I32,
+        text, i32c(0), array_get_u(index_of(b.t, ir.Ty.String)), i32c(45), I32_EQ, ELSE, i32c(0), END, lset(5 + i)]))
+    }
+    o = o.concat(flat([raw_get(5), raw_get(6), I32_NE, IF, raw_get(6), raw_get(5), I32_SUB, RETURN, END,
+      raw_get(3), raw_get(4), I32_EQ, IF_I32, a, c, call(digits), ELSE,
+      i32c(-1), i32c(1), raw_get(3), raw_get(4), I32_LT_U, SELECT, END,
+      i32c(-1), i32c(1), raw_get(5), SELECT, I32_MUL]))
   } else if is_cell(b.p, t) {
     return Err(unsupported(span, "comparison of a Cell"))
   } else if let ir.Ty.Adt(a, args) = t {
@@ -6329,7 +6329,6 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
         if t.bigint >= 0 {
           let op = match inst.op {
             ir.Op.Intrinsic(n, _) if n.starts_with("bigint.") => n,
-            ir.Op.Intrinsic("value.cmp", _) => "bigint.compare_text",
             ir.Op.Record(_) if index_of(t, inst.result.ty) == t.bigint => "bigint.parse",
             _ => "",
           }
@@ -6450,7 +6449,7 @@ pub fn object(source: ir.Program, wasi: Bool, bench: Array[Int], library: Bool, 
       "bigint.from_int" => func_type([Val.I64], [ext]),
       "bigint.to_int" => func_type([ext], [Val.I64]),
       "bigint.fits" => func_type([ext], [Val.I32]),
-      "bigint.compare" | "bigint.compare_text" => func_type([ext, ext], [Val.I32]),
+      "bigint.compare" => func_type([ext, ext], [Val.I32]),
       "bigint.pow" => func_type([ext, Val.I64], [result]),
       "bigint.abs" => func_type([ext], [ext]),
       "bigint.neg" | "bigint.isqrt" => func_type([ext], [result]),

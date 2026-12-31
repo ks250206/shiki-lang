@@ -15,7 +15,7 @@ struct Limbs {
 // larger one has its sign in `value`, 1 or -1, and no zero record at the
 // top. So equal values have equal fields.
 // All field names ascend. Then a key is compared by one `value.cmp`, which the
-// emitter orders like the bytes that Native stores.
+// emitter specializes to signed numeric order (ADR 0440).
 pub struct BigInt {
   value: Int,
   words: Array[Limbs],

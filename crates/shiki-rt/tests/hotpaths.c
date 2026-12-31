@@ -2017,7 +2017,35 @@ static void frameless_trap(Context *ctx) {
   assert(shiki_rt_value(ctx, NULL, &trap, 30) && !expected_trap);
 }
 
+// The two positive magnitudes differ in the opposite direction at the
+// low byte. The extra high word dominates every byte of a shorter value.
+static void bigint_keys(void) {
+  static const unsigned char neg[] = {1,1,0,0,0,0,0,0,128};
+  static const unsigned char pos[] = {0,255,0,0,0,0,0,0,128};
+  static const unsigned char next[] = {0,0,1,0,0,0,0,0,128};
+  static const unsigned char wide[] = {0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0};
+  Slot keys[] = {
+    {.kind = OCTETS, .ptr = neg, .u.len = sizeof neg},
+    {.kind = OCTETS, .ptr = "-9223372036854775808", .u.len = 20},
+    {.kind = OCTETS, .ptr = "-10", .u.len = 3},
+    {.kind = OCTETS, .ptr = "-9", .u.len = 2},
+    {.kind = OCTETS, .ptr = "0", .u.len = 1},
+    {.kind = OCTETS, .ptr = "9", .u.len = 1},
+    {.kind = OCTETS, .ptr = "10", .u.len = 2},
+    {.kind = OCTETS, .ptr = "9223372036854775807", .u.len = 19},
+    {.kind = OCTETS, .ptr = pos, .u.len = sizeof pos},
+    {.kind = OCTETS, .ptr = next, .u.len = sizeof next},
+    {.kind = OCTETS, .ptr = wide, .u.len = sizeof wide},
+  };
+  for (size_t i = 0; i < sizeof keys / sizeof *keys; ++i)
+    for (size_t j = 0; j < sizeof keys / sizeof *keys; ++j)
+      assert(bigint_order(keys[i], keys[j]) == (i > j) - (i < j));
+  assert(bigint_order((Slot){.kind = INTEGER, .word = INT64_MIN},
+                      (Slot){.kind = INTEGER, .word = INT64_MAX}) == -1);
+}
+
 int main(void) {
+  bigint_keys();
   hash_views();
   Slot crc = seq_crc32((Slot){.kind = BYTE_ARRAY, .ptr = "123456789", .u.len = 9});
   assert(crc.kind == INLINE && crc.inner == INTEGER && crc.u.len == 0xcbf43926);

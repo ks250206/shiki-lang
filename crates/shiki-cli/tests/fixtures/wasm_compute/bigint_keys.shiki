@@ -25,7 +25,12 @@ fn main() effects { Console } {
   let mut map: Map[K, Int] = Map.new()
   for (i, n) in all.iter().enumerate() { map = map.insert(K { n }, i) }
   println(map.len())
-  for (k, v) in map.entries() { println(v.to_string() + " " + k.n.to_string().substring(0, 12).unwrap_or(k.n.to_string())) }
+  let mut previous: Option[exact.BigInt] = None
+  for (k, v) in map.entries() {
+    if let Some(n) = previous { assert n < k.n }
+    previous = Some(k.n)
+    println(v)
+  }
   let mut hits = 0
   for (i, n) in all.iter().enumerate() { if map.get(K { n }).unwrap_or(-1) >= i { hits += 1 } }
   println(hits)

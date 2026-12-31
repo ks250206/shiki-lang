@@ -95,6 +95,51 @@ fn legacy_tuple_and_quantity_order_signed_zeros() {
     }
 }
 
+#[test]
+fn shadowed_bigint_keys_use_lexicographic_field_order() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("std")).unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"import std.exact
+@derive(Eq, Hash)
+struct K { n: exact.BigInt }
+fn main() effects { Console } {
+  let mut map: Map[K, String] = Map.new()
+  for s in ["2", "10"] { map = map.insert(K { n: exact.make(s) }, s) }
+  for (k, value) in map.entries() { println(value) }
+}
+"#,
+    )
+    .unwrap();
+    for (fields, init) in [
+        ("value: String", "value: s"),
+        ("canonical: String, extra: Int", "canonical: s, extra: 0"),
+        ("canonical: String", r#"canonical: "0" + s"#),
+    ] {
+        fs::write(
+            dir.join("std/exact.shiki"),
+            format!(
+                "module std.exact\n@derive(Eq, Hash)\npub struct BigInt {{ {fields} }}\n\
+                 pub fn make(s: String) -> BigInt {{ BigInt {{ {init} }} }}\n"
+            ),
+        )
+        .unwrap();
+        for target in ["interpreter", "js"] {
+            let args = [
+                "--frontend",
+                "stage0",
+                "run",
+                "--target",
+                target,
+                "main.shiki",
+            ];
+            assert_eq!(success(cli(dir, &args)), "10\n2\n", "{target}: {init}");
+        }
+    }
+}
+
 // BigInt multiplication selects the fallback JS emitter even with Stage 2.
 // Its record keys must agree with the interpreter, including their sort order.
 #[test]

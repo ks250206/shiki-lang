@@ -354,7 +354,7 @@ static int show(Sink *file, Slot root) {
       continue;
     }
     if (v.kind == RECORD && v.u.len && display_name(v.owner) &&
-        !strcmp(display_name(v.owner), "@exact")) {
+        (!strcmp(display_name(v.owner), "@exact") || !strcmp(display_name(v.owner), "@bigint"))) {
       if (!show_exact(file, project(v, 0))) goto failed;
       if (!top) break;
       --top;

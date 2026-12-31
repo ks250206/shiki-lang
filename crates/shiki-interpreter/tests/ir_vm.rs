@@ -106,6 +106,48 @@ fn assert_declared_order(source: &str) {
     }
 }
 
+// The Rust frontend cannot lower std.exact's impls. Exercise the verified
+// VM with the same nominal record and canonical field as Stage 2.
+#[test]
+fn bigint_structural_order_in_core() {
+    let mut program = lowered(
+        r#"struct BigInt { canonical: String }
+           struct K { n: BigInt }
+           fn compare(x: K, y: K) -> Int { 77 }
+           fn ordered() -> Int {
+             compare(K { n: BigInt { canonical: "-100000000000000000000" } },
+                     K { n: BigInt { canonical: "-1" } })
+           }
+           fn main() effects { Console } { println(ordered()) }"#,
+    );
+    let bigint = program
+        .adts
+        .iter_mut()
+        .find(|a| a.item.name == "BigInt")
+        .unwrap();
+    bigint.item.name = "std.exact::BigInt".into();
+    for op in [
+        intrinsic::Intrinsic::ValueCmp,
+        intrinsic::Intrinsic::ValueKey,
+    ] {
+        let compare = program
+            .functions
+            .iter_mut()
+            .find(|f| f.signature.item.name == "compare")
+            .unwrap();
+        let entry = &mut compare.blocks[0];
+        let result = entry
+            .instructions
+            .iter_mut()
+            .find(|i| matches!(i.op, Op::Literal(Literal::Int(77)) | Op::Intrinsic(_, _)))
+            .unwrap();
+        result.op = Op::Intrinsic(op, entry.params.iter().map(|param| param.id).collect());
+        let vm = compile(&verify(&program).unwrap()).unwrap();
+        let result = vm.call(vm.function("ordered").unwrap(), &[]).unwrap();
+        assert_eq!(result, Literal::Int(-1), "{op:?}");
+    }
+}
+
 #[test]
 fn value_cmp_uses_declaration_order_inside_generic_payloads() {
     assert_declared_order(

@@ -1755,9 +1755,12 @@ pub fn record_descriptor(adt: &ir::Adt) -> Vec<u8> {
     {
         data.push(b'@');
     }
-    if matches!(
+    if full == "std.exact::BigInt" {
+        // Numeric structural order also applies inside aggregate keys (ADR 0440).
+        data.extend(b"@bigint");
+    } else if matches!(
         full,
-        "std.exact::BigInt" | "std.exact::Rational" | "std.exact::Decimal" | "std.exact::BigFloat"
+        "std.exact::Rational" | "std.exact::Decimal" | "std.exact::BigFloat"
     ) {
         // The runtime also renders exact numbers inside aggregates.
         data.extend(b"@exact");
