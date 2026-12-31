@@ -263,11 +263,15 @@ fn external() -> Option<std::ffi::OsString> {
     env::var_os("SHIKI_STAGE2_BIN").or_else(|| {
         let compiler = env::var_os("SHIKI_TEST_JS_STAGE2")?;
         let mut args = env::args_os().skip(1).take_while(|a| a != "--");
+        let mut previous_target = false;
         (!cfg!(shiki_embedded_stage2)
             && !stage0_selected()
-            && args.any(|a| a == "--target")
-            && args.next()?.as_os_str() == "js")
-            .then_some(compiler)
+            && args.any(|a| {
+                let js = a == "--target=js" || previous_target && a == "js";
+                previous_target = a == "--target";
+                js
+            }))
+        .then_some(compiler)
     })
 }
 
@@ -807,6 +811,36 @@ pub fn dispatch_member_gpu_build(
     dispatch(&args)
 }
 
+// Package execution needs main, but a JS library build exports the public
+// functions of src/lib.shiki. Pass the resolved entry to the direct compiler
+// and retain the package output convention of ADR 0131.
+fn js_library_output(request: &mut [String]) -> Option<std::path::PathBuf> {
+    let mut iter = request.iter_mut().skip(1);
+    while let Some(arg) = iter.next() {
+        if takes_value(arg) {
+            iter.next();
+        } else if !arg.starts_with('-') {
+            let path = Path::new(arg);
+            let root = if path.is_dir() {
+                path
+            } else if path.file_name()? == "shiki.toml" {
+                path.parent()?
+            } else {
+                return None;
+            };
+            let root = std::fs::canonicalize(root.join("shiki.toml")).ok()?;
+            let root = root.parent()?;
+            let library = root.join("src/lib.shiki");
+            if root.join("src/main.shiki").exists() || !library.is_file() {
+                return None;
+            }
+            *arg = library.display().to_string();
+            return Some(root.join("target/lib.js"));
+        }
+    }
+    None
+}
+
 pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     STAGE2_HANDOFF_RECORDED.store(false, Ordering::SeqCst);
     if is_workspace_invocation(args) {
@@ -1047,9 +1081,27 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     let host = !javascript
         && (!wasm_build || (gc_build && pipeline == Requested::Core))
         && env::var(crate::pipeline::FORCE_LEGACY_ENV).as_deref() == Ok("1");
-    let (request, preflight) = request(args, host, pipeline)?;
+    let (mut request, preflight) = request(args, host, pipeline)?;
     if let Err((opt, value)) = selected {
         return Some(crate::invalid_value(opt, Some(&value), Requested::VALUES));
+    }
+    let mut library_output = None;
+    if javascript && args[0] == "build" && !preflight {
+        let library = js_library_output(&mut request);
+        if let Some(output) = flags.windows(2).find(|a| a[0] == "-o") {
+            // Report the requested destination before staging creates a
+            // private temporary filename.
+            if let Err(d) = crate::backend::output_parent(Path::new(&output[1])) {
+                return Some(crate::report("js", "", d, crate::asks_json(args)));
+            }
+        } else if let Some(path) = library {
+            if let Err(e) = std::fs::create_dir_all(path.parent().unwrap()) {
+                let d = crate::backend::output_error(&path, e);
+                return Some(crate::report("js", "", d, crate::asks_json(args)));
+            }
+            request.extend(["-o".into(), path.display().to_string()]);
+            library_output = Some(path);
+        }
     }
     if gc_build
         && !preflight
@@ -1191,6 +1243,12 @@ pub fn dispatch(args: &[String]) -> Option<ExitCode> {
     if result.is_none() {
         STAGE2_HANDOFF_RECORDED.store(true, Ordering::SeqCst);
         crate::pipeline::handoff();
+    }
+    if let Some(output) = library_output
+        && result == Some(ExitCode::SUCCESS)
+        && !crate::asks_json(args)
+    {
+        println!("{}", output.display());
     }
     // The compiler is silent about a correct program.
     if args[0] == "check" && result == Some(ExitCode::SUCCESS) && crate::asks_json(args) {
@@ -1384,6 +1442,10 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
         && !host
         && !flags.iter().any(|a| a == "--webgpu")
         && crate::stage2_detect::uses_js_seed_operations(Path::new(path))
+        // Interpolation can hide a shadowing const parameter from the
+        // seed parser. Confirm the entry with the same query as its loader.
+        && (!Path::new(path).is_file()
+            || std::fs::read_to_string(path).is_ok_and(|text| confirmed_stage0(&text)))
     {
         // Run check preflight so named arguments and interpolations are
         // bound before seed normalization and the Rust Core emitter.
