@@ -44,6 +44,60 @@ fn cc() -> std::process::Command {
     cc
 }
 
+/// Compare all three binary64 output modes with Rust. Set
+/// SHIKI_RT_DECIMAL_RANDOM=2000000 for the extended differential run.
+#[cfg(unix)]
+#[test]
+fn decimal_text_matches_rust() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    for portable in [false, true] {
+        let name = if portable {
+            "decimal-portable"
+        } else {
+            "decimal"
+        };
+        let exe = std::path::Path::new(env!("OUT_DIR")).join(name);
+        let mut compiler = cc();
+        compiler.args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-O2"]);
+        if portable {
+            compiler.arg("-DSHIKI_RT_PORTABLE_DECIMAL");
+        }
+        let built = compiler
+            .args(["tests/decimal.c", "-lm", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{name}: {built:?}");
+        let count = std::env::var("SHIKI_RT_DECIMAL_RANDOM")
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(10000);
+        let mut child = Command::new(exe)
+            .arg(count.to_string())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut seen = 0;
+        for row in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let row = row.unwrap();
+            let (bits, actual) = row.split_once(' ').unwrap();
+            let x = f64::from_bits(u64::from_str_radix(bits, 16).unwrap());
+            let expected = if x.is_finite() && x != 0.0 && !(1e-6..1e9).contains(&x.abs()) {
+                format!("{x} {x:?} {x:e}")
+            } else {
+                format!("{x} {x:?} {x}")
+            };
+            assert_eq!(actual, expected, "{name}: {bits}");
+            seen += 1;
+        }
+        assert!(child.wait().unwrap().success());
+        // Eight special encodings and six samples per call to neighbors.
+        assert_eq!(seen, count + 8 + 6 * (3 + 2098 + 633 + 4 * 64));
+        eprintln!("{name}: {seen} binary64 inputs matched Rust");
+    }
+}
+
 #[test]
 fn no_compiler_or_provider_dependencies() {
     let tree = std::process::Command::new(env!("CARGO"))
