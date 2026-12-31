@@ -2057,10 +2057,20 @@ fn unified_cli() {
             "--policy",
             "net.json",
         ],
-        &["test", "main.shiki", "--policy", "net.json"],
+        // Only the interpreter runs tests with a policy (#1164).
+        &[
+            "test",
+            "main.shiki",
+            "--target",
+            "jit",
+            "--policy",
+            "net.json",
+        ],
     ] {
         pair(args, 2);
     }
+    let policy = run(rust, &["test", "main.shiki", "--policy", "net.json"]);
+    assert_eq!(policy.status.code(), Some(0), "{policy:?}");
     success(run(
         &stage,
         &[
@@ -2349,7 +2359,7 @@ fn unified_cli() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|row| row["function"] == "@::caller")
+            .find(|row| row["function"] == "caller")
             .unwrap();
         assert_eq!(one["functions"], json!([caller]));
         assert_eq!(one["status"], "verified");

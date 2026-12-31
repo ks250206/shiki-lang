@@ -26,7 +26,8 @@ fn stderr(out: &Output) -> String {
 }
 
 fn json_lines(out: &Output) -> Vec<Value> {
-    out.stderr
+    [&out.stderr[..], &out.stdout]
+        .concat()
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
         .map(|l| serde_json::from_slice(l).unwrap())
@@ -1011,4 +1012,244 @@ fn broken_ancestor_only_allows_import_free_standalone_tests() {
             );
         }
     }
+}
+
+const DATABASE: &str = r#"struct One { n: Int }
+
+@before_each
+async fn empty() effects { Async, Database } {
+  assert (await Db.execute("app", "clear", ())).is_ok()
+}
+
+@test async fn reads() effects { Async, Database } {
+  let r: Result[Array[One], String] = await Db.query("app", "one", 0)
+  assert r == Ok([One { n: 1 }])
+}
+
+@test async fn first() effects { Async, Database } {
+  assert await Db.execute("app", "add", 1) == Ok(1)
+  assert (await Db.execute("app", "add", 1)).is_err()
+}
+
+@test async fn second() effects { Async, Database } {
+  let r: Result[Array[One], String] = await Db.query("app", "all", ())
+  assert r == Ok([])
+}
+"#;
+
+/// A policy names a database that exists.
+fn database(path: &Path) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch("CREATE TABLE job (n INTEGER PRIMARY KEY)")
+        .unwrap();
+}
+
+const DATABASE_POLICY: &str = r#"{"databases": {"app": {
+  "driver": "sqlite", "path": "app.db", "statements": {
+    "clear": "DELETE FROM job",
+    "one": "SELECT 1 AS n WHERE 0 = ?",
+    "add": "INSERT INTO job VALUES (?)",
+    "all": "SELECT n FROM job"
+  }}}}"#;
+
+#[test]
+fn a_policy_grants_the_tests_what_it_grants_a_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("db.shiki"), DATABASE).unwrap();
+    fs::write(root.join("policy.json"), DATABASE_POLICY).unwrap();
+    database(&root.join("app.db"));
+    let test = ["test", "db.shiki", "--policy", "policy.json"];
+    // The tests share one database, which `@before_each` empties.
+    for _ in 0..2 {
+        let out = shiki(root, &test);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(stderr(&out), "3 test(s) passed\n");
+    }
+    // The other options work as without a policy.
+    let mut args = test.to_vec();
+    args.extend(["--filter", "reads", "--format", "json", "--junit", "r.xml"]);
+    let out = shiki(root, &args);
+    assert!(out.status.success(), "{out:?}");
+    let summary = json_lines(&out).pop().unwrap();
+    assert_eq!(
+        (&summary["passed"], &summary["skipped"]),
+        (&json!(1), &json!(2))
+    );
+    assert!(root.join("r.xml").is_file());
+
+    // Without a policy nothing is granted, and the advice is an option that
+    // `shiki test` takes.
+    fs::write(
+        root.join("a.shiki"),
+        r#"struct One { n: Int }
+
+@test async fn reads() effects { Async, Database } {
+  let r: Result[Array[One], String] = await Db.query("app", "one", 0)
+  assert r == Ok([One { n: 1 }])
+}
+"#,
+    )
+    .unwrap();
+    let out = shiki(root, &["test", "a.shiki", "--policy", "policy.json"]);
+    assert!(out.status.success(), "{out:?}");
+    let out = shiki(root, &["test", "a.shiki"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = stderr(&out);
+    assert!(
+        text.contains("permission denied: Db.query") && text.contains("--policy FILE"),
+        "{text}"
+    );
+
+    // What the policy leaves out stays denied.
+    fs::write(
+        root.join("other.shiki"),
+        r#"@test async fn network() effects { Async, Network } {
+  assert await Http.get("127.0.0.1:9", "/") == Ok("")
+}
+@test async fn unlisted() effects { Async, Database } {
+  assert await Db.execute("app", "drop", ()) == Ok(0)
+}
+@test async fn input() effects { Async, Console } {
+  assert await Cli.stdin() == Ok("")
+}
+"#,
+    )
+    .unwrap();
+    let out = shiki(root, &["test", "other.shiki", "--policy", "policy.json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = stderr(&out);
+    for expected in [
+        "permission denied: Http.get",
+        "permission denied: Db.execute",
+        "a test has no program arguments or standard input",
+        "0 test(s) passed, 3 failed: network, unlisted, input",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+}
+
+#[test]
+fn a_policy_of_the_tests_is_read_like_one_of_a_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("t.shiki"), "@test fn passes() { assert true }\n").unwrap();
+    fs::write(root.join("bad.json"), r#"{"databasez": {}}"#).unwrap();
+    fs::write(root.join("main.shiki"), "fn main() {}\n").unwrap();
+    for policy in ["bad.json", "missing.json"] {
+        let tested = shiki(root, &["test", "t.shiki", "--policy", policy]);
+        let run = shiki(root, &["run", "main.shiki", "--policy", policy]);
+        assert_eq!(tested.status.code(), Some(1), "{tested:?}");
+        assert_eq!(stderr(&tested), stderr(&run));
+    }
+    // Compiled tests get no grants, so the option is not silently dropped.
+    fs::write(root.join("ok.json"), "{}").unwrap();
+    let out = shiki(
+        root,
+        &["test", "t.shiki", "--target", "jit", "--policy", "ok.json"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        stderr(&out).contains("by shiki test on the interpreter"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn temporary_entries_of_a_fixture_live_as_long_as_its_test() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("work")).unwrap();
+    fs::write(
+        root.join("policy.json"),
+        r#"{"files": {"root": "work", "allow": ["read", "create", "modify"], "temp": "tmp"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("t.shiki"),
+        r#"@before_each
+async fn open() -> String effects { Async, FileSystem } {
+  let dir = (await Fs.create_temp_dir("t-")).unwrap_or("")
+  assert await Fs.write_text(dir + "/a.txt", "a") == Ok(())
+  dir
+}
+
+@after_each
+async fn close(dir: String) effects { Async, FileSystem } {
+  assert await Fs.read_text(dir + "/b.txt") == Ok("b")
+}
+
+@test(cases = ["a", "b"])
+async fn uses(dir: String, name: String) effects { Async, FileSystem } {
+  assert await Fs.read_text(dir + "/a.txt") == Ok("a")
+  assert await Fs.write_text(dir + "/b.txt", "b") == Ok(())
+}
+
+@test
+async fn fails(dir: String) effects { Async, FileSystem } {
+  assert await Fs.write_text(dir + "/b.txt", "b") == Ok(())
+  assert false
+}
+"#,
+    )
+    .unwrap();
+    let out = shiki(root, &["test", "t.shiki", "--policy", "policy.json"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        stderr(&out).ends_with("2 test(s) passed, 1 failed: fails\n"),
+        "{out:?}"
+    );
+    let left = fs::read_dir(root.join("work/tmp")).unwrap().count();
+    assert_eq!(left, 0, "{out:?}");
+}
+
+#[test]
+fn a_workspace_tests_every_member_with_the_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("shiki.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\n",
+    )
+    .unwrap();
+    for (name, statement) in [("alpha", "one"), ("beta", "two")] {
+        fs::create_dir_all(root.join(name).join("src")).unwrap();
+        fs::write(
+            root.join(name).join("shiki.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            root.join(name).join("src/lib.shiki"),
+            format!(
+                "@test async fn {name}_reads() effects {{ Async, Database }} {{\n  assert (await Db.execute(\"app\", \"{statement}\", ())).is_ok()\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    database(&root.join("app.db"));
+    let policy = |statements: &str| {
+        fs::write(
+            root.join("policy.json"),
+            format!(
+                r#"{{"databases": {{"app": {{"driver": "sqlite", "path": "app.db", "statements": {{{statements}}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    let one = r#""one": "DELETE FROM job""#;
+    policy(one);
+    let member = shiki(root, &["test", "-p", "alpha", "--policy", "policy.json"]);
+    assert!(member.status.success(), "{member:?}");
+    let all = ["test", "--workspace", "--policy", "policy.json"];
+    let out = shiki(root, &all);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        stderr(&out).ends_with("workspace test failed for member(s): beta\n"),
+        "{out:?}"
+    );
+    policy(&format!("{one}, {}", one.replace("one", "two")));
+    let out = shiki(root, &all);
+    assert!(out.status.success(), "{out:?}");
 }

@@ -34,9 +34,7 @@ fn japanese_locale() -> bool {
 }
 
 pub(crate) fn wants_json(args: &[String]) -> bool {
-    args.iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == "--json")
+    crate::asks_json(args)
 }
 
 pub(crate) fn usage_error(message: &str, json_mode: bool) -> ExitCode {
@@ -78,7 +76,13 @@ pub fn command(args: &[String]) -> ExitCode {
     let mut language = None;
     let mut json = false;
     while let Some(arg) = args.next() {
-        if arg == "--json" {
+        if arg == "--format" || arg.starts_with("--format=") {
+            let value = arg.strip_prefix("--format=").or_else(|| args.next());
+            if value != Some("json") {
+                return guide_invalid_value("--format", value, &["json"], json_requested);
+            }
+        }
+        if arg == "--json" || arg == "--format" || arg.starts_with("--format=") {
             if json {
                 return usage_error("specify --json only once", true);
             }
@@ -94,7 +98,10 @@ pub fn command(args: &[String]) -> ExitCode {
                 _ => return guide_invalid_value("--lang", value, &["en", "ja"], json_requested),
             });
         } else if arg.starts_with('-') {
-            let hint = shiki_syntax::suggest::did_you_mean(arg, ["--lang", "--json", "--help"]);
+            let hint = shiki_syntax::suggest::did_you_mean(
+                arg,
+                ["--lang", "--json", "--format", "--help"],
+            );
             return usage_error(&format!("unexpected option '{arg}'{hint}"), json_requested);
         } else if topic.replace(arg).is_some() {
             return usage_error("expected at most one guide topic", json_requested);

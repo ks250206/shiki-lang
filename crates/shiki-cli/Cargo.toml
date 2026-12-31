@@ -453,6 +453,10 @@ name = "timeout_and_virtual_clock"
 path = "tests/timeout_and_virtual_clock.rs"
 
 [[test]]
+name = "fmt_stage0"
+path = "tests/fmt_stage0.rs"
+
+[[test]]
 name = "streams_and_iter_next"
 path = "tests/streams_and_iter_next.rs"
 

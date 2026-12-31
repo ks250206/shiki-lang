@@ -35,3 +35,7 @@ pub fn verify(key: Array[Int], signed: String, now: Int) -> Result[String, Strin
   }
   bytes.from_utf8(bytes.from_hex(fields[0])?)
 }
+
+// The same operations with the key as `Bytes`.
+pub fn sign_bytes(key: bytes.Bytes, value: String, expires_at: Int) -> Result[String, String] { sign(key.to_array(), value, expires_at) }
+pub fn verify_bytes(key: bytes.Bytes, signed: String, now: Int) -> Result[String, String] { verify(key.to_array(), signed, now) }

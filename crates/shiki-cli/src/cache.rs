@@ -309,6 +309,7 @@ fn run_info(args: &[String]) -> ExitCode {
     all_errors.extend(deps_errs);
     all_errors.extend(failed_errs);
 
+    let (limit, invalid_limit) = shiki_compiler::incremental::limit::configured();
     let total_bytes = build_bytes + legacy_bytes + deps_bytes + failed_bytes;
     let total_entries = build_entries + legacy_entries + deps_entries + failed_entries;
     let default_reclaimable_bytes = build_bytes + legacy_bytes + failed_bytes;
@@ -338,6 +339,7 @@ fn run_info(args: &[String]) -> ExitCode {
                     "humanSize": format_bytes(build_bytes),
                     "entries": build_entries,
                     "enabled": inventory.build_enabled,
+                    "incrementalLimitBytes": limit,
                     "paths": inspected_paths_json(&build),
                 },
                 "legacy": {
@@ -376,6 +378,19 @@ fn run_info(args: &[String]) -> ExitCode {
             &build,
             false,
         );
+        let variable = shiki_compiler::incremental::limit::VARIABLE;
+        match limit {
+            Some(bytes) => println!(
+                "  incremental limit: {} ({variable})",
+                format_size_with_bytes(bytes)
+            ),
+            None => println!("  incremental limit: none ({variable})"),
+        }
+        if let Some(value) = invalid_limit {
+            eprintln!(
+                "warning: ignoring invalid {variable} {value:?}; expected bytes, a size such as 512M or 2G, or unlimited"
+            );
+        }
         print_info_category(
             "Legacy generations",
             legacy_bytes,

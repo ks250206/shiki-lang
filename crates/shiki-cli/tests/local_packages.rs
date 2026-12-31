@@ -128,7 +128,15 @@ fn packages_scope_transitive_imports_and_deduplicate_shared_types() {
     fs::write(app.join("src/main.shiki"),"import left\nimport right as r\nimport right.helper as h\nfn main() effects { Console } { let ns = [left.make(), r.make()]; println(ns[0].n * h.value()) }").unwrap();
     invoke(&app, &["check"], true);
     assert_eq!(invoke(&app, &["run"], true).stdout, b"42\n");
-    assert_eq!(invoke(&app, &["test"], true).stderr, b"1 test(s) passed\n");
+    // Dependencies test themselves (#1134).
+    assert_eq!(
+        invoke(&app, &["test"], true).stderr,
+        b"no tests found; mark a function with @test\n"
+    );
+    assert_eq!(
+        invoke(root, &["test", "common"], true).stderr,
+        b"1 test(s) passed\n"
+    );
     let path = root.join("right/src/helper.shiki");
     fs::write(&path, "pub fn value() -> Int { false }").unwrap();
     let output = invoke(&app, &["check", "--format=json"], false);
@@ -512,4 +520,287 @@ fn package_tests_directory_imports_the_package_itself() {
         String::from_utf8_lossy(&stderr).contains("deep.shiki:1:17: error[SHK-T001]"),
         "{stderr:?}"
     );
+}
+
+/// `money_lib` with a test, and `ledger_cli` that depends on it, with a
+/// module `report` and an integration test. Both belong to one workspace.
+fn ledger(id: &str) -> Temp {
+    let temp = Temp::new(id);
+    let root = &temp.0;
+    for (path, text) in [
+        (
+            "shiki.toml",
+            "[workspace]\nmembers = [\"money_lib\", \"ledger_cli\"]\n",
+        ),
+        (
+            "money_lib/shiki.toml",
+            "[package]\nname = \"money_lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        ),
+        (
+            "money_lib/src/lib.shiki",
+            "pub fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n\n@test\nfn dep_adds() {\n  assert add(1, 2) == 3\n}\n",
+        ),
+        (
+            "ledger_cli/shiki.toml",
+            "[package]\nname = \"ledger_cli\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\nmoney_lib = { path = \"../money_lib\" }\n",
+        ),
+        (
+            "ledger_cli/src/main.shiki",
+            "import money_lib\nimport report\n\nfn main() effects { Console } {\n  println(report.line(money_lib.add(40, 2)))\n}\n\n@test\nfn own_unit() {\n  assert money_lib.add(1, 1) == 2\n}\n",
+        ),
+        (
+            "ledger_cli/src/report.shiki",
+            "pub fn line(n: Int) -> String {\n  \"total \" + n.to_string()\n}\n",
+        ),
+        (
+            "ledger_cli/tests/integration.shiki",
+            "import ledger_cli.report\n\n@test\nfn own_integration() {\n  assert report.line(1) == \"total 1\"\n}\n",
+        ),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    temp
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn tests_of_dependencies_run_only_in_their_own_package() {
+    let temp = ledger("dep-tests");
+    let root = &temp.0;
+    let app = root.join("ledger_cli");
+    for args in [
+        &["test"][..],
+        &["test", "--target", "jit"],
+        &["test", "-p", "ledger_cli"],
+    ] {
+        let out = invoke(&app, args, true);
+        let text = stderr(&out);
+        assert!(text.contains("2 test(s) passed"), "{args:?}: {text}");
+    }
+    let list = invoke(&app, &["test", "--list"], true);
+    let list = String::from_utf8_lossy(&list.stdout) + String::from_utf8_lossy(&list.stderr);
+    assert!(list.contains("own_unit"), "{list}");
+    assert!(list.contains("own_integration"), "{list}");
+    assert!(!list.contains("dep_adds"), "{list}");
+    // Every member still runs its own tests once.
+    let all = invoke(root, &["test", "--workspace", "--format=json"], true);
+    let all: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    let passed: Vec<_> = all["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["tests"]["passed"].as_u64().unwrap())
+        .collect();
+    assert_eq!(passed, [1, 2], "{all}");
+}
+
+#[test]
+fn updating_snapshots_keeps_those_of_a_dependency() {
+    let temp = ledger("dep-snapshots");
+    let app = temp.0.join("ledger_cli");
+    let lib = temp.0.join("money_lib");
+    let snapshot = "@test(snapshot)\nfn view() -> String {\n  \"seen\"\n}\n";
+    for file in [lib.join("src/lib.shiki"), app.join("src/report.shiki")] {
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{text}\n{snapshot}")).unwrap();
+    }
+    let files = |dir: &Path| {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if !path
+                    .extension()
+                    .is_some_and(|e| e == "shiki" || e == "toml")
+                {
+                    out.push((path.clone(), fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&dir.join("src"), &mut out);
+        out.sort();
+        out
+    };
+    invoke(&lib, &["test", "-u"], true);
+    let recorded = files(&lib);
+    assert!(!recorded.is_empty());
+    invoke(&app, &["test", "-u"], true);
+    assert_eq!(files(&lib), recorded);
+    assert!(!files(&app).is_empty());
+    invoke(&lib, &["test"], true);
+}
+
+#[test]
+fn lint_covers_the_tests_directory() {
+    let temp = ledger("lint-tests");
+    let app = temp.0.join("ledger_cli");
+    for args in [
+        &["lint"][..],
+        &["lint", "tests"],
+        &["lint", "tests/integration.shiki"],
+        &["lint", "-p", "ledger_cli"],
+    ] {
+        invoke(&app, args, true);
+    }
+    let test = app.join("tests/integration.shiki");
+    let text = fs::read_to_string(&test).unwrap();
+    fs::write(
+        &test,
+        text.replace("  assert", "  let unused = 1\n  assert"),
+    )
+    .unwrap();
+    for args in [&["lint"][..], &["lint", "tests/integration.shiki"]] {
+        let text = stderr(&invoke(&app, args, false));
+        assert!(text.contains("integration.shiki:5:7: "), "{args:?}: {text}");
+        assert!(text.contains("SHK-W003"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn a_wrong_module_name_is_reported_at_its_declaration() {
+    let temp = ledger("wrong-module");
+    let root = &temp.0;
+    let lib = root.join("money_lib/src/lib.shiki");
+    let text = fs::read_to_string(&lib).unwrap();
+    fs::write(&lib, format!("module money_lib\n\n{text}")).unwrap();
+    // With tests/, `check` and `test` import the library's own entry.
+    fs::create_dir(root.join("money_lib/tests")).unwrap();
+    fs::write(
+        root.join("money_lib/tests/t.shiki"),
+        "import money_lib\n\n@test\nfn adds() {\n  assert money_lib.add(1, 1) == 2\n}\n",
+    )
+    .unwrap();
+    for (dir, args) in [
+        ("money_lib", &["test"][..]),
+        ("money_lib", &["check"]),
+        ("ledger_cli", &["test"]),
+        ("ledger_cli", &["check"]),
+        ("ledger_cli", &["run"]),
+        ("ledger_cli", &["lint"]),
+    ] {
+        let text = stderr(&invoke(&root.join(dir), args, false));
+        assert!(
+            text.contains("lib.shiki:1:8: error[SHK-I002]: module name does not match 'lib'"),
+            "{dir} {args:?}: {text}"
+        );
+        assert!(!text.starts_with(".:"), "{dir} {args:?}: {text}");
+    }
+    let json = invoke(&root.join("ledger_cli"), &["check", "--format=json"], false);
+    let json: serde_json::Value = serde_json::from_slice(&json.stderr).unwrap();
+    let file = json["span"]["file"].as_str().unwrap();
+    assert!(file.ends_with("lib.shiki"), "{json}");
+    assert_eq!(json["span"]["startByte"], 7, "{json}");
+}
+
+#[test]
+fn a_wrong_module_name_is_found_in_a_file_that_nothing_imports() {
+    let temp = Temp::new("wrong-unimported");
+    for (name, file, declared, text) in [
+        (
+            "app",
+            "src/lib.shiki",
+            "wrong_lib",
+            "// 日本語コメント\nmodule wrong_lib\npub fn x() -> Int { 1 }\n",
+        ),
+        (
+            "deep",
+            "src/a/b.shiki",
+            "a.c",
+            "// 日本語\nmodule a.c\npub fn x() -> Int { 1 }\n",
+        ),
+        (
+            "checked",
+            "tests/t.shiki",
+            "wrong_test",
+            "// 日本語\nmodule wrong_test\n@test\nfn t() { assert true }\n",
+        ),
+    ] {
+        let root = temp.0.join(name);
+        let path = root.join(file);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            root.join("shiki.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"),
+        )
+        .unwrap();
+        fs::write(root.join("src/main.shiki"), "fn main() {}\n").unwrap();
+        fs::write(&path, text).unwrap();
+        let start = text.find(declared).unwrap();
+        for command in ["check", "test"] {
+            let shown = stderr(&invoke(&root, &[command], false));
+            let place = format!(
+                "{}:2:8: error[SHK-I002]: module name does not match",
+                path.display()
+            );
+            assert!(shown.contains(&place), "{name} {command}: {shown}");
+            let json = invoke(&root, &[command, "--format=json"], false);
+            let json: serde_json::Value = serde_json::from_slice(&json.stderr).unwrap();
+            assert_eq!(json["code"], "SHK-I002", "{json}");
+            assert_eq!(
+                (&json["line"], &json["column"]),
+                (&2.into(), &8.into()),
+                "{json}"
+            );
+            assert_eq!(json["span"]["file"], path.display().to_string(), "{json}");
+            assert_eq!(json["span"]["startByte"], start, "{json}");
+            assert_eq!(json["span"]["endByte"], start + declared.len(), "{json}");
+        }
+    }
+}
+
+#[test]
+fn an_import_of_an_own_module_in_tests_names_the_package_path() {
+    let temp = ledger("own-module");
+    let app = temp.0.join("ledger_cli");
+    let test = app.join("tests/integration.shiki");
+    let text = fs::read_to_string(&test).unwrap();
+    fs::write(
+        &test,
+        text.replace("import ledger_cli.report", "import report"),
+    )
+    .unwrap();
+    let text = stderr(&invoke(&app, &["test"], false));
+    assert!(text.contains("error[SHK-I002]"), "{text}");
+    assert!(text.contains("`import ledger_cli.report`"), "{text}");
+}
+
+#[test]
+fn run_selects_one_workspace_member() {
+    let temp = ledger("run-member");
+    let root = &temp.0;
+    let app = root.join("ledger_cli");
+    for (dir, args) in [
+        (root, &["run", "-p", "ledger_cli"][..]),
+        (root, &["run", "--package=ledger_cli"]),
+        (root, &["run", "--package", "ledger_cli"]),
+        (&root.join("money_lib"), &["run", "-p", "ledger_cli"]),
+        (&app, &["run", "."]),
+    ] {
+        let out = invoke(dir, args, true);
+        assert_eq!(out.stdout, b"total 42\n", "{args:?}");
+    }
+    for args in [
+        &["run", "-p", "missing"][..],
+        &["run", "-p", "ledger_cli", "-p", "money_lib"],
+        &["run", "-p", "ledger_cli", "-p", "ledger_cli"],
+        &["run", "-p", "ledger_cli,ledger_cli"],
+        &["run", "-p", "ledger_cli", "ledger_cli/src/main.shiki"],
+        &["run", "-p"],
+        &["run", "--workspace"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+    }
 }

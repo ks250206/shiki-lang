@@ -51,21 +51,17 @@ pub fn add_edge(g: Graph, from: Int, to: Int, weight: F64) -> Result[Graph, Stri
   if !weight.is_finite() {
     return Err("non-finite edge weight")
   }
-  if from < 0 || from >= g.nodes || to < 0 || to >= g.nodes {
+  // Take the fields apart: a later read of `g` would share the rows.
+  let Graph { nodes, directed, adjacency } = g
+  if from < 0 || from >= nodes || to < 0 || to >= nodes {
     return Err("graph node index out of bounds")
   }
-  let mut adj = g.adjacency
-  let mut row = adj[from]
-  adj[from] = []
-  row = row.push((to, weight))
-  adj[from] = row
-  if !g.directed && from != to {
-    let mut rev = adj[to]
-    adj[to] = []
-    rev = rev.push((from, weight))
-    adj[to] = rev
+  let mut adj = adjacency
+  adj[from] = adj[from].push((to, weight))
+  if !directed && from != to {
+    adj[to] = adj[to].push((from, weight))
   }
-  Graph.try_from(g.nodes, g.directed, adj)
+  Graph.try_from(nodes, directed, adj)
 }
 
 pub fn from_edges(nodes: Int, is_directed: Bool, edges: Array[Edge]) -> Result[Graph, String] {

@@ -1,6 +1,6 @@
 //! Schema validation, minimum Shiki toolchain version checking, and `[lint]`
 //! severity configuration for `shiki.toml` manifests.
-use super::{Result, git, mandatory_error};
+use super::{Result, error, git, mandatory_error};
 use semver::{Op, Version, VersionReq};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -16,7 +16,11 @@ pub const KNOWN_SECTIONS: &[&str] = &[
     "lint",
     "capabilities",
     "permissions",
+    "statements",
 ];
+
+/// The drivers of the policy's `databases` (ADR 0102).
+pub const STATEMENT_DRIVERS: &[&str] = &["postgres", "sqlite"];
 
 pub const KNOWN_PACKAGE_KEYS: &[&str] = &["name", "version", "edition", "license", "shiki"];
 
@@ -378,6 +382,49 @@ fn comparator_matches_prerelease(c: &semver::Comparator, v: &Version) -> bool {
         }
         _ => false,
     }
+}
+
+/// The SQL files of `[statements]` by driver (ADR 0474), as paths relative to
+/// the package root with `/`. A path names a file below that root by its plain
+/// components, so no spelling of it can leave the package.
+pub fn statement_files(doc: &DocumentMut, file: &Path) -> Result<BTreeMap<String, String>> {
+    let Some(item) = doc.get("statements") else {
+        return Ok(BTreeMap::new());
+    };
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| error(file, "expected [statements] table"))?;
+    let mut files = BTreeMap::new();
+    for (driver, value) in table.iter() {
+        let shown = git::sanitize_terminal(driver);
+        if !STATEMENT_DRIVERS.contains(&driver) {
+            let hint =
+                shiki_syntax::suggest::did_you_mean(driver, STATEMENT_DRIVERS.iter().copied());
+            return Err(error(
+                file,
+                format!("unknown database driver '{shown}' in [statements]{hint}"),
+            ));
+        }
+        let path = value.as_str().filter(|path| {
+            path.len() <= 1024
+                && path.ends_with(".json")
+                && path.split('/').count() <= 16
+                && path.split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && !part.contains(|c: char| c.is_control() || matches!(c, '\\' | ':'))
+                })
+        });
+        let Some(path) = path else {
+            return Err(error(
+                file,
+                format!(
+                    "[statements] {shown} expects the path of a .json file inside the package, such as \"sql/{shown}.json\""
+                ),
+            ));
+        };
+        files.insert(driver.to_owned(), path.to_owned());
+    }
+    Ok(files)
 }
 
 /// Validate `shiki.toml` sections, keys, `[package].shiki` version requirement,

@@ -289,14 +289,18 @@ function floatArray(xs) {
 // science.rs `matmul`: each element sums its products in order of k,
 // starting from +0, so a register accumulator rounds the same way. The
 // operands are Float64Arrays, which keeps the loop monomorphic.
+// Each element is the sum of its products in order of t from +0, so the loop
+// can walk rows of `b`, 64 at a time, without changing a rounding (ADR 0473).
 function matrixProduct(a, b, m, k, n) {
   const out = new Float64Array(m * n);
-  for (let i = 0; i < m; i++) {
-    const row = i * k, base = i * n;
-    for (let j = 0; j < n; j++) {
-      let sum = 0;
-      for (let t = 0; t < k; t++) sum += a[row + t] * b[t * n + j];
-      out[base + j] = sum;
+  for (let first = 0; first < k; first += 64) {
+    const last = Math.min(first + 64, k);
+    for (let i = 0; i < m; i++) {
+      const base = i * n;
+      for (let t = first; t < last; t++) {
+        const x = a[i * k + t], from = t * n;
+        for (let j = 0; j < n; j++) out[base + j] += x * b[from + j];
+      }
     }
   }
   return out;

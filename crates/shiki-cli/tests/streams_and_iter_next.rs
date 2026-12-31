@@ -585,3 +585,226 @@ fn main() effects { Console } { let s = nums(); println(s.collect()) }"#;
         );
     }
 }
+
+#[test]
+fn mutable_state_starts_from_a_parameter() {
+    verify(
+        r#"async generator fn countdown(n: Int) -> AsyncStream[Int] effects { Async } {
+  let mut i = n
+  while i > 0 {
+    yield i
+    i -= 1
+  }
+}
+async fn main() effects { Async, Console } {
+  let s = countdown(3)
+  println(await s.collect())
+}
+"#,
+        "[3, 2, 1]\n",
+    );
+}
+
+#[test]
+fn mutable_state_takes_any_initializer() {
+    verify(
+        r#"struct P { x: Int, tag: String }
+enum Mode { Up, Down }
+effect Seed() -> Int
+fn twice(n: Int) -> Int { n * 2 }
+async fn later(n: Int) -> Int effects { Async } { n + 100 }
+async generator fn mixed(n: Int, xs: Array[Int], p: P) -> AsyncStream[String] effects { Async, Console, Seed } {
+  println("start")
+  let mut n = twice(n) + xs.len()
+  let mut double = n * 2
+  let mut q = p
+  let mut seen: Map[Int, Int] = Map.new()
+  let mut acc = xs
+  let mut waited = await later(double)
+  let mut pair: (Int, String) = (n, "p")
+  let mut mode = Mode.Up
+  let mut seed = Seed()
+  let mut first = xs[0] == 7
+  defer { println("closed " + q.x.to_string() + " " + acc.len().to_string() + " " + pair.1) }
+  yield n.to_string() + ":" + double.to_string() + ":" + waited.to_string() + ":" + seed.to_string()
+  first = !first
+  assert !first
+  while q.x < 3 {
+    let mut k = q.x * 10
+    yield q.tag + " " + k.to_string() + " " + n.to_string() + " " + seen.len().to_string()
+    k += 1
+    q.x += 1
+    q.tag = q.tag + k.to_string()
+    acc .= push(k)
+    seen = seen.insert(k, q.x)
+    pair = (pair.0 + q.x, pair.1 + "!")
+    if q.x > 1 { mode = Mode.Down }
+    match mode {
+      Mode.Up => { n += 1 },
+      Mode.Down => { n = 0 },
+    }
+  }
+}
+async fn body() effects { Async, Console, Seed } {
+  let unused = mixed(1, [], P { x: 0, tag: "u" })
+  await unused.close()
+  let s = mixed(2, [7, 8], P { x: 0, tag: "t" })
+  println("made")
+  println(await s.next())
+  println(await s.collect())
+}
+async fn main() effects { Async, Console } { await Seed.handle(body(), fn() { 42 }) }
+"#,
+        "made\nstart\nSome(\"6:12:112:42\")\nclosed 3 5 p!!!\n[\"t 0 6 0\", \"t1 10 7 1\", \"t111 20 0 2\"]\n",
+    );
+}
+
+#[test]
+fn failed_steps_clean_up_with_the_current_state() {
+    let source = r#"struct P { x: Int }
+generator fn g(n: Int, p: P) -> Stream[Int] effects { Console } {
+  let mut i = n
+  let mut q = p
+  defer { println("i=" + i.to_string() + " x=" + q.x.to_string()) }
+  yield i
+  i += 1
+  q.x = q.x + i
+  assert i == n
+  yield i
+}
+fn main() effects { Console } {
+  let s = g(4, P { x: 10 })
+  println(s.collect())
+}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.shiki");
+    fs::write(&path, source).unwrap();
+    for target in [&[][..], &["--target", "js"], &["--target", "native"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .arg("run")
+            .args(target)
+            .arg(&path)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{target:?}");
+        assert!(
+            stderr.contains("SHK-R003") && stderr.contains(":9:"),
+            "{stderr}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            "i=5 x=15\n",
+            "{target:?}"
+        );
+    }
+}
+
+#[test]
+fn mutable_parameters_are_stream_state() {
+    verify(
+        r#"struct P { x: Int, tag: String }
+generator fn count(mut n: Int) -> Stream[Int] {
+  while n > 0 {
+    yield n
+    n -= 1
+  }
+}
+generator fn mixed(mut p: P, k: Int, mut x: Int) -> Stream[String] effects { Console } {
+  defer { println("end " + p.x.to_string()) }
+  yield p.tag + p.x.to_string()
+  p.x += k
+  x += 1
+  p = P { x, ..p }
+  yield p.tag + p.x.to_string()
+  let p = 7
+  yield p.to_string()
+}
+fn main() effects { Console } {
+  let a = count(3)
+  println(a.collect())
+  let unused = mixed(P { x: 0, tag: "u" }, 0, 0)
+  unused.close()
+  let b = mixed(P { x: 1, tag: "t" }, 4, 8)
+  println(b.collect())
+}
+"#,
+        "[3, 2, 1]\nend 9\n[\"t1\", \"t9\", \"7\"]\n",
+    );
+}
+
+#[test]
+fn mutable_parameters_are_async_stream_state() {
+    verify(
+        r#"async generator fn countdown(mut n: Int, mut log: Array[Int]) -> AsyncStream[Int] effects { Async, Console } {
+  defer { println(log) }
+  while n > 0 {
+    yield n
+    log .= push(n)
+    n -= 1
+  }
+}
+async fn main() effects { Async, Console } {
+  let s = countdown(3, [])
+  println(await s.next())
+  println(await s.collect())
+}
+"#,
+        "Some(3)\n[3, 2, 1]\n[2, 1]\n",
+    );
+}
+
+#[test]
+fn stream_state_infers_tuples_and_slices() {
+    verify(
+        r#"generator fn g(n: Int) -> Stream[Int] {
+  let (mut a, b) = (n, 2)
+  a += b
+  let mut t = (n, "x")
+  let mut xs = [1, 2, 3][1..<3]
+  let mut s = "abc"[0..=1]
+  yield a
+  t = (t.0 + 1, "y")
+  xs .= push(t.0)
+  s = s + t.1
+  yield xs.len() + s.len()
+}
+fn main() effects { Console } {
+  let s = g(1)
+  println(s.collect())
+}
+"#,
+        "[3, 6]\n",
+    );
+}
+
+#[test]
+fn unsupported_stream_bindings_have_diagnostics() {
+    for (generator, expected) in [
+        (
+            "generator fn g((mut a, b): (Int, Int)) -> Stream[Int] { yield a }",
+            "main.shiki:1:16: error[SHK-T001]: a stream generator cannot destructure a parameter",
+        ),
+        (
+            "async generator fn g((a, b): (Int, Int)) -> AsyncStream[Int] effects { Async } { yield a }",
+            "main.shiki:1:22: error[SHK-T001]: a stream generator cannot destructure a parameter",
+        ),
+        (
+            "generator fn g(n: Int) -> Stream[Int] { let (mut a, b) = (n, 2); yield b; yield a }",
+            "main.shiki:1:50: error[SHK-T001]: stream state cannot be a 'mut' name of a pattern",
+        ),
+        (
+            "affine struct T { id: Int }\ngenerator fn g(mut t: T) -> Stream[Int] { yield t.id }",
+            "main.shiki:2:20: error[SHK-T013]: a stream generator cannot take an affine parameter",
+        ),
+        (
+            "generator fn g(xs: Array[Int]) -> Stream[Int] { while let Some(x) = xs.get(0) { yield x } }",
+            "main.shiki:1:49: error[SHK-T001]: unsupported nested stream yield",
+        ),
+    ] {
+        let source = format!("{generator}\nfn main() {{}}\n");
+        let error = shiki(&source, &["check"], false);
+        assert!(error.contains(expected), "{source}\n{error}");
+    }
+}

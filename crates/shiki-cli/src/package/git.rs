@@ -348,6 +348,43 @@ pub fn is_local_or_loopback_url(url: &str) -> bool {
     matches!(url_scheme(url), Some("file" | "http"))
 }
 
+/// The repository that a normalized URL names, for comparisons only: a fetch
+/// uses the URL as written. Git hosts serve `owner/repo` and `owner/repo.git`
+/// alike, so one trailing `.git` does not count (#1163). The path keeps its
+/// case, which tells repositories apart on some hosts.
+pub fn repository(url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    // `Url` does this for https and http, but not for ssh, nor for a lock that
+    // was edited by hand.
+    let (user, host) = match authority.rsplit_once('@') {
+        Some((user, host)) => (format!("{user}@"), host),
+        None => (String::new(), authority),
+    };
+    let host = host.to_ascii_lowercase();
+    let port = match scheme {
+        "https" => ":443",
+        "http" => ":80",
+        "ssh" => ":22",
+        _ => "",
+    };
+    let host = host.strip_suffix(port).unwrap_or(&host);
+    // `/.git` alone is the directory inside a work tree, not a suffix.
+    let path = match path.strip_suffix(".git") {
+        Some(bare) if !bare.ends_with('/') => bare,
+        _ => path,
+    };
+    format!("{scheme}://{user}{host}{path}")
+}
+
+/// Whether a locked URL names the repository of `url`.
+pub fn same_repository(locked: Option<&str>, url: &str) -> bool {
+    locked.is_some_and(|locked| locked == url || repository(locked) == repository(url))
+}
+
 /// Normalize and validate a Git repository URL or shorthand (`github.com/owner/repo`).
 /// Rejects embedded credentials, control characters, option-like hosts/usernames, and unsafe schemes.
 pub fn normalize_url(raw: &str, file: &Path) -> Result<String> {
@@ -1573,7 +1610,54 @@ fn extract_bundle_from_bare(
         }
     }
 
-    Ok(Bundle { manifest, sources })
+    // The paths come from the manifest, so they need a listing of their own.
+    // Git does not follow links in a path, and a link itself has another mode.
+    let doc = manifest
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| error(file, e))?;
+    let mut statements = BTreeMap::new();
+    for (driver, path) in super::manifest::statement_files(&doc, file)? {
+        let full = format!("{prefix}{path}");
+        let mut ls = readonly_git_command();
+        ls.arg("--literal-pathspecs")
+            .arg("-C")
+            .arg(bare_dir)
+            .args(["ls-tree", "-z", commit, "--", &full]);
+        let out = run_git(
+            ls,
+            redactor,
+            SMALL_STDOUT_LIMIT,
+            TIMEOUT_LOCAL,
+            file,
+            "ls-tree",
+        )?;
+        let oid = std::str::from_utf8(&out.stdout)
+            .ok()
+            .and_then(|line| line.strip_suffix('\0')?.split_once('\t'))
+            .filter(|(_, name)| *name == full)
+            .and_then(|(meta, _)| {
+                meta.strip_prefix("100644 blob ")
+                    .or_else(|| meta.strip_prefix("100755 blob "))
+            })
+            .filter(|oid| is_full_sha(oid))
+            .ok_or_else(|| {
+                error(
+                    file,
+                    format!(
+                        "[statements] {driver}: '{full}' is not a regular file at commit {commit}"
+                    ),
+                )
+            })?;
+        let bytes = read_blob_bounded(bare_dir, oid, remaining, redactor, file)?;
+        remaining -= bytes.len();
+        statements.insert(driver, bundle::statements(&bytes, file)?);
+    }
+
+    Ok(Bundle {
+        manifest,
+        sources,
+        statements,
+    })
 }
 
 /// Fetch or load from cache the verified `Bundle` for a resolved Git commit.
@@ -1762,6 +1846,7 @@ pub fn compat_track(version: &str) -> CompatTrack {
 }
 
 /// Helper to check whether two resolved pins for the same `(url, subdir)` conflict.
+/// `url` is the identity of the repository (see [`repository`]).
 pub fn check_conflict(
     tracks: &mut TrackMap,
     url: &str,
@@ -1827,6 +1912,95 @@ mod tests {
             normalize_url("http://127.0.0.1:8080/owner/repo", f).unwrap(),
             "http://127.0.0.1:8080/owner/repo"
         );
+    }
+
+    #[test]
+    fn spellings_of_one_repository_are_the_same() {
+        let f = Path::new("shiki.toml");
+        let id = |raw: &str| repository(&normalize_url(raw, f).unwrap());
+        for (spellings, expected) in [
+            (
+                &[
+                    "github.com/owner/repo",
+                    "github.com/owner/repo.git",
+                    "https://GitHub.com/owner/repo.git/",
+                    "HTTPS://github.com:443/owner/repo/",
+                ][..],
+                "https://github.com/owner/repo",
+            ),
+            (
+                &[
+                    "ssh://git@github.com/owner/repo",
+                    "ssh://git@GitHub.com:22/owner/repo.git",
+                ],
+                "ssh://git@github.com/owner/repo",
+            ),
+            (
+                &["file:///srv/Repo", "file:///srv/Repo.git/"],
+                "file:///srv/Repo",
+            ),
+        ] {
+            for raw in spellings {
+                assert_eq!(id(raw), expected, "{raw}");
+            }
+        }
+        // A lock is compared as it is, without `normalize_url`.
+        for (locked, url) in [
+            (
+                "https://GitHub.com:443/org/repo.git",
+                "https://github.com/org/repo",
+            ),
+            (
+                "http://localhost:80/org/repo.git/",
+                "http://localhost/org/repo",
+            ),
+            ("http://[::1]:80/org/repo", "http://[::1]/org/repo"),
+            (
+                "ssh://git@github.com:22/org/repo",
+                "ssh://git@github.com/org/repo.git",
+            ),
+        ] {
+            assert!(same_repository(Some(locked), url), "{locked}");
+        }
+        // The default port of another scheme is a port like any other.
+        for (locked, url) in [
+            (
+                "https://github.com:80/org/repo",
+                "https://github.com/org/repo",
+            ),
+            (
+                "https://github.com:8443/org/repo",
+                "https://github.com/org/repo",
+            ),
+            ("http://localhost:443/org/repo", "http://localhost/org/repo"),
+            (
+                "ssh://git@github.com:443/org/repo",
+                "ssh://git@github.com/org/repo",
+            ),
+        ] {
+            assert!(!same_repository(Some(locked), url), "{locked}");
+        }
+        assert!(!same_repository(None, "https://github.com/org/repo"));
+        // Everything else may be another repository.
+        let others = [
+            "https://github.com/owner/repo",
+            "https://github.com/Owner/repo",
+            "https://github.com/owner/repo.git.git",
+            "https://github.com/owner/repo.github",
+            "https://github.com/owner/repogit",
+            "https://github.com/owner/repo/.git",
+            "https://github.com:8443/owner/repo",
+            "https://gitlab.com/owner/repo",
+            "ssh://git@github.com/owner/repo",
+            "ssh://other@github.com/owner/repo",
+            "ssh://git@github.com:2222/owner/repo",
+            "http://localhost/owner/repo",
+        ];
+        for (i, a) in others.iter().enumerate() {
+            for b in &others[i + 1..] {
+                assert_ne!(id(a), id(b), "{a} {b}");
+            }
+        }
     }
 
     #[test]

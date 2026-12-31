@@ -631,14 +631,14 @@ fn cache_report_preserves_diagnostics_test_json_and_exit_codes() {
             for flag in ["--cache-report", "--cache-report=json"] {
                 let out = run(&[flag]);
                 assert_eq!(out.status.code(), plain.status.code());
-                assert_eq!(out.stdout, plain.stdout);
                 if args[0] == "test" && out.status.success() {
-                    for stderr in [&out.stderr, &plain.stderr] {
-                        let json: serde_json::Value = serde_json::from_slice(stderr).unwrap();
+                    for stdout in [&out.stdout, &plain.stdout] {
+                        let json: serde_json::Value = serde_json::from_slice(stdout).unwrap();
                         assert_eq!(json["passed"], 1);
                         assert_eq!(json["tests"][0]["name"], "selected");
                     }
                 } else {
+                    assert_eq!(out.stdout, plain.stdout);
                     assert_eq!(out.stderr, plain.stderr);
                     if !out.status.success() {
                         let json: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -833,13 +833,13 @@ fn cache_report_follows_the_external_frontend_and_failing_test_exit() {
     let out = run(&[args.as_slice(), &["--cache-report=json"]].concat());
     assert!(!plain.status.success());
     assert_eq!(out.status.code(), plain.status.code());
-    assert_eq!(out.stdout, plain.stdout);
     for result in [plain, out] {
-        let rows: Vec<serde_json::Value> = String::from_utf8(result.stderr)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let rows: Vec<serde_json::Value> =
+            String::from_utf8([result.stderr, result.stdout].concat())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert_eq!(rows[0]["code"], "SHK-R003");
         assert_eq!(rows[1]["failed"], 1);

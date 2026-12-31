@@ -867,6 +867,178 @@ fn padding_limits() {
     }
 }
 
+/// #1114 and #1130: the count and the output of `repeat` have the limit
+/// 1,048,576 on every target, also for an empty text, and the check itself
+/// does not overflow.
+#[test]
+fn repeat_limits() {
+    let cli = Cli::new();
+    let targets = targets();
+    cli.agree(
+        "",
+        r#"  println(("".repeat(1048576).len(), "a".repeat(1048576).len(), "é".repeat(524288).len(), "ab".repeat(0)))"#,
+        "(0, 1048576, 524288, \"\")\n",
+    );
+    for call in [
+        "\"ab\".repeat(Int.MAX)",
+        "\"ab\".repeat(4611686018427387905)",
+        "\"ab\".repeat(524289)",
+        "\"\".repeat(10_000_000)",
+        "\"\".repeat(1048577)",
+        "\"\".repeat(-1)",
+        "\"a\".repeat(Int.MIN)",
+    ] {
+        cli.source(&format!(
+            "fn main() effects {{ Console }} {{\n  println(\"before\")\n  println({call}.len())\n}}\n"
+        ));
+        for target in &targets {
+            let out = cli.run(&["run", "main.shiki", "--target", target]);
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{target}: {call}");
+            assert_eq!(out.stdout, b"before\n", "{target}: {call}");
+            assert!(
+                error.contains("main.shiki:3:")
+                    && error.contains("SHK-R007")
+                    && error.contains("invalid string count or output exceeds 1 MiB"),
+                "{target}: {call}: {error}"
+            );
+        }
+    }
+}
+
+/// #1130: both checkers have the built-in `cmp` of the floating-point types.
+/// Every NaN is equal and comes last, and -0 comes before +0.
+#[test]
+fn float_cmp() {
+    let cli = Cli::new();
+    let body = r#"  let nan = 0.0 / 0.0
+  println((1.0.cmp(2.0), 2.0.cmp(1.0), 1.0.cmp(1.0), (-0.0).cmp(0.0)))
+  println((nan.cmp(1.0), 1.0.cmp(nan), nan.cmp(-nan), (1.0 / 0.0).cmp(nan)))
+  println((1.0f32.cmp(2.0f32), nan.to_f32().cmp(1.0f32), (-0.0f32).cmp(0.0f32)))
+  println([2.0, nan, -1.0, 0.0].sort_by(fn(a, b) { a.cmp(b) }))"#;
+    let expected = "(-1, 1, 0, -1)\n(1, -1, 0, -1)\n(-1, 1, -1)\n[-1, 0, 2, NaN]\n";
+    cli.agree("", body, expected);
+    // F16 and BF16 take the older JavaScript backend.
+    let half = "  println((1.0.to_f16().cmp(2.0.to_f16()), 2.0.to_bf16().cmp(1.0.to_bf16()), 1.0.cmp(0.0 / 0.0)))";
+    cli.agree("", half, "(-1, 1, -1)\n");
+    for body in [body, half] {
+        cli.source(&format!("fn main() effects {{ Console }} {{\n{body}\n}}\n"));
+        let mut stage0 = cli.command(&["run", "main.shiki"]);
+        let out = stage0
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env("SHIKI_FRONTEND", "stage0")
+            .output()
+            .unwrap();
+        assert_eq!(
+            text(out),
+            if body == half {
+                "(-1, 1, -1)\n"
+            } else {
+                expected
+            }
+        );
+    }
+}
+
+/// #1133: character references follow the HTML Standard, except that an
+/// unknown or unterminated reference stays as it is written.
+#[test]
+fn html_unescape_references() {
+    Cli::new().agree(
+        "import std.html",
+        r##"  println(html.unescape("&#65;&#x1F600;&#X27;&#39;&amp;&lt;&gt;&quot;"))
+  println(html.unescape("&amp;#65; &#38;lt;"))
+  println(html.unescape("&#0;&#xD800;&#xDFFF;&#1114112;&#99999999999999999999999;&#xFFFFFFFFFFFFFFFFFFFF;") == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+  println(html.unescape("&#128;&#x92;&#0000000000000000000000065;"))
+  println(html.unescape("&#;&#x;&#12a;&#xg;&#-5;&#+5;&# 65;&#65 &nope; & &"))
+  println(html.unescape(html.escape("<a href='x'>&amp;</a>")))"##,
+        "A😀''&<>\"\n&#65; &lt;\ntrue\n€’A\n&#;&#x;&#12a;&#xg;&#-5;&#+5;&# 65;&#65 &nope; & &\n<a href='x'>&amp;</a>\n",
+    );
+}
+
+/// #1133: the `Bytes` forms give the octets of the `Array[Int]` forms.
+#[test]
+fn bytes_forms_of_binary_modules() {
+    Cli::new().agree(
+        "import std.binary\nimport std.bytes\nimport std.compress\nimport std.msgpack\nimport std.protobuf\nimport std.serde\nimport std.session",
+        r#"  let value = serde.List([serde.Int(1), serde.Text("é")])
+  println(binary.to_cbor_bytes(value).unwrap().to_array() == binary.to_cbor(value).unwrap())
+  println(binary.from_cbor_bytes(binary.to_cbor_bytes(value).unwrap()) == Ok(value))
+  println(binary.reader_bytes(bytes.from_array([1, 2]).unwrap()).unwrap().read_u16_be().unwrap().0)
+  let raw = bytes.from_array([9, 8]).unwrap()
+  let fields = [protobuf.varint(1, 150), protobuf.bytes_field(2, raw)]
+  let encoded = protobuf.encode_fields_bytes(fields).unwrap()
+  println(encoded.to_array())
+  println(protobuf.decode_fields_bytes(encoded) == Ok(fields))
+  println(protobuf.varint_to_bytes(300).to_array())
+  let key = bytes.Bytes.filled(32, 7).unwrap()
+  let token = session.sign_bytes(key, "abc", 120).unwrap()
+  println((session.verify_bytes(key, token, 119), session.verify_bytes(key, token, 121).is_err()))
+  println(token == session.sign(key.to_array(), "abc", 120).unwrap())
+  println(compress.gunzip_bytes(compress.gzip_bytes(raw).unwrap()).unwrap() == raw)
+  println(msgpack.object([("k", msgpack.Int(1))]) == msgpack.Dict([(msgpack.Str("k"), msgpack.Int(1))]))"#,
+        "true\ntrue\n258\n[8, 150, 1, 18, 2, 9, 8]\ntrue\n[172, 2]\n(Ok(\"abc\"), true)\ntrue\ntrue\ntrue\n",
+    );
+}
+
+/// #1133: `BigFloat` has forms that take the operand alone, and `Expr` reads
+/// its variables from a map.
+#[test]
+fn bigfloat_defaults_and_expression_maps() {
+    Cli::new().agree(
+        "import std.exact\nimport std.expr",
+        r#"  let a = exact.bigfloat("1", 53, exact.HalfEven).unwrap()
+  let b = exact.bigfloat("3", 100, exact.HalfEven).unwrap()
+  println((a.add_default(b), a.sub_default(b), a.mul_default(b)))
+  println(a.div_default(b) == a.div(b, 100, exact.HalfEven) && b.div_default(a) == Ok(b))
+  println(a.div_default(b) == a.div(b, 53, exact.HalfEven))
+  println(a.div_default(a.sub_default(a).unwrap()))
+  let e = expr.parse("a * x + 1").unwrap()
+  let vars = Map.new().insert("a", 2.0).insert("x", 3.0)
+  println((e.eval_map(vars), e.eval([("a", 2.0), ("x", 3.0)])))
+  println(e.eval_map(vars.remove("x")))"#,
+        "(Ok(4), Ok(-2), Ok(3))\ntrue\nfalse\nErr(\"division by zero\")\n(Ok(7), Ok(7))\nErr(\"unbound variable: x\")\n",
+    );
+}
+
+/// #1162: NumPy operations propagate NaN and infinities.
+#[test]
+fn numpy_propagates_non_finite_values() {
+    Cli::new().agree(
+        "import std.numpy as np\nfn show(r: Result[np.NDArray, String]) -> String { match r { Ok(a) => np.values(a).to_string(), Err(e) => e } }",
+        r#"  let nan = 0.0 / 0.0
+  let inf = 1.0 / 0.0
+  let a = np.array([1.0, nan, -inf, 4.0], [2, 2]).unwrap()
+  let b = np.array([1.0, 2.0, 3.0, 4.0], [2, 2]).unwrap()
+  println((np.all_finite(a), np.all_finite(b), b.all_finite(), np.all_finite(np.array([], [0]).unwrap())))
+  println(np.all_finite(np.slice(a, 1, 0, 1, 1).unwrap()))
+  println((show(np.exp(np.array([1000.0, -inf, nan], [3]).unwrap())), show(np.sqrt(np.array([-1.0, 4.0, inf], [3]).unwrap()))))
+  println((show(np.abs(a)), show(np.map(a, fn(v: F64) { v + 1.0 }))))
+  println((show(np.sum(a, None)), show(np.sum(a, Some(0))), show(np.mean(a, Some(1)))))
+  println((show(np.max(a, Some(0))), show(np.min(a, Some(0))), show(np.max(a, None)), show(np.argmax(a, None)), show(np.argmax(a, Some(1)))))
+  println((show(np.divide(b, np.array([0.0, 2.0], [2]).unwrap())), show(np.divide(np.array([0.0], [1]).unwrap(), np.array([0.0], [1]).unwrap()))))
+  println(show(np.sum(np.array([1.0e308, 1.0e308], [2]).unwrap(), None)))
+  println(show(np.matmul(a, b)))
+  println(show(np.mean(np.array([inf, 1.0, 1.0, -inf, inf, 2.0], [2, 3]).unwrap(), Some(1))))
+  println((show(np.max(np.array([], [0]).unwrap(), None)).len() > 0, show(np.solve(a, b))))"#,
+        "(false, true, true, true)\nfalse\n(\"[inf, 0, NaN]\", \"[NaN, 2, inf]\")\n(\"[1, NaN, inf, 4]\", \"[2, NaN, -inf, 5]\")\n(\"[NaN]\", \"[-inf, NaN]\", \"[NaN, -inf]\")\n(\"[1, NaN]\", \"[-inf, NaN]\", \"[NaN]\", \"[1]\", \"[1, 1]\")\n(\"[inf, 1, inf, 2]\", \"[NaN]\")\n[inf]\n[NaN, NaN, -inf, -inf]\n[inf, NaN]\n(true, \"non-finite linear algebra result\")\n",
+    );
+}
+
+/// #1162: `to_exponential` rounds like `to_fixed`, with the same digits.
+#[test]
+fn exponential_notation() {
+    Cli::new().agree(
+        "import std.math",
+        r#"  for v in [1e308, 1e-14, 0.0, -0.0, 1234.5678, -9.995, 5e-324] { println((v.to_exponential(3), v.to_exponential(0))) }
+  println(1e-14.to_exponential(18))
+  println((1.0.to_exponential(-1), 1.0.to_exponential(19), 1.0.to_exponential(Int.MIN), 1.0.to_exponential(Int.MAX)))
+  println(((0.0 / 0.0).to_exponential(2), (1.0 / 0.0).to_exponential(2), (-1.0 / 0.0).to_exponential(2)))
+  println(2.5.to_exponential(1) == 2.5.format(".1e"))"#,
+        "(Some(\"1.000e308\"), Some(\"1e308\"))\n(Some(\"1.000e-14\"), Some(\"1e-14\"))\n(Some(\"0.000e0\"), Some(\"0e0\"))\n(Some(\"-0.000e0\"), Some(\"-0e0\"))\n(Some(\"1.235e3\"), Some(\"1e3\"))\n(Some(\"-9.995e0\"), Some(\"-1e1\"))\n(Some(\"4.941e-324\"), Some(\"5e-324\"))\nSome(\"9.999999999999999988e-15\")\n(None, None, None, None)\n(None, None, None)\ntrue\n",
+    );
+}
+
 fn targets() -> Vec<&'static str> {
     let mut targets = vec!["interpreter", "native", "js", "wasm-gc"];
     if Command::new("wasmtime").arg("--version").output().is_ok() {

@@ -101,9 +101,9 @@ fn examples() {
 #[test]
 fn commands() {
     let test = shiki(&["test", "examples/factorial.shiki", "--format=json"]);
-    assert!(test.status.success() && test.stdout.is_empty());
+    assert!(test.status.success() && test.stderr.is_empty());
     assert_eq!(
-        serde_json::from_slice::<Value>(&test.stderr).unwrap()["passed"],
+        serde_json::from_slice::<Value>(&test.stdout).unwrap()["passed"],
         1
     );
     let doctor = shiki(&["doctor", "--format", "json"]);
@@ -260,12 +260,14 @@ fn test_reports_every_failure_and_a_summary() {
     );
     let out = shiki(&["test", path, "--format", "json"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let lines: Vec<Value> = out
+    // Diagnostics are lines on stderr, and stdout is the summary alone.
+    let mut lines: Vec<Value> = out
         .stderr
         .split(|b| *b == b'\n')
         .filter(|l| !l.is_empty())
         .map(|l| serde_json::from_slice(l).unwrap())
         .collect();
+    lines.push(serde_json::from_slice(&out.stdout).unwrap());
     assert_eq!(lines.len(), 3);
     assert_eq!(lines[0]["test"], "adds");
     assert_eq!(lines[0]["code"], "SHK-R003");

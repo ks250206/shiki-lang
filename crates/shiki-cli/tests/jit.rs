@@ -79,10 +79,10 @@ fn agree(dir: &Path, args: &[&str]) -> Run {
     assert_eq!(
         (
             interpreter.status,
-            &interpreter.stdout,
+            steady(&interpreter.stdout),
             steady(&interpreter.stderr)
         ),
-        (jit.status, &jit.stdout, steady(&jit.stderr)),
+        (jit.status, steady(&jit.stdout), steady(&jit.stderr)),
         "{args:?}"
     );
     assert_eq!(route(&jit).1..route(&jit).2, "jit".."core", "{args:?}");
@@ -119,8 +119,8 @@ fn jit_tests_check_result_and_lower_unwrap() {
     assert_eq!(pass.status, 0, "{}", pass.stderr);
     let run = agree(dir.path(), &["test", "results.shiki", "--format=json"]);
     assert_eq!(run.status, 1, "{}", run.stderr);
-    let rows: Vec<Value> = run
-        .stderr
+    let rows: Vec<Value> = [&*run.stderr, &run.stdout]
+        .concat()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
@@ -498,8 +498,12 @@ fn agree_with_stage(dir: &Path, args: &[&str], stage: &[(&str, &str)]) -> Run {
     let expected = shiki(dir, args, &[("SHIKI_FRONTEND", "stage0")]);
     let jit = shiki(dir, &[args, &["--target", "jit"]].concat(), stage);
     assert_eq!(
-        (expected.status, &expected.stdout, steady(&expected.stderr)),
-        (jit.status, &jit.stdout, steady(&jit.stderr)),
+        (
+            expected.status,
+            steady(&expected.stdout),
+            steady(&expected.stderr)
+        ),
+        (jit.status, steady(&jit.stdout), steady(&jit.stderr)),
         "{args:?}"
     );
     assert_eq!(route(&jit), ("test", "jit", "core", None), "{args:?}");
@@ -841,7 +845,7 @@ fn passing_programs_agree() {
         dir.path(),
         &["test", "pass.shiki", "--filter", "loc", "--format", "json"],
     );
-    assert!(run.stderr.contains("\"skipped\":2"), "{}", run.stderr);
+    assert!(run.stdout.contains("\"skipped\":2"), "{}", run.stdout);
 }
 
 #[test]
@@ -868,8 +872,8 @@ fn failures_agree_on_code_message_span_and_backtrace() {
         run.stderr
     );
     let run = agree(dir.path(), &["test", "fail.shiki", "--format", "json"]);
-    let lines = run
-        .stderr
+    let lines = [&*run.stderr, &run.stdout]
+        .concat()
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
         .collect::<Vec<_>>();

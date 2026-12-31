@@ -222,40 +222,77 @@ fn check_shape(shape: Array[Int], rank: Int, size: Int) -> Result[Unit, String] 
 
 // Walk X, Y and (for volumes) Z. Gather one line at a time, then scatter
 // the result into the same packed work array. Each inverse scales its axis.
-fn transform_axes(shape: Array[Int], data: Array[Complex[F64]], inverse: Bool) -> Result[Array[Complex[F64]], String] {
+// `skip` leaves the last axis as it is. Native transforms several lines side
+// by side with one table of twiddle factors per axis (ADR 0473).
+fn transform_axes(shape: Array[Int], data: Array[Complex[F64]], skip: Bool, inverse: Bool) -> Result[Array[Complex[F64]], String] {
   let mut out = data
   let mut stride = 1
+  let mut last = skip
   for d in shape.reverse() {
     let span = d * stride
-    for group in 0..<(out.len() / span) {
-      for j in 0..<stride {
-        let base = group * span + j
-        let mut line: Array[Complex[F64]] = []
-        for k in 0..<d { line = line.push(out[base + k * stride]) }
-        let result = if inverse { line.ifft()? } else { line.fft()? }
-        for k in 0..<d { out[base + k * stride] = result[k] }
+    if !last {
+      for group in 0..<(out.len() / span) {
+        for j in 0..<stride {
+          let base = group * span + j
+          let mut line: Array[Complex[F64]] = []
+          for k in 0..<d { line = line.push(out[base + k * stride]) }
+          let result = if inverse { line.ifft()? } else { line.fft()? }
+          for k in 0..<d { out[base + k * stride] = result[k] }
+        }
       }
     }
+    last = false
     stride = span
+  }
+  Ok(out)
+}
+
+// The spectrum of real numbers. The other axes only transform bins 0 through
+// floor(width / 2) of the last one. The rest are complex conjugates.
+fn transform_real(shape: Array[Int], input: Array[F64]) -> Result[Array[Complex[F64]], String] {
+  let axes = shape.len()
+  let width = shape[axes - 1]
+  let half = width / 2 + 1
+  let mut bins: Array[Complex[F64]] = []
+  for row in 0..<(input.len() / width) {
+    bins = bins.concat(input[(row * width)..<((row + 1) * width)].rfft()?)
+  }
+  let mut halved = shape
+  halved[axes - 1] = half
+  bins = transform_axes(halved, bins, true, false)?
+  let rows = if axes > 1 { shape[axes - 2] } else { 1 }
+  let planes = input.len() / (width * rows)
+  let mut out: Array[Complex[F64]] = []
+  for p in 0..<planes {
+    for i in 0..<rows {
+      let near = (p * rows + i) * half
+      let far = ((planes - p) % planes * rows + (rows - i) % rows) * half
+      for j in 0..<half { out = out.push(bins[near + j]) }
+      for j in half..<width {
+        let z = bins[far + width - j]
+        out = out.push(Complex(z.real(), 0.0 - z.imag()))
+      }
+    }
   }
   Ok(out)
 }
 
 fn forward(a: np.NDArray, rank: Int) -> Result[Spectrum, String] {
   check_shape(a.shape, rank, a.size)?
-  // as_slice borrows contiguous windows and packs other strides once.
-  let input = a.as_slice()
-  let mut data: Array[Complex[F64]] = []
-  for i in 0..<a.size { data = data.push(Complex(input[i], 0.0)) }
-  Ok(Spectrum { shape: a.shape, data: transform_axes(a.shape, data, false)? })
+  Ok(Spectrum { shape: a.shape, data: transform_real(a.shape, np.values(a))? })
+}
+
+// Native copies the packed numbers without a Complex value for each.
+fn real_parts(data: Array[Complex[F64]]) -> Array[F64] {
+  let mut out: Array[F64] = []
+  for z in data { out = out.push(z.real()) }
+  out
 }
 
 fn inverse_real(s: Spectrum, rank: Int) -> Result[np.NDArray, String] {
   check_shape(s.shape, rank, s.data.len())?
-  let data = transform_axes(s.shape, s.data, true)?
-  let mut out: Array[F64] = []
-  for z in data { out = out.push(z.real()) }
-  np.array(out, s.shape)
+  let data = transform_axes(s.shape, s.data, false, true)?
+  np.array(real_parts(data), s.shape)
 }
 
 pub fn fft2_ndarray(a: np.NDArray) -> Result[Spectrum, String] { forward(a, 2) }

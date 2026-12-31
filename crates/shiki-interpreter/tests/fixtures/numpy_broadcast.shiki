@@ -18,25 +18,14 @@ fn elements(a: np.NDArray, shape: Array[Int]) -> Result[Array[F64], String] {
   Ok(out)
 }
 
-fn scalar(u: F64, v: F64, op: Int) -> Result[F64, String] {
-  if op == 3 {
-    if !v.is_finite() {
-      return Err("non-finite element")
-    }
-    if v == 0.0 {
-      return Err("division by zero")
-    }
-    if !(u / v).is_finite() {
-      return Err("non-finite element")
-    }
-  }
-  Ok(if op == 0 { u + v } else if op == 1 { u - v } else if op == 2 { u * v } else { u / v })
+fn scalar(u: F64, v: F64, op: Int) -> F64 {
+  if op == 0 { u + v } else if op == 1 { u - v } else if op == 2 { u * v } else { u / v }
 }
 
-fn reference(xs: Array[F64], ys: Array[F64], op: Int) -> Result[Array[F64], String] {
+fn reference(xs: Array[F64], ys: Array[F64], op: Int) -> Array[F64] {
   let mut out: Array[F64] = []
-  for i in 0..<xs.len() { out = out.push(scalar(xs[i], ys[i], op)?) }
-  Ok(out)
+  for i in 0..<xs.len() { out = out.push(scalar(xs[i], ys[i], op)) }
+  out
 }
 
 fn apply(a: np.NDArray, b: np.NDArray, op: Int) -> Result[np.NDArray, String] {
@@ -60,27 +49,17 @@ fn check(a: np.NDArray, b: np.NDArray) -> Result[Int, String] {
   }
   let xs = elements(a, shape)?
   let ys = elements(b, shape)?
-  let mut good = 0
   for op in 0..<4 {
-    match (apply(a, b, op), reference(xs, ys, op)) {
-      (Ok(c), Ok(want)) => {
-        let got = np.values(c)
-        assert c.shape == shape && np.contiguous(c) && c.offset == 0
-        assert c.size == want.len() && got.len() == want.len()
-        for i in 0..<want.len() {
-          assert same(got[i], want[i])
-        }
-        good += 1
-      },
-      (Err(e), Err(want)) => {
-        assert e == want
-      },
-      _ => {
-        assert false
-      },
+    let c = apply(a, b, op)?
+    let want = reference(xs, ys, op)
+    let got = np.values(c)
+    assert c.shape == shape && np.contiguous(c) && c.offset == 0
+    assert c.size == want.len() && got.len() == want.len()
+    for i in 0..<want.len() {
+      assert same(got[i], want[i])
     }
   }
-  Ok(good)
+  Ok(4)
 }
 
 fn make(shape: Array[Int], seed: Int, special: Bool) -> Result[np.NDArray, String] {
@@ -138,19 +117,18 @@ fn large() -> Result[Unit, String] {
     for k in 0..<1639 {
       let i = k * 10 - k / 1638
       let z = zs[i]
-      assert Ok(outer[i]) == scalar(xs[i / 128], ys[i % 128], op)
-      assert Ok(equal[i]) == scalar(z, z, op) && Ok(mixed[i]) == scalar(ys[i % 128], z, op)
+      assert outer[i] == scalar(xs[i / 128], ys[i % 128], op)
+      assert equal[i] == scalar(z, z, op) && mixed[i] == scalar(ys[i % 128], z, op)
     }
   }
   assert check(make([4, 1, 5], 5, false)?, make([1, 7, 5], 6, false)?)? == 4
-  // The first error in logical order decides, on both paths.
+  // Division by zero and overflow follow IEEE 754.
   let ones = np.array([1.0, 1.0, 1.0, 1.0], [2, 2])?
   let zero = 0.0
-  let first = np.array([1.0, 0.0, 1.0 / zero, 1.0], [2, 2])?
-  assert np.divide(ones, first) == Err("division by zero")
-  assert np.divide(ones, np.transpose(first)?) == Err("non-finite element")
-  assert np.divide(np.array([1.0e308], [1])?, np.array([0.1, 0.0], [2])?) == Err("non-finite element")
-  assert np.divide(np.array([0.0], [1])?, np.array([-3.0, 2.0], [2])?).is_ok()
+  let inf = 1.0 / zero
+  assert np.values(np.divide(ones, np.array([1.0, 0.0, inf, -zero], [2, 2])?)?) == [1.0, inf, 0.0, -inf]
+  assert np.values(np.divide(np.array([1.0e308], [1])?, np.array([0.1, 0.0], [2])?)?) == [inf, inf]
+  assert np.values(np.divide(np.array([0.0], [1])?, np.array([0.0], [1])?)?)[0].is_nan()
   let mismatch: Result[np.NDArray, String] = Err("incompatible broadcast dimensions")
   let limit: Result[np.NDArray, String] = Err("array exceeds 1048576 elements")
   let tall = make([1025, 1], 1, false)?

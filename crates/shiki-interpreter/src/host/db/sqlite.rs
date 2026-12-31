@@ -3,7 +3,7 @@
 //! tables only, data statements only, transaction control by the runtime.
 //! A call outside a transaction reuses an idle connection and its prepared
 //! statements under the rules of ADR 0413.
-use super::{Cell, Driver, Kind, Limits, Param, Reply, Session, approved};
+use super::{Cell, Driver, Kind, Limits, Param, Reply, Session, approved, complete};
 use crate::host::{
     Bound, Control, Deadline, Result,
     database::{Idle, Owner, authorize, checkout, interruptible, open},
@@ -33,13 +33,18 @@ pub(in crate::host) struct Config {
     row_limit: Bound<1000, 100_000>,
     #[serde(default)]
     result_limit: Bound<{ crate::host::LIMIT }, 1_048_576>,
-    statements: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) statements: BTreeMap<String, String>,
+    /// Libraries whose statements the policy also approves (ADR 0474).
+    #[serde(default)]
+    pub(super) statements_from: Vec<String>,
     #[serde(skip)]
     idle: Idle,
 }
 
 impl Config {
     pub(super) fn resolve(&mut self, base: &Path) -> Result<()> {
+        complete(&self.statements_from)?;
         self.path = std::path::absolute(base.join(&self.path))?;
         Ok(())
     }

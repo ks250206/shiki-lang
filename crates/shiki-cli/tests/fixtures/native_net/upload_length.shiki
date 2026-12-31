@@ -1,0 +1,111 @@
+module main
+import std.bytes
+import std.http
+import std.io
+import std.web
+
+// #1128: an upload that declares its length. Arguments: an address for
+// HTTP/1.1 and one for HTTP/2. The policy has a stream_limit of 100.
+struct Target {
+  secure: Bool,
+  address: String,
+}
+
+fn sized(length: Int) -> web.StreamOptions {
+  web.StreamOptions { length: Some(length), .. }
+}
+
+async fn listen(at: Target) -> Result[HttpServer, String] effects { Async, Network } {
+  if at.secure { await web.listen_stream_tls(at.address, web.stream_options()) } else { await web.listen_stream(at.address, web.stream_options()) }
+}
+
+async fn open(at: Target) -> Result[HttpClient, String] effects { Async, Network } {
+  if at.secure { await Https.connect("localhost", at.address) } else { await Http.connect(at.address) }
+}
+
+// What the server sees of one request: its framing and its body. A reset may
+// overtake a request in HTTP/2, so the client goes on once it has arrived.
+async fn serve(server: HttpServer, arrived: Channel[Int]) -> Result[String, String] effects { Async, Network } {
+  for _ in 0..<5 {
+    if let Some(item) = await web.accept_stream(server)? {
+      (await Channel.send(arrived, 1))?
+      let framing = item.header("content-length").unwrap_or("-") + " " + item.header("transfer-encoding").unwrap_or("-")
+      match await web.read_request(item, 1000) {
+        Err(message) => return Ok(framing + " " + message),
+        Ok(req) => {
+          await web.respond_whole(item, http.text(200, "ok")?)?
+          return Ok(framing + " " + bytes.from_utf8(req.body)?)
+        }
+      }
+    }
+  }
+  Err("no request")
+}
+
+async fn send(at: Target, arrived: Channel[Int], options: web.StreamOptions, parts: Array[String], close: Bool) -> Result[Int, String] effects { Async, Network } {
+  let body = await web.start_upload(await open(at)?, "POST", "/", [], options)?
+  let _ = await Channel.recv(arrived)?
+  for part in parts {
+    (await Io.write(body, part))?
+    (await Io.flush(body))?
+  }
+  if close { (await Io.close(body))? }
+  let reply = await web.finish_upload(body)?
+  Ok(reply.status)
+}
+
+async fn exchange(at: Target, server: HttpServer, options: web.StreamOptions, parts: Array[String], close: Bool) -> Result[String, String] effects { Async, Network } {
+  let arrived = await Channel.new[Int](1)?
+  let (seen, sent) = await Task.zip(serve(server, arrived), send(at, arrived, options, parts, close))
+  Ok(match sent {
+    Ok(status) => status.to_string(),
+    Err(message) => message,
+  } + " | " + seen?)
+}
+
+async fn whole(at: Target, server: HttpServer, options: web.StreamOptions) -> Result[String, String] effects { Async, Network } {
+  let source = await Io.buffer()?
+  (await Io.write(source, "from a reader"))?
+  let arrived = await Channel.new[Int](1)?
+  let (seen, reply) = await Task.zip(serve(server, arrived), web.upload(await open(at)?, "PUT", "/", [], source, options))
+  Ok(match reply {
+    Ok(reply) => reply.status.to_string(),
+    Err(message) => message,
+  } + " | " + seen?)
+}
+
+// Refusals that send nothing.
+async fn refused(at: Target, headers: Array[(String, String)], options: web.StreamOptions) -> Result[String, String] effects { Async, Network } {
+  Ok((await web.start_upload(await open(at)?, "POST", "/", headers, options)).err().unwrap_or("accepted"))
+}
+
+async fn session(at: Target) -> Result[Unit, String] effects { Async, Console, Network } {
+  let server = await listen(at)?
+  println(await exchange(at, server, web.stream_options(), ["abcd"], false)?)
+  println(await exchange(at, server, sized(4), ["ab", "cd"], false)?)
+  println(await exchange(at, server, sized(4), ["abcd", ""], true)?)
+  println(await exchange(at, server, sized(0), [], false)?)
+  println(await exchange(at, server, sized(4), ["abc", "de"], false)?)
+  println(await exchange(at, server, sized(4), ["abc"], false)?)
+  println(await exchange(at, server, sized(4), ["abc"], true)?)
+  println(await whole(at, server, sized(13))?)
+  // Nothing waits for the first bytes here, so the reset may overtake the
+  // request, and the server never sees it.
+  println((await web.upload(await open(at)?, "PUT", "/", [], await Io.buffer()?, sized(1))).err())
+  println(await refused(at, [], sized(-1))?)
+  println(await refused(at, [], sized(101))?)
+  println(await refused(at, [], sized(9223372036854775807))?)
+  println(await refused(at, [], web.StreamOptions { limit: 3, length: Some(4), .. })?)
+  println(await refused(at, [], web.StreamOptions { limit: -1, length: Some(4), .. })?)
+  println(await refused(at, [], web.StreamOptions { limit: 21474836480, .. })?)
+  println(await refused(at, [("Content-Length", "4")], sized(4))?)
+  println((await web.send_stream(await open(at)?, http.get("/"), sized(4))).err())
+  println((await web.listen_stream("127.0.0.1:1", sized(4))).err())
+  await Http.close(server)
+}
+
+async fn main() -> Unit effects { Async, Console, Network } {
+  let args = (await Cli.args()).unwrap_or([])
+  println(await session(Target { secure: false, address: args[0] }))
+  println(await session(Target { secure: true, address: args[1] }))
+}

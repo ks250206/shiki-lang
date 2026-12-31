@@ -634,7 +634,7 @@ impl Workspace {
                         name: pin.name.clone(),
                     },
                     "git" => DriftKey::Git {
-                        url: pin.git.clone().unwrap_or_default(),
+                        url: git::repository(pin.git.as_deref().unwrap_or_default()),
                         subdir: pin.subdir.clone(),
                     },
                     _ => continue,

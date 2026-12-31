@@ -69,7 +69,8 @@ fn running_mean(xs: Array[F64], least: Int) -> Result[F64, String] {
   finite(m, "mean")
 }
 
-fn mean_and_variance(xs: Array[F64], ddof: Int) -> Result[(F64, F64), String] {
+// Mean and sum of squared deviations.
+fn mean_and_squares(xs: Array[F64], ddof: Int) -> Result[(F64, F64), String] {
   if ddof < 0 {
     return Err("ddof must not be negative")
   }
@@ -93,6 +94,29 @@ fn mean_and_variance(xs: Array[F64], ddof: Int) -> Result[(F64, F64), String] {
   if !ok {
     return Err("non-finite sample")
   }
+  let n = xs.len().to_f64()
+  if m2.is_finite() && m * m > SHIFTED * (m2 / n) {
+    // The rounding error of the running mean is not small next to the spread.
+    // Differences from the final mean are exact or nearly so. `rest` removes
+    // the error of that mean.
+    let mut squares = 0.0
+    let mut rest = 0.0
+    for i in 0..<xs.len() {
+      let d = xs[i] - m
+      squares += d * d
+      rest += d
+    }
+    m2 = squares - rest * rest / n
+  }
+  Ok((m, m2))
+}
+
+// Squared ratio of mean to standard deviation from which the deviations are
+// taken again. Below it the running form loses three digits at most.
+const SHIFTED: F64 = 1.0e6
+
+fn mean_and_variance(xs: Array[F64], ddof: Int) -> Result[(F64, F64), String] {
+  let (m, m2) = mean_and_squares(xs, ddof)?
   let v = finite(m2 / (xs.len() - ddof).to_f64(), "variance")?
   Ok((finite(m, "mean")?, v))
 }
@@ -107,7 +131,22 @@ pub fn variance(xs: Array[F64], ddof: Int) -> Result[F64, String] {
 }
 
 pub fn std(xs: Array[F64], ddof: Int) -> Result[F64, String] {
-  Ok(variance(xs, ddof)?.sqrt())
+  let (_, m2) = mean_and_squares(xs, ddof)?
+  let freedom = (xs.len() - ddof).to_f64()
+  if m2.is_finite() && m2 > 1.0e-280 {
+    return Ok((m2 / freedom).sqrt())
+  }
+  // The squares left the range of F64, or every sample is equal. Scale by
+  // 2^600 or 2^-600, which is exact.
+  let small = m2.is_finite()
+  let mut largest = 0.0
+  for x in xs { largest = largest.max(x.abs()) }
+  if small && largest > 1.0e-100 {
+    return Ok((m2 / freedom).sqrt())
+  }
+  let scale = if small { 4.149515568880993e180 } else { 2.409919865102884e-181 }
+  let (_, scaled) = mean_and_squares(xs.iter().map(fn(x: F64) { x * scale }).collect(), ddof)?
+  finite((scaled / freedom).sqrt() / scale, "standard deviation")
 }
 
 // Standard error of the mean with ddof = 1.
@@ -291,16 +330,8 @@ pub fn gamma_inc(a: F64, x: F64) -> Result[F64, String] {
 
 // Standard normal cumulative distribution Φ(z).
 pub fn normal_cdf(z: F64) -> Result[F64, String] {
-  let x = finite(z, "argument")?
-  if x > 40.0 {
-    return Ok(1.0)
-  }
-  if x < -40.0 {
-    return Ok(0.0)
-  }
-  // Φ(z) = P(1/2, z²/2)/2 + 1/2 for z ≥ 0, and symmetric below zero.
-  let half = 0.5 * gamma_inc(0.5, 0.5 * x * x)?
-  Ok(if x >= 0.0 { 0.5 + half } else { 0.5 - half })
+  // Below zero this is the upper tail itself, not 1/2 minus the lower part.
+  Ok(normal_cdf_sf(z)?.0)
 }
 
 // Two-sided tail probability P(|T| >= |t|) of Student's t with dof degrees.
@@ -324,8 +355,8 @@ fn test(statistic: F64, dof: F64) -> Result[Test, String] {
 
 // One-sample t-test of the mean against mu.
 pub fn ttest_1samp(xs: Array[F64], mu: F64) -> Result[Test, String] {
-  let (m, v) = mean_and_variance(xs, 1)?
-  let s = v.sqrt() / xs.len().to_f64().sqrt()
+  let s = sem(xs)?
+  let m = mean(xs)?
   if s == 0.0 {
     return Err("zero variance")
   }

@@ -835,7 +835,7 @@ const adPlain = {
 const AD_PICKS = new Set(["min", "max", "clamp"]);
 const AD_STEPS = new Set(["floor", "ceil", "round", "trunc", "signum"]);
 // Methods that read a tracked F64 without differentiating or detaching it.
-const AD_QUERIES = new Set(["is_nan", "is_infinite", "is_finite", "total_cmp"]);
+const AD_QUERIES = new Set(["is_nan", "is_infinite", "is_finite", "total_cmp", "cmp"]);
 const AD_ARRAYS = new Set(["fft", "ifft", "rfft", "window"]);
 function adBulk(v, op, args, span) {
   const [a, b, c, d] = args;

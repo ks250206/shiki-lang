@@ -137,9 +137,34 @@ Ok(())
 `tick` は 0.5 秒おきに 1 件ずつ表示されます。`curl -N http://127.0.0.1:8080/ticks` でも確認できます。
 
 - `web.upload` は `Reader` の内容を要求の本文として送ります。自分で書き込む場合は `web.start_upload` で書き込み先を受け取り、`web.finish_upload` で本文を終えて応答を待ちます。GET と HEAD では使えず、送信前に `Err` になります。
+- サイズが分かっているときは `length` で宣言できます（[送る本文のサイズを宣言する](#送る本文のサイズを宣言する)）。宣言がないと受け付けないサーバーもあります。
 - `web.start_upload` で送る場合、応答を読めるのは `web.finish_upload` が戻った後です。大きな本文を双方向に同時に流す用途には使えません。サーバーが要求を読みながら大きな応答を返すと、両方の受信バッファー（フロー制御のウィンドウ）が埋まって止まり、`idle_timeout_ms` の経過後に失敗します。
 - 1 回だけ接続する場合は `web.request_stream(address, req, options)` または `web.https_stream(name, address, req, options)` を使います。
 - HTTP/1.1 の接続は、本文を最後まで読むと次の要求に使えます。途中で `Io.close` するか本文を手放すと、接続も閉じます。HTTP/2 ではそのストリームだけが終わり、接続は使い続けられます。
+
+## 送る本文のサイズを宣言する
+
+HTTP/1.1 では、本文を合計サイズのないチャンクに分けて送ります。署名付き URL を使うオブジェクトストレージなどは、これを断り `content-length` を求めることがあります。そのときは `length` にバイト数を渡します。
+
+```shiki title="put.shiki"
+import std.web
+
+async fn put(client: HttpClient, path: String, file: String) -> Result[Int, String] effects { Async, FileSystem, Network } {
+  let source = await Fs.open_reader(file)?
+  let size = (await Fs.metadata(file)?).size
+  let options = web.StreamOptions { length: Some(size), .. }
+  let sent = await web.upload(client, "PUT", path, [], source, options)?
+  await web.abort_stream(sent.body)?
+  Ok(sent.status)
+}
+```
+
+- HTTP/1.1 では `content-length` を送り、`transfer-encoding` は付けません。本文は従来どおり少しずつ読みながら送ります。
+- 宣言より多く書くと `Err("HTTP stream exceeds N bytes")` になり、その分は送りません。足りないまま終えると `Err("HTTP upload ended after K of N bytes")` です。どちらも要求を中断するので、サーバーが完全な本文と取り違えることはありません。
+- 負の値や、`limit` または `stream_limit` を超える値は、送信前に `Err` になります。
+- `length` を使えるのは `web.start_upload` と `web.upload` です。ほかの関数に渡すと `Err` になります。`content-length` ヘッダーを自分で付けることはできません。
+
+WASI 0.2 でも使えます。本文が足りないときの誤りは `HTTP stream interrupted` です。
 
 ## サーバー送信イベント
 
@@ -180,7 +205,7 @@ fn main() -> Result[Unit, String] effects { Console } {
 | `idle_timeout_ms` | 30000 | 600000 | 次のデータが届くまで、または相手が受け取るまでの時間 |
 | `timeout_ms` | 10000 | 600000 | 接続と、応答のヘッダーが届くまでの時間。本文を送る場合は、送り終えてから数える |
 
-`web.StreamOptions { limit: 1048576, idle_ms: 5000 }` を渡すと、その本文だけ上限を小さくできます。`0` はポリシーの値です。ポリシーより大きい値は `Err` になります。
+`web.StreamOptions { limit: 1048576, idle_ms: 5000, .. }` を渡すと、その本文だけ上限を小さくできます。`0` はポリシーの値です。ポリシーより大きい値は `Err` になります。
 
 本文全体にかかる時間は制限しません。`idle_timeout_ms` 以内に何かが届き続ければ、長い応答も受け取れます。受信側の読み取りが遅いと、送信側の `Io.write` は待たされます。先読みしてメモリにためることはありません。
 
@@ -200,4 +225,4 @@ fn main() -> Result[Unit, String] effects { Console } {
 
 応答を始める前にハンドラーが `Err` を返した場合は、本文が空の 500 を返します。`Task.timeout` などで読み書きを取り消すと、その本文は閉じます。送信中の本文をすぐに中断するには `web.abort_stream(body)` を使います。
 
-HTTP/3 と WASI 0.2 の成果物では使えません。設計の理由は [ADR 0383](https://github.com/ks250206/shiki-lang/blob/main/specification/0383-http-streaming-and-sse.md) にあります。
+HTTP/3 では使えません。WASI 0.2 ではクライアントと HTTP ハンドラーで使えますが、プログラム自身の待ち受けはできません。設計の理由は [ADR 0383](https://github.com/ks250206/shiki-lang/blob/main/specification/0383-http-streaming-and-sse.md) にあります。

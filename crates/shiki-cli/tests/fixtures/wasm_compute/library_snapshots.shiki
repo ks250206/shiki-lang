@@ -1,0 +1,104 @@
+// #1122: the library types that take themselves apart for an edit keep every
+// earlier value, and give what a copy per edit gave.
+import std.collections
+import std.geometry
+import std.graph
+
+fn rings() effects { Console } {
+  let mut r = collections.ring_buffer[String](3).unwrap()
+  let mut old = [r]
+  for i in 0..<7 {
+    r = r.push("v" + i.to_string())
+    old = old.push(r)
+  }
+  println(old.iter().map(fn(x: collections.RingBuffer[String]) { (x.len(), x.is_full(), x.to_array()) }).collect())
+  let mut left = Some(("start", r))
+  while let Some((v, rest)) = left {
+    println((v, rest.to_array(), rest.capacity(), rest.push("n").to_array()))
+    left = rest.pop_front()
+  }
+  println((r.to_array(), r.len()))
+  println(collections.ring_buffer[Int](0).is_err())
+}
+
+fn prefixes() effects { Console } {
+  let words = ["car", "card", "care", "cat", "", "ca", "dog", "do", "雪", "雪月", "雪月花", "雪花", "card", "", "ca", "z", "caret", "a"]
+  let mut p = collections.prefix_set()
+  let mut old = [p]
+  for w in words {
+    let before = p
+    p = p.insert(w)
+    // A repeated word changes nothing, and never the value it started from.
+    println((w, p.len(), before.len(), before.contains(w), p.contains(w), p == before))
+    old = old.push(p)
+  }
+  for q in old { println((q.len(), q.with_prefix(""))) }
+  println((p.with_prefix("car"), p.with_prefix("雪月"), p.has_prefix("cards"), p.contains("c"), p.has_prefix("c")))
+  // Two edits of one value do not see each other.
+  let left = p.insert("cards")
+  let right = p.insert("carp")
+  println((left.with_prefix("car"), right.with_prefix("car"), p.with_prefix("car")))
+  let back = words.iter().fold(collections.prefix_set(), fn(s: collections.PrefixSet, i: String) { s.insert(i) })
+  println((back == p, left == right, left.insert("carp") == right.insert("cards")))
+  let mut many = collections.prefix_set()
+  for i in 0..<300 { many = many.insert((i * 7919 % 1009).to_string()) }
+  println((many.len(), many.with_prefix("10"), many.with_prefix("").len()))
+}
+
+fn graphs() effects { Console } {
+  for g0 in [graph.directed(4).unwrap(), graph.undirected(4).unwrap()] {
+    let g1 = graph.add_edge(g0, 0, 1, 1.5).unwrap()
+    let g2 = graph.add_edge(g1, 0, 2, 2.5).unwrap()
+    let other = graph.add_edge(g1, 0, 3, -1.0).unwrap()
+    let loop_ = graph.add_edge(g2, 2, 2, 0.5).unwrap()
+    for g in [g0, g1, g2, other, loop_] {
+      println((graph.is_directed(g), (0..<4).map(fn(i: Int) { graph.neighbors(g, i).unwrap() }).collect()))
+    }
+    println((graph.add_edge(g2, 0, 4, 1.0).map(graph.node_count), graph.add_edge(g2, -1, 0, 1.0).map(graph.node_count), graph.add_edge(g2, 9, 0, F64.INFINITY).map(graph.node_count)))
+  }
+}
+
+fn grids() effects { Console } {
+  let mut points: Array[geometry.Vec3] = []
+  for i in 0..<400 { points = points.push(geometry.vec3((i * 37 % 100).to_f64() / 10.0 - 5.0, (i * 53 % 97).to_f64() / 10.0 - 5.0, (i * 71 % 89).to_f64() / 10.0 - 4.0)) }
+  // On cell borders, on both sides of zero, and twice in one place.
+  for p in [geometry.vec3(0.0, 0.0, 0.0), geometry.vec3(-0.0, -1.0, 1.0), geometry.vec3(-1.0, 0.0, 0.0), geometry.vec3(0.0, 0.0, 0.0)] { points = points.push(p) }
+  for size in [0.5, 1.0, 3.0] {
+    let g = geometry.spatial_grid3d(points, size).unwrap()
+    println(g.len())
+    for (q, radius) in [(points[0], 1.0), (points[400], 1.0), (geometry.vec3(-1.0, -1.0, -1.0), 1.5), (geometry.vec3(90.0, 0.0, 0.0), 2.0), (points[7], 0.0)] {
+      let found = g.neighbors_within(q, radius).unwrap()
+      let r2 = radius * radius
+      let scan = (0..<points.len()).filter(fn(i: Int) { points[i].sub(q).norm_sq() <= r2 }).collect()
+      println((found, found == scan))
+    }
+    println((g.neighbors_within(points[0], -1.0), g.neighbors_within(points[0], 100.0)))
+  }
+  // Cells whose keys agree in the bits that are kept, next to a real neighbor.
+  let apart = 2097152.0
+  let aliased = geometry.spatial_grid3d([geometry.vec3(0.5, 0.5, 0.5), geometry.vec3(apart + 0.5, 0.5, 0.5), geometry.vec3(0.5, -apart + 0.5, 0.5), geometry.vec3(0.5, 0.5, apart + 0.5), geometry.vec3(-0.5, 0.5, 0.5)], 1.0).unwrap()
+  let near = (aliased.neighbors_within(geometry.vec3(0.5, 0.5, 0.5), 1.0), aliased.neighbors_within(geometry.vec3(apart, 0.0, 0.0), 16.0), aliased.neighbors_within(geometry.vec3(-1.0, 0.0, 0.0), 2.0))
+  assert near == (Ok([0, 4]), Ok([1]), Ok([0, 4]))
+  println(near)
+  // The same where the square of the radius overflows, is zero, or keeps only a
+  // few bits. The points: the center, an aliased cell, on the sphere, and in the
+  // corner of the box outside the sphere.
+  for size in [1.0e160, 1.0e-170, 3.0e-162, 1.0e-155, 1.0] {
+    let o = geometry.vec3(0.0, 0.0, 0.0)
+    let g = geometry.spatial_grid3d([o, geometry.vec3(apart * size, 0.0, 0.0), geometry.vec3(0.0, -apart * size, 0.0), geometry.vec3(0.0, size, 0.0), geometry.vec3(0.8 * size, 0.8 * size, 0.0), geometry.vec3(-0.5 * size, 0.5 * size, 0.5 * size), o], size).unwrap()
+    // The answer does not depend on the scale. Every target shares this code, so
+    // state it here instead of comparing the targets alone.
+    let found = [g.neighbors_within(o, size), g.neighbors_within(o, 0.0), g.neighbors_within(geometry.vec3(0.0, size, 0.0), 0.0), g.neighbors_within(geometry.vec3(apart * size, 0.0, 0.0), size)]
+    assert found == [Ok([0, 3, 5, 6]), Ok([0, 6]), Ok([3]), Ok([1])]
+    println(found)
+  }
+  let far = geometry.spatial_grid3d([geometry.vec3(1.0e300, 0.0, 0.0)], 1.0)
+  println((far.is_err(), geometry.spatial_grid3d([], 1.0).unwrap().neighbors_within(points[0], 1.0)))
+}
+
+fn main() effects { Console } {
+  rings()
+  prefixes()
+  graphs()
+  grids()
+}

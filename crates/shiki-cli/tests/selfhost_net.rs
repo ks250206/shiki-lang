@@ -559,6 +559,142 @@ fn http_stream_rules_match_the_interpreter() {
     }
 }
 
+/// ADR 0472. A policy grants HTTPS by hostname, without the address, and only
+/// the granted name and port. `localhost` is internal, so `network` grants its
+/// address; the `tls` entries stand for the private CA of the test.
+#[test]
+fn https_hosts_match_the_interpreter() {
+    let (at, closed, wrong) = (address(), address(), address());
+    let port = |at: &str| at.rsplit_once(':').unwrap().1.to_owned();
+    let host = |at: &str| format!("localhost:{}", port(at));
+    let mut policy = json!({
+        "clock": true, "https_hosts": [host(&at), host(&wrong)],
+        "network": [at, wrong], "listen": [at, wrong], "timeout_ms": 4000,
+    });
+    let case = Case::new(fixture!("https_hosts"), &policy);
+    certificate(&case, &mut policy, &at, &["localhost"]);
+    // The program trusts the issuer of this one too, but its name is another.
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["other.test".into()]).unwrap();
+    fs::write(case.path("other.der"), cert.der()).unwrap();
+    fs::write(case.path("other-key.der"), signing_key.serialize_der()).unwrap();
+    for (field, entry) in [
+        (
+            "tls",
+            json!({"address": wrong, "name": "localhost", "ca_der": cert.der().as_ref()}),
+        ),
+        (
+            "tls_listen",
+            json!({"address": wrong, "certificate": "other.der", "key": "other-key.der"}),
+        ),
+    ] {
+        policy[field].as_array_mut().unwrap().push(entry);
+    }
+    let save = |policy: &Value| {
+        fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+    };
+    save(&policy);
+    let args = [&*at, &host(&at), &host(&closed), &host(&wrong), &wrong];
+    let out = case.compare(&args, || {});
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 23, "{out}");
+    assert_eq!(
+        lines[..14],
+        [
+            "Ok(\"GET /get 0\")",
+            "200 POST /post 2",
+            "200 GET /x 0",
+            "HTTP/2",
+            "200 GET /1 0",
+            "200 GET /2 0",
+            "PUT /up 8",
+            "GET /down 0",
+            "200 GET /plain 0",
+            "200 GET /end 0",
+            // No grant for the next hop, by name or by address.
+            "permission denied: Dns.resolve",
+            "refusing HTTPS to HTTP downgrade redirect",
+            "Ok(())",
+            // Another port of the same name.
+            "permission denied: Http.request",
+        ],
+        "{out}"
+    );
+    assert_eq!(lines[14], "permission denied: Http.request", "{out}");
+    for malformed in [15, 16, 18, 19] {
+        assert_eq!(
+            lines[malformed], "expected an HTTPS hostname[:port]",
+            "{out}"
+        );
+    }
+    // Another spelling of the scheme, and a socket, are numeric addresses.
+    assert_eq!(lines[17], "invalid socket address syntax", "{out}");
+    assert_eq!(
+        lines[21], "Some(\"invalid socket address syntax\")",
+        "{out}"
+    );
+    assert!(
+        lines[20].contains("not valid for name \"localhost\""),
+        "{out}"
+    );
+
+    // Without `network` the name leads only to internal addresses, and
+    // without the private CA nobody vouches for the server.
+    for (field, message) in [
+        (
+            "network",
+            "'localhost' has no public address; grant an internal one with network",
+        ),
+        ("tls", "certificate"),
+    ] {
+        let mut policy = policy.clone();
+        policy[field] = json!([]);
+        save(&policy);
+        let out = case.compare(&args, || {});
+        assert!(
+            out.starts_with("Err(\"") && out.contains(message),
+            "{field}: {out}"
+        );
+    }
+}
+
+/// #1128. An upload with a declared length has no chunks, and a body that does
+/// not match its length never reaches the server as a complete one.
+#[test]
+fn declared_upload_lengths_match_the_interpreter() {
+    let (plain, secure) = (address(), address());
+    let both = json!([plain, secure]);
+    let mut policy = json!({"network": both, "listen": both, "stream_limit": 100});
+    let case = Case::new(fixture!("upload_length"), &policy);
+    certificate(&case, &mut policy, &secure, &["localhost"]);
+    fs::write(case.path("policy.json"), policy.to_string()).unwrap();
+    let out = case.compare(&[&plain, &secure], || {});
+    let expected = |unsized_body: &str| {
+        format!(
+            "200 | {unsized_body} abcd\n\
+             200 | 4 - abcd\n\
+             200 | 4 - abcd\n\
+             200 | 0 - \n\
+             HTTP stream exceeds 4 bytes | 4 - HTTP stream interrupted\n\
+             HTTP upload ended after 3 of 4 bytes | 4 - HTTP stream interrupted\n\
+             HTTP upload ended after 3 of 4 bytes | 4 - HTTP stream interrupted\n\
+             200 | 13 - from a reader\n\
+             Some(\"HTTP upload ended after 0 of 1 bytes\")\n\
+             expected an HTTP upload length of 0 or more\n\
+             HTTP stream exceeds 100 bytes\n\
+             HTTP stream exceeds 100 bytes\n\
+             HTTP stream exceeds 3 bytes\n\
+             expected an HTTP stream limit of 0..100\n\
+             expected an HTTP stream limit of 0..100\n\
+             reserved HTTP header\n\
+             Some(\"StreamOptions.length applies to uploads only\")\n\
+             Some(\"StreamOptions.length applies to uploads only\")\n\
+             Ok(())\n"
+        )
+    };
+    assert_eq!(out, expected("- chunked") + &expected("- -"));
+}
+
 #[test]
 fn server_sent_events_match_the_interpreter() {
     let case = Case::new(fixture!("server_events"), &json!({}));

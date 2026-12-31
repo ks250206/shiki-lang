@@ -464,13 +464,13 @@ fn json_format_stderr_is_not_corrupted_by_manifest_warnings() {
         String::from_utf8_lossy(&ok_check.stderr)
     );
 
-    // `shiki test --format json` stderr must be a single valid JSON object.
+    // `shiki test --format json` stdout must be a single valid JSON object.
     let test_json = shiki(&app, &["test", "--format", "json"]);
     assert!(test_json.status.success());
-    let summary: Value = serde_json::from_slice(&test_json.stderr).unwrap_or_else(|e| {
+    let summary: Value = serde_json::from_slice(&test_json.stdout).unwrap_or_else(|e| {
         panic!(
-            "test --format json stderr corrupted: {e}\n{}",
-            String::from_utf8_lossy(&test_json.stderr)
+            "test --format json stdout corrupted: {e}\n{}",
+            String::from_utf8_lossy(&test_json.stdout)
         )
     });
     assert_eq!(summary["passed"], 1);

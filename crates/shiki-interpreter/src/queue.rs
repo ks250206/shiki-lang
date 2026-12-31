@@ -311,7 +311,7 @@ impl Queue {
         InOrder::new(&self.heap)
     }
 
-    fn get(&self, mut i: usize) -> Option<V> {
+    pub(crate) fn get(&self, mut i: usize) -> Option<V> {
         if self.is_heap() {
             return self.priority_order().nth(i);
         }

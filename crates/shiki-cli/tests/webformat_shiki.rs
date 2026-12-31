@@ -175,7 +175,7 @@ fn proofs_skip_the_modules_of_builtin_namespaces() {
     ] {
         let out = shiki(dir.path(), source, args);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("@::twice"), "{args:?}: {out:?}");
+        assert!(stdout.contains("twice"), "{args:?}: {out:?}");
         assert!(!stdout.contains("std::"), "{args:?}: {stdout}");
     }
 }

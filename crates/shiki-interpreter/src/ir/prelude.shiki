@@ -580,13 +580,12 @@ pub fn string_substring(s: String, start: Int, end: Int) -> Option[String] {
 }
 
 pub fn string_repeat(s: String, n: Int) -> WgOr[String] {
-  if n < 0 || s.byte_len() * n > 1048576 {
-    WgFail("SHK-R007 invalid string count or output exceeds 1 MiB")
-  } else {
-    let mut out = ""
-    for _ in 0..<n { out = out + s }
-    WgOk(out)
+  if n < 0 || n > 1048576 || s.byte_len() * n > 1048576 {
+    return WgFail("SHK-R007 invalid string count or output exceeds 1 MiB")
   }
+  let mut out = ""
+  for _ in 0..<n { out += s }
+  WgOk(out)
 }
 
 pub fn string_reverse(s: String) -> String {

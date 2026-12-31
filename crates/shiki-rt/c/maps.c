@@ -8,8 +8,10 @@ static uint64_t mix_word(uint64_t x) {
 }
 
 // Bound recursion and work even for deep or heavily shared keys. A hash
-// collision always falls back to full iterative value_compare.
-static uint64_t key_hash(Slot v, size_t *budget) {
+// collision always falls back to full iterative value_compare. With
+// `nested`, stop at a Map, Set or heap and report it there: its fields have
+// no order before hash_structural_key prepares one.
+static uint64_t key_hash(Slot v, size_t *budget, int *nested) {
   if (!*budget) return 0;
   --*budget;
   if (v.kind == TEXT || v.kind == OCTETS) {
@@ -39,36 +41,49 @@ static uint64_t key_hash(Slot v, size_t *budget) {
     if (isnan(x)) return UINT64_C(0x7ff8000000000000);
   }
   if (v.kind == NICHE_OPT)
-    return v.inner ? mix_word(1 + key_hash(project(v, 0), budget)) : 0;
+    return v.inner ? mix_word(1 + key_hash(project(v, 0), budget, nested)) : 0;
   uint64_t h = v.kind == TENSOR ? 0 : (uint64_t)v.word;
   if (is_niche(v.kind))
-    h ^= mix_word(key_hash(project(v, 0), budget));
+    h ^= mix_word(key_hash(project(v, 0), budget, nested));
   // A Some captured outside AD can be INLINE while the same key on
   // the tape is boxed. Hash the same tag, arity and projected child,
   // including when the traversal budget ends before that child.
   if (v.kind == ARRAY || v.kind == BYTE_ARRAY || v.kind == RECORD ||
       v.kind == VARIANT || v.kind == INLINE || v.kind == TENSOR) {
-    size_t n = v.kind == INLINE ? 1 : logical_len(v);
+    if (nested && tree_width(v)) {
+      *nested = 1;
+      *budget = 0;
+      return 0;
+    }
+    // Fields of a plain record or variant need no logical view.
+    int plain = v.kind == INLINE || ((v.kind == RECORD || v.kind == VARIANT) &&
+                                     (nested || !tree_width(v)) && !is_deque(v));
+    size_t n = v.kind == INLINE ? 1 : plain ? v.u.len : logical_len(v);
     h ^= mix_word(n);
     // The order of a nested collection was prepared when the key was
     // checked, independently of insertion order and physical storage.
-    for (size_t i = 0; i < n && *budget; ++i) {
-      Slot child = v.kind == INLINE ? project(v, 0) : logical_field(v, i);
-      h = mix_word(h ^ key_hash(child, budget));
-    }
+    for (size_t i = 0; i < n && *budget; ++i)
+      h = mix_word(h ^ key_hash(plain ? project(v, i) : logical_field(v, i), budget, nested));
   }
   return mix_word(h);
 }
 static int hash_structural_key(Counts *counts, Slot key, uint64_t *hash) {
+  enum { HASH_BUDGET = 64 };
+  size_t budget = HASH_BUDGET;
+  int nested = 0;
+  *hash = key_hash(key, &budget, &nested);
   // Prepare all nested collection indices iteratively before the key
   // can participate in sorting. Comparing stored keys cannot recurse
-  // into another sort, even for very deeply nested Map keys.
-  if (key.owner && key.kind != TEXT && key.kind != OCTETS) {
+  // into another sort, even for very deeply nested Map keys. A key whose
+  // whole value was hashed without meeting a collection has none to prepare.
+  if (!budget && key.owner && key.kind != TEXT && key.kind != OCTETS) {
     int64_t ignored;
     if (!value_compare(counts, key, key, 1, &ignored)) return 0;
+    if (nested) {
+      budget = HASH_BUDGET;
+      *hash = key_hash(key, &budget, NULL);
+    }
   }
-  size_t budget = 64;
-  *hash = key_hash(key, &budget);
   if (!*hash) *hash = 1;
   return 1;
 }

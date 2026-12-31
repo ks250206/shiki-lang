@@ -22,10 +22,17 @@ pub(crate) fn matmul(a: &[f64], b: &[f64], dims: [usize; 3]) -> Vec<f64> {
     if m == 0 || k == 0 || n == 0 {
         return out;
     }
+    // A block of 256 x 64 entries of `b` stays in L2. Every cell still sums its
+    // products in order of `t` (ADR 0473).
     const JB: usize = 64;
-    for j0 in (0..n).step_by(JB) {
+    const TB: usize = 256;
+    let blocks = (0..n)
+        .step_by(JB)
+        .flat_map(|j0| (0..k).step_by(TB).map(move |t0| (j0, t0)));
+    for (j0, t0) in blocks {
         let j1 = (j0 + JB).min(n);
         let jlen = j1 - j0;
+        let t1 = (t0 + TB).min(k);
         let mut i = 0;
         while i + 4 <= m {
             let (a0, rest) = a[i * k..(i + 4) * k].split_at(k);
@@ -38,7 +45,7 @@ pub(crate) fn matmul(a: &[f64], b: &[f64], dims: [usize; 3]) -> Vec<f64> {
             let c1 = &mut o1[j0..j1];
             let c2 = &mut o2[j0..j1];
             let c3 = &mut o3[j0..j1];
-            for t in 0..k {
+            for t in t0..t1 {
                 let bt = &b[t * n + j0..t * n + j1];
                 let x0 = a0[t];
                 let x1 = a1[t];
@@ -57,7 +64,7 @@ pub(crate) fn matmul(a: &[f64], b: &[f64], dims: [usize; 3]) -> Vec<f64> {
         while i < m {
             let ai = &a[i * k..(i + 1) * k];
             let ci = &mut out[i * n + j0..i * n + j1];
-            for t in 0..k {
+            for t in t0..t1 {
                 let x = ai[t];
                 let bt = &b[t * n + j0..t * n + j1];
                 for j in 0..jlen {

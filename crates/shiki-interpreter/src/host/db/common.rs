@@ -122,6 +122,16 @@ pub(super) trait Session: Send {
     fn finish(&mut self, ctrl: &Control, commit: bool) -> Result<()>;
 }
 
+/// A program reads no packages, so it takes only a policy that contains every
+/// statement it approves (ADR 0474). `Policy::parse_with` adds the statements
+/// of the libraries and clears the list before this check.
+pub(super) fn complete(statements_from: &[String]) -> Result<()> {
+    if statements_from.is_empty() {
+        return Ok(());
+    }
+    Err("the database policy names libraries in statements_from; write the complete policy with 'shiki policy bundle' and use that file".into())
+}
+
 /// Statements the runtime itself issues are never accepted from a policy,
 /// and a policy statement must start with a data-manipulation keyword. The
 /// SQLite authorizer and PostgreSQL's single-statement extended protocol

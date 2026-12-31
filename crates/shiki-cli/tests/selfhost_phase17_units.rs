@@ -559,7 +559,7 @@ fn main() {}
             .output()
             .unwrap(),
     );
-    let report: Value = serde_json::from_slice(&test_out.stderr).unwrap();
+    let report: Value = serde_json::from_slice(&test_out.stdout).unwrap();
     assert_eq!(report["passed"], 1, "{report}");
 
     // 3. shiki module-info

@@ -16,7 +16,7 @@ description: Built-in effects, mockable host handlers, and policy.json permissio
 | `Random` | `Random.bytes`, `Uuid.v4` | `"random": true` *(denied without it)* |
 | `FileSystem` | `Fs.*`, `Io.*` (files) | [`"files": { "root": "data", "allow": ["read", "create", "modify"], "temp": "tmp" }`](../../guide/files/) *(or legacy `read_root`, `create_root`, `modify_root`)* |
 | `Environment` | `Env.get`, `Env.list`, `Sys.*` | `"environment": ["VAR_NAME"]`, `"system": ["platform"]` |
-| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Udp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | [`"network": ["127.0.0.1:8080"]`](../http/), `"listen": ["127.0.0.1:8080"]`, `"http_clients": [{ "address": "127.0.0.1:8080", "allow": ["127.0.0.1/32"] }]`, `"tcp_listen"`, `"tls"`, `"tls_listen"`, `"dns": ["example.com"]`, `"udp"`, `"http3"`, `"smtp"` |
+| `Network` | `Http.*`, `Https.*`, `Http2.*`, `Http3.*`, `Tcp.*`, `Udp.*`, `Dns.*`, `WebSocket.*`, `Smtp.*` | [`"network": ["127.0.0.1:8080"]`](../http/), `"listen": ["127.0.0.1:8080"]`, `"http_clients": [{ "address": "127.0.0.1:8080", "allow": ["127.0.0.1/32"] }]`, `"tcp_listen"`, `"tls"`, `"tls_listen"`, `"dns": ["example.com"]`, [`"https_hosts": ["api.example.com"]`](../http/#https-by-hostname), `"udp"`, `"http3"`, `"smtp"` |
 | `Database` | `Sql.*`, `Db.*`, `EventStore.*` | `"databases": { "app": { "driver": "sqlite", "path": "app.sqlite3", "statements": { "list": "SELECT 1" } } }`, `"sqlite": true`, `"database"`, `"event_store": "events.sqlite3"` |
 | `Process` | `Process.*`, `std.process`, `Signal.*` | `"processes": [["/bin/echo", "hi"]]`, `"spawns": [{ "argv": ["/bin/echo", "hi"] }]`, [`"starts"`](../../guide/process/), `"signals": ["interrupt"]` |
 | `Serial` | `Serial.*` | `"serial_ports": ["/dev/ttyUSB0"]` |
@@ -62,6 +62,26 @@ Every unknown field is rejected with `SHK-I005`. Relative paths are resolved fro
 }
 ```
 
+### SQL from libraries
+
+A library can ship its SQL in `[statements]` of its `shiki.toml`. Name the dependency in `statements_from` to approve that SQL without copying it:
+
+```json title="policy.json"
+{
+  "databases": {
+    "app": {
+      "driver": "sqlite",
+      "path": "app.sqlite3",
+      "statements_from": ["tehai"]
+    }
+  }
+}
+```
+
+Only direct dependencies can be named, only the content pinned by `shiki.lock` is used, and a statement name that appears twice is an error. A dependency that is not named gets no approval. Native programs do not read packages, so give them the output of `shiki policy bundle --policy policy.json -o policy.bundle.json`.
+
+`shiki check --policy` checks the `Db.*` calls that `main` can reach, or every call of a package without `main`.
+
 ## Inspecting and Checking Policies Before Execution
 
 Use `shiki policy explain` and `shiki policy check` to inspect required capabilities statically (without executing the program) and validate a `policy.json` against target-specific runtime rules before running:
@@ -69,10 +89,10 @@ Use `shiki policy explain` and `shiki policy check` to inspect required capabili
 ```sh
 shiki policy explain src/main.shiki --json
 shiki policy check src/main.shiki --policy policy.json --target native
-shiki policy check src/main.shiki --policy policy.json --target wasi
+shiki policy check src/main.shiki --policy policy.json --target wasm
 ```
 
-Operations with dynamically computed targets (such as non-literal paths, hosts, environment variable names, or SQL statements) are explicitly reported as `unknown` under Shiki's fail-closed model rather than guessed. Handler discharging is conservative and intraprocedural (eager argument expressions and separate helper functions inside `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` are still reported). With `--json`, reports go to `stdout` while usage/analysis errors go to `stderr`. See [CLI Commands & Diagnostics Reference](../cli/#policy-diagnostics-shiki-policy-explain--shiki-policy-check) for full options.
+Operations with dynamically computed targets (such as non-literal paths, hosts, environment variable names, or SQL statements) are explicitly reported as `unknown` under Shiki's fail-closed model rather than guessed. Handler discharging is conservative and intraprocedural (eager argument expressions and separate helper functions inside `Clock.handle(tick(), ...)` / `Db.handle(txn(), cb)` are still reported). With `--json`, reports go to `stdout` while usage/analysis errors go to `stderr`. See [CLI Commands & Diagnostics Reference](../cli/#policy-diagnostics-shiki-policy-explain--shiki-policy-check--shiki-policy-bundle) for full options.
 
 ## Testing with Deterministic Handlers
 

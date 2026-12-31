@@ -530,7 +530,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 642536
+      "binary_bytes": 650904
      }
     },
     "native/direct_calls/options": {
@@ -782,7 +782,7 @@
       "copy_bytes": 77819,
       "cow_bytes": 47,
       "frame_init_bytes": 8276448,
-      "binary_bytes": 729608
+      "binary_bytes": 737976
      }
     },
     "regression/containers": {

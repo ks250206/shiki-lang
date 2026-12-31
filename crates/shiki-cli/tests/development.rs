@@ -389,14 +389,15 @@ fn debug_stops_before_evaluation_and_exposes_the_current_scope() {
             .unwrap()
             .ends_with("error[SHK-D002]: line 999 is past the end of a.shiki (12 lines)\n")
     );
-    let limited = cli(d, &["debug", "a.shiki", "--steps", "2", "--format=json"], 1);
+    // --steps asks for a bounded trace, so reaching it is no error (#1137).
+    let limited = cli(d, &["debug", "a.shiki", "--steps", "2", "--format=json"], 0);
     assert_eq!(
         String::from_utf8(limited.stdout).unwrap().lines().count(),
         2
     );
     assert_eq!(
-        serde_json::from_slice::<Value>(&limited.stderr).unwrap()["code"],
-        "SHK-D001"
+        serde_json::from_slice::<Value>(&limited.stderr).unwrap(),
+        serde_json::json!({"event": "stopped", "reason": "steps", "steps": 2})
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_shiki"))
         .current_dir(d)
@@ -976,5 +977,136 @@ fn main() effects { Console } {
         "let P { x: mut _x, y } = p",
     ] {
         assert!(fixed.contains(expected), "{expected}\n{fixed}");
+    }
+}
+
+#[test]
+fn debug_shows_compound_values_as_structured_json() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("a.shiki"),
+        r#"struct Point { x: Int, name: String }
+enum Shape { Dot, Circle(Int), Rect { w: Int } }
+fn main() effects { Console } {
+  let n = 41
+  let xs = [1, 2]
+  let pair = (1, true)
+  let p = Point { x: 3, name: "a" }
+  let shapes = [Shape.Dot, Shape.Circle(2), Shape.Rect { w: 5 }]
+  let some = Some(xs)
+  let ages = Map.from([("bob", 7)])
+  let f = fn(x: Int) { x + n }
+  let big = Array.filled(500, 0)
+  println(n)
+}
+"#,
+    )
+    .unwrap();
+    let args = ["debug", "a.shiki", "--break", "13", "--format=json"];
+    let out = cli(d, &args, 0);
+    let line = String::from_utf8(out.stdout).unwrap();
+    assert!(!line.contains("<compound>"), "{line}");
+    let stop: Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+    let locals = &stop["locals"];
+    for (name, want) in [
+        ("n", serde_json::json!("41")),
+        ("xs", serde_json::json!([1, 2])),
+        ("pair", serde_json::json!([1, true])),
+        ("p", serde_json::json!({"x": 3, "name": "a"})),
+        (
+            "shapes",
+            serde_json::json!([{"Dot": []}, {"Circle": [2]}, {"Rect": {"w": 5}}]),
+        ),
+        ("some", serde_json::json!({"Some": [[1, 2]]})),
+        ("ages", serde_json::json!({"bob": 7})),
+        ("f", serde_json::json!("<function>")),
+    ] {
+        assert_eq!(locals[name], want, "{name}: {locals}");
+    }
+    // A long value is cut and says by how much.
+    let big = locals["big"].as_array().unwrap();
+    assert_eq!(big.last().unwrap()["@omitted"], 400, "{locals}");
+    let text = cli(d, &["debug", "a.shiki", "--break", "13"], 0);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(!text.contains("<compound>"), "{text}");
+    assert!(text.contains("Point"), "{text}");
+}
+
+#[test]
+fn debug_reports_only_the_default_limit_as_an_error() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("a.shiki"),
+        "fn main() {\n  let mut i = 0\n  while i < 20000 {\n    i += 1\n  }\n}\n",
+    )
+    .unwrap();
+    let out = cli(d, &["debug", "a.shiki", "--steps", "3"], 0);
+    let note = String::from_utf8(out.stderr).unwrap();
+    assert!(note.contains("stopped after 3 steps"), "{note}");
+    let out = cli(d, &["debug", "a.shiki"], 1);
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("SHK-D001"), "{error}");
+}
+
+#[test]
+fn a_formatting_difference_alone_does_not_fail_lint() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("a.shiki"), "pub fn f(x:Int)->Int{x}\n").unwrap();
+    let out = cli(d, &["lint", "a.shiki"], 0);
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(text.contains("warning[SHK-W002]"), "{text}");
+    let json = value(cli(d, &["lint", "a.shiki", "--format=json"], 0));
+    assert_eq!(json["diagnostics"][0]["code"], "SHK-W002");
+    cli(d, &["lint", "a.shiki", "--deny-warnings"], 1);
+    cli(d, &["fmt", "--check", "a.shiki"], 1);
+    // Every other warning still fails.
+    fs::write(d.join("a.shiki"), "pub fn f(x: Int) -> Int {\n  1\n}\n").unwrap();
+    cli(d, &["lint", "a.shiki"], 1);
+    // `[lint]` decides for a package.
+    fs::create_dir(d.join("src")).unwrap();
+    fs::write(d.join("src/lib.shiki"), "pub fn f(x:Int)->Int{x}\n").unwrap();
+    for (severity, plain, denied) in [("allow", 0, 0), ("warn", 0, 1), ("deny", 1, 1)] {
+        fs::write(
+            d.join("shiki.toml"),
+            format!("[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[lint]\nformatting = \"{severity}\"\n"),
+        )
+        .unwrap();
+        cli(d, &["lint"], plain);
+        cli(d, &["lint", "--deny-warnings"], denied);
+    }
+}
+
+#[test]
+fn prove_names_functions_as_the_source_does() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(
+        d.join("geo.shiki"),
+        "pub newtype Pct = Int where self >= 0 && self <= 100\npub fn half(x: Int) -> Int { x / 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("main.shiki"),
+        "import geo\nnewtype Small = Int where self < 10\nfn main() effects { Console } { println(geo.half(4)) }\n",
+    )
+    .unwrap();
+    for args in [
+        &["prove", "main.shiki", "--format=json"][..],
+        &["prove", "main.shiki"],
+    ] {
+        // Without a solver the run fails, after it has printed the names.
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(d)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(!text.contains('@'), "{args:?}: {text}");
+        assert!(!text.contains("::"), "{args:?}: {text}");
+        assert!(text.contains("geo.half"), "{args:?}: {text}");
+        assert!(text.contains("Small.try_from"), "{args:?}: {text}");
     }
 }

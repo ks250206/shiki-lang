@@ -27,8 +27,8 @@ description: 13 種類の組み込みエフェクトを型検査と実行権限�
 | `Random` | `Uuid.v4`、`Random.bytes` | `random` を `true` に設定 |
 | `Environment` | `Env.get`、`Env.list`、`Sys.platform`、`Sys.cwd` | `Env` は `environment` に変数名を、`Sys` は [`system` に項目名](../../guide/system/)を列挙 |
 | `FileSystem` | `Fs.read_text`、`Fs.write_bytes`、`Fs.rename`、`Fs.remove`、`Fs.create_temp_dir` | [`files` の `root` と許可（`read`・`create`・`modify`）](../../guide/files/)。一時項目には [`files.temp`](../../guide/system/) も必要 |
-| `Network` | `Http.get`、`Https.get`、`Http.serve_once`、`Http.shutdown`、`Smtp.send`、`std.web` の[ストリーミング](../../guide/http-streaming/) | [接続と待受の許可](../http/)。操作に応じて `network`、`tls`、`dns`、`listen`、`tcp_listen`、`smtp` |
-| `Database` | `Sql.query_params`、`Sql.transaction_params`、`Db.query`、`Db.execute`、`Db.begin` | インメモリの `sqlite`、[永続データベースの database](../../guide/database/)、`databases`（SQLite・PostgreSQL、ADR 0102） |
+| `Network` | `Http.get`、`Https.get`、`Http.serve_once`、`Http.shutdown`、`Smtp.send`、`std.web` の[ストリーミング](../../guide/http-streaming/) | [接続と待受の許可](../http/)。操作に応じて `network`、[`https_hosts`](../http/#ホスト名で許可する-https)、`tls`、`dns`、`listen`、`tcp_listen`、`smtp` |
+| `Database` | `Sql.query_params`、`Sql.transaction_params`、`Db.query`、`Db.execute`、`Db.begin` | インメモリの `sqlite`、[永続データベースの database](../../guide/database/)、`databases`（SQLite・PostgreSQL、ADR 0102。[ライブラリの SQL](../../guide/database/) は `statements_from`） |
 | `Process` | `Process.run`、`Process.spawn`、`process.start`、`Signal.next` | [実行ファイルと引数](../../guide/async/)を順に `processes`、`spawns`、[`starts`](../../guide/process/) に指定。シグナルは [`signals`](../../guide/system/) に名前を列挙 |
 | `Serial` | `Serial.open`、`Serial.read`、`Serial.write` | [使用するポート名](../../guide/serial/)を `serial_ports` に列挙 |
 | `LLM` | `Ai.generate`、`Ai.embed`、`Ai.embed_batch`、`Ai.stream` | `Network` の宣言と `network` の許可に加えて [操作ごとの接続設定](../../guide/ai-services/) |
@@ -53,7 +53,7 @@ Err("permission denied: Uuid.v4")
 2. `Random` を戻すと型検査を通過します。`shiki run uuid.shiki` だけで実行した結果が上の `Err` です。
 3. `{"random":true}` を `policy.json` に保存し、`shiki run uuid.shiki --policy policy.json` で実行すると、OS の乱数を使った UUID v4 が `Ok` に入ります。
 
-実行前に必要な権限やポリシーの過不足を確かめるには、`shiki policy explain` と `shiki policy check --policy policy.json --target <interpreter|native|wasi|wasm|wasm-gc|wasip2>` を使います（[コマンドと診断](../cli/#ポリシー診断shiki-policy-explain--shiki-policy-check)）。静的に具体値を確定できないパスや接続先は推測せず `unknown` として報告されます。ハンドラ解析は関数内のみを対象とする保守的な方式で、先に評価される引数式やヘルパー関数内の呼び出しは除外しません。
+実行前に必要な権限やポリシーの過不足を確かめるには、`shiki policy explain` と `shiki policy check --policy policy.json --target <interpreter|native|wasm|wasm-gc|wasip2>` を使います（[コマンドと診断](../cli/#ポリシー診断shiki-policy-explain--shiki-policy-check--shiki-policy-bundle)）。静的に具体値を確定できないパスや接続先は推測せず `unknown` として報告されます。ハンドラ解析は関数内のみを対象とする保守的な方式で、先に評価される引数式やヘルパー関数内の呼び出しは除外しません。
 
 ## ハッシュと擬似乱数
 

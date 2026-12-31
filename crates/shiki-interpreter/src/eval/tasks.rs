@@ -68,13 +68,25 @@ impl Vm<'_> {
         if let ExprKind::Method(base, name, args) = &expr.kind
             && !crate::check::handler_shape(base, name)
         {
-            // A call of an async method (ADR 0200): the receiver, then the
-            // arguments, are evaluated before the task starts.
-            let receiver = self.expr(base, env)?;
+            // A call of an async method (ADR 0200): the receiver and the
+            // arguments are evaluated before the task starts. A variable
+            // receiver is read after arguments that cannot assign, as in
+            // `Vm::eval`: they may read it too, and only its last use moves
+            // the value (ADR 0105).
+            let late = crate::uniqueness::late_receiver(base, args);
+            let early = if late {
+                None
+            } else {
+                Some(self.expr(base, env)?)
+            };
             let args = args
                 .iter()
                 .map(|e| self.expr(e, env))
                 .collect::<Result<_, _>>()?;
+            let receiver = match early {
+                Some(receiver) => receiver,
+                None => self.expr(base, env)?,
+            };
             return Ok(Task {
                 job: Job::Method(receiver, name.clone(), args),
                 span: expr.span,

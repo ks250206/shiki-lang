@@ -6,6 +6,8 @@ use std::{
     process::ExitCode,
 };
 
+mod mask;
+
 fn files(path: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     if path.is_symlink() {
         return Err(io::Error::other("cannot format a symlink"));
@@ -122,17 +124,44 @@ fn format_reassignments(source: &str, written: &str) -> Fallible<String> {
 /// Format with the frozen formatter, also where only Stage 2 reads the
 /// syntax. An error has its place in `source`.
 pub fn format_host(source: &str) -> Fallible<String> {
-    let Some(declared) = crate::bindings::declare_effects(source) else {
-        return format_modifiers(source);
+    let Some(strings) = mask::Strings::mask(source)? else {
+        return format_effects(source);
     };
-    let mut output = format_modifiers(&declared)?;
+    let output =
+        format_effects(&strings.masked.text).map_err(|e| strings.masked.place(source, e))?;
+    strings.restore(&output)
+}
+
+fn format_effects(source: &str) -> Fallible<String> {
+    let Some(effects) = mask::Effects::mask(source, format_seed)? else {
+        return format_imported(source);
+    };
+    let output =
+        format_imported(&effects.masked.text).map_err(|e| effects.masked.place(source, e))?;
+    let output = effects.restore(&output)?;
+    Ok(if effects.declares {
+        undeclare(output)
+    } else {
+        output
+    })
+}
+
+fn format_imported(source: &str) -> Fallible<String> {
+    match crate::bindings::declare_effects(source) {
+        Some(declared) => format_modifiers(&declared).map(undeclare),
+        None => format_modifiers(source),
+    }
+}
+
+// Take out the declarations that a pass added at the end.
+fn undeclare(mut output: String) -> String {
     let end = output
         .rfind(crate::bindings::DECLARED)
         .expect("the formatter keeps comments");
     output.truncate(end);
     output.truncate(output.trim_end().len());
     output.push('\n');
-    Ok(output)
+    output
 }
 
 // Stage 0 accepts either modifier alone. Preserve async as a unique inline

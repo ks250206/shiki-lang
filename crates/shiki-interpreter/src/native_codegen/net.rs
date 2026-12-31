@@ -45,9 +45,11 @@ pub const NET_HOST: &[(&str, &str, char, &str)] = &[
     ("Udp.recv_from", "U?i", 'g', "udp_receive"),
     ("Udp.local_address", "U", 's', "udp_address"),
     ("Udp.close", "U", 'u', "udp_close"),
-    ("Http.get", "ss", 's', "http_get"),
-    ("Http.request", "ssshb", 'r', "http_request"),
-    ("Http.connect", "s", 'K', "http_connect"),
+    // Their address may name an HTTPS host (ADR 0472), so they share the entry
+    // points of `Https`, which tell them by their number of arguments.
+    ("Http.get", "ss", 's', "https_get"),
+    ("Http.request", "ssshb", 'r', "https_request"),
+    ("Http.connect", "s", 'K', "https_connect"),
     ("Http.send", "Ksshb", 'r', "http_send"),
     ("Http.protocol", "K", 's', "http_protocol"),
     ("Http.disconnect", "K", 'u', "http_disconnect"),
@@ -233,7 +235,15 @@ pub fn defines(core: &Core) -> Option<(String, bool)> {
             .iter()
             .any(|module| n.starts_with(module))
             || n.ends_with("_tls")
-            || ["Ai.generate_int", "Ai.generate_json", "Ai.chat_json"].contains(&n)
+            || [
+                "Http.get",
+                "Http.request",
+                "Http.connect",
+                "Ai.generate_int",
+                "Ai.generate_json",
+                "Ai.chat_json",
+            ]
+            .contains(&n)
     };
     let mut policies = vec![("net", network), ("tls", any(&tls))];
     policies.extend(

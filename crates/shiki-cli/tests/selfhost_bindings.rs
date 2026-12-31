@@ -729,7 +729,7 @@ fn main() effects { Console } { println(lib.total() + mid.total() + Open.new(2).
         for stage2 in [false, true] {
             let (_, stdout, stderr) = host.shiki(stage2, &["prove", package]);
             assert!(
-                stdout.contains("inner::one: typed") && stderr.is_empty(),
+                stdout.contains("inner.one: typed") && stderr.is_empty(),
                 "stage2={stage2} {package}: {stdout}{stderr}"
             );
         }

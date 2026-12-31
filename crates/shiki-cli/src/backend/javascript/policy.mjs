@@ -44,7 +44,7 @@ function unusedPolicy(key, value) {
       throw new TypeError("unsupported JS policy restriction: " + key);
     case "serial_ports": case "system": case "signals": case "http3": case "webrtc":
     case "udp": case "dns": case "listen": case "http_clients": case "tcp_listen":
-    case "tls": case "smtp": case "tls_listen": case "ai": case "ai_embed":
+    case "https_hosts": case "tls": case "smtp": case "tls_listen": case "ai": case "ai_embed":
     case "ai_rerank": case "ai_stream": case "ai_tools": case "processes":
     case "spawns": case "starts": case "sqlite": case "event_store": case "database":
     case "databases": case "c_abs": case "c_functions": case "wit": case "wit_modules":

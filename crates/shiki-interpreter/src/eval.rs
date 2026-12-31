@@ -377,6 +377,28 @@ pub struct FunctionStats {
     pub inclusive: std::time::Duration,
     pub allocations: u64,
     pub allocated_bytes: u64,
+    /// The `calls` that ran inside a packed loop (#1160). Their time and
+    /// allocations are part of the loop's function, not of this row.
+    pub inlined_calls: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Profile {
+    /// Add the calls that a compiled loop inlined.
+    fn inlined(&self, calls: Vec<(shiki_syntax::Name, u64)>) {
+        if calls.is_empty() {
+            return;
+        }
+        let mut rows = self.rows.lock().unwrap();
+        for (name, calls) in calls {
+            let row = rows.entry(name.span).or_insert_with(|| FunctionStats {
+                name: name.text,
+                ..Default::default()
+            });
+            row.calls += calls;
+            row.inlined_calls += calls;
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -388,7 +410,7 @@ pub(super) struct Profile {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub type Debugger = Arc<dyn Fn(Span, usize, BTreeMap<String, String>) -> bool + Send + Sync>;
+pub type Debugger = Arc<dyn Fn(Span, usize, &crate::Locals<'_>) -> bool + Send + Sync>;
 
 #[cfg(not(target_family = "wasm"))]
 pub enum CliOutcome {
@@ -397,8 +419,8 @@ pub enum CliOutcome {
 }
 
 impl Checked<'_> {
-    /// Stop before an expression. The callback receives an immutable snapshot
-    /// of scalar locals and returns false to stop evaluation.
+    /// Stop before an expression. The callback receives an immutable view of
+    /// the locals and returns false to stop evaluation.
     #[cfg(not(target_family = "wasm"))]
     pub fn debug(&self, out: &mut dyn Write, debugger: Debugger) -> Fallible<()> {
         self.run_main(
@@ -616,16 +638,43 @@ impl Checked<'_> {
         out: &mut dyn Write,
         options: &TestOptions,
     ) -> Fallible<Option<String>> {
-        let functions = &self.program.functions;
         let timeout = case.timeout_ms.or(options.timeout_ms);
+        // A fixture may hold a temporary file or a child process of its hook,
+        // so what the policy let the hooks and the test create lives for the
+        // whole case, and ends with it however the case ends.
+        #[cfg(not(target_family = "wasm"))]
+        let control = crate::host::Control {
+            coverage: options.coverage.clone(),
+            ..Default::default()
+        };
+        #[cfg(target_family = "wasm")]
+        let control = ();
+        let result = self.run_test_levels(case, out, options, timeout, &control);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            control.jobs.release();
+            control.temporaries.release();
+        }
+        result
+    }
+
+    fn run_test_levels(
+        &self,
+        case: &crate::TestCase,
+        out: &mut dyn Write,
+        options: &TestOptions,
+        timeout: Option<u32>,
+        control: &TestControl,
+    ) -> Fallible<Option<String>> {
+        let functions = &self.program.functions;
         let mut fixture: Option<Value> = None;
         let mut fixtures = vec![];
         let mut result = Ok(None);
         for &(before, _) in &case.levels {
             if let Some(b) = before {
                 let f = &functions[b];
-                match self.invoke_test(f, fixture.iter().cloned().collect(), out, timeout, options)
-                {
+                let args = fixture.iter().cloned().collect();
+                match self.invoke_test(f, args, out, timeout, options, control) {
                     Ok(value) if self.globals.functions[&f.name.text].result != crate::Ty::Unit => {
                         fixture = Some(value)
                     }
@@ -643,7 +692,7 @@ impl Checked<'_> {
             args.extend(case.args.iter().cloned());
             let test = &functions[case.index];
             result = self
-                .invoke_test(test, args, out, timeout, options)
+                .invoke_test(test, args, out, timeout, options, control)
                 .and_then(|value| match value {
                     Value::Lit(Literal::String(text)) if case.snapshot => {
                         Ok(Some(text.into_string()))
@@ -668,6 +717,7 @@ impl Checked<'_> {
                     out,
                     timeout,
                     options,
+                    control,
                 );
                 result = match (result, cleanup) {
                     (Err(d), _) => Err(d),
@@ -686,6 +736,7 @@ impl Checked<'_> {
         out: &mut dyn Write,
         timeout: Option<u32>,
         options: &TestOptions,
+        control: &TestControl,
     ) -> Fallible<Value> {
         #[cfg(target_family = "wasm")]
         if timeout.is_some() {
@@ -696,6 +747,10 @@ impl Checked<'_> {
             ));
         }
         #[cfg(not(target_family = "wasm"))]
+        let denied = crate::Policy::default();
+        #[cfg(not(target_family = "wasm"))]
+        let policy = options.policy.as_deref().unwrap_or(&denied);
+        #[cfg(not(target_family = "wasm"))]
         let end = timeout
             .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(u64::from(ms)));
         let result = Vm {
@@ -704,7 +759,10 @@ impl Checked<'_> {
             #[cfg(not(target_family = "wasm"))]
             control: crate::host::Control {
                 deadlines: end.map(crate::host::Deadline::new).into_iter().collect(),
-                coverage: options.coverage.clone(),
+                coverage: control.coverage.clone(),
+                temporaries: control.temporaries.clone(),
+                jobs: control.jobs.clone(),
+                waits: std::sync::Arc::new(crate::host::Waits::new(policy.wait_limit())),
                 ..Default::default()
             },
             cells: None,
@@ -712,7 +770,7 @@ impl Checked<'_> {
             captures: &self.captures,
             out,
             #[cfg(not(target_family = "wasm"))]
-            policy: &crate::Policy::default(),
+            policy,
             depth: 0,
             expr_depth: 0,
             console: vec![],
@@ -730,7 +788,7 @@ impl Checked<'_> {
         }
         .invoke(f, args);
         #[cfg(target_family = "wasm")]
-        let _ = options;
+        let _ = (options, control);
         // Where cooperative cancellation was noticed depends on timing, so
         // report the timed-out function to keep the output deterministic. A
         // call that returns only after its deadline, for example because a
@@ -1431,6 +1489,12 @@ impl Checked<'_> {
     }
 }
 
+/// What the hooks and the test of one case share.
+#[cfg(not(target_family = "wasm"))]
+type TestControl = crate::host::Control;
+#[cfg(target_family = "wasm")]
+type TestControl = ();
+
 /// Options for running tests (ADR 0087).
 #[derive(Clone, Default)]
 pub struct TestOptions {
@@ -1440,6 +1504,9 @@ pub struct TestOptions {
     /// Count evaluations of these line probes.
     #[cfg(not(target_family = "wasm"))]
     pub coverage: Option<crate::testing::Probes>,
+    /// What the tests and hooks may do on the host. None denies it all.
+    #[cfg(not(target_family = "wasm"))]
+    pub policy: Option<std::sync::Arc<crate::Policy>>,
 }
 
 /// Any `Err(e)` or `None` that main returns fails the run with SHK-R011 and
@@ -1688,23 +1755,7 @@ impl<'a> Vm<'a> {
         Some(match fast {
             Ok(v) => Ok(v),
             Err(mut d) => {
-                if extra_frames.is_empty() {
-                    self.attach_backtrace(&mut d);
-                } else if d.backtrace.is_none() && d.code.starts_with("SHK-R") {
-                    let mut loc = d.span;
-                    for (name, call_span) in extra_frames.into_iter().rev() {
-                        if !loc.is_synthetic() {
-                            d.push_frame(name, loc);
-                        }
-                        loc = call_span;
-                    }
-                    for &(func, call_span) in self.call_stack.iter().rev() {
-                        if !loc.is_synthetic() {
-                            d.push_frame(self.frame_name(func), loc);
-                        }
-                        loc = call_span;
-                    }
-                }
+                self.attach_inlined(&mut d, extra_frames);
                 Err(d)
             }
         })
@@ -1868,6 +1919,31 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// The backtrace of a trap in compiled code: the calls it inlined, from
+    /// the outermost, are inside those of the evaluator.
+    #[cold]
+    fn attach_inlined(&self, d: &mut Diagnostic, inlined: Vec<(String, Span)>) {
+        if inlined.is_empty() {
+            return self.attach_backtrace(d);
+        }
+        if d.backtrace.is_some() || !d.code.starts_with("SHK-R") {
+            return;
+        }
+        let mut loc = d.span;
+        for (name, call_span) in inlined.into_iter().rev() {
+            if !loc.is_synthetic() {
+                d.push_frame(name, loc);
+            }
+            loc = call_span;
+        }
+        for &(func, call_span) in self.call_stack.iter().rev() {
+            if !loc.is_synthetic() {
+                d.push_frame(self.frame_name(func), loc);
+            }
+            loc = call_span;
+        }
+    }
+
     /// A notebook cell's value, or a widget's, in place of running `f`.
     #[cold]
     #[inline(never)]
@@ -1964,12 +2040,17 @@ impl<'a> Vm<'a> {
     #[cold]
     #[inline(never)]
     fn invoke_profiled(&mut self, f: &Function, args: Vec<Value>) -> Fallible<Value> {
+        let outer = self.enter_compiled(f, &args);
         let start = self
             .control
             .profile
             .as_ref()
             .map(|stats| (std::time::Instant::now(), (stats.totals)()));
-        let value = self.run_body(f, args)?;
+        let value = self.run_body(f, args);
+        if let Some(recorder) = self.loop_recorder() {
+            recorder.compiled = outer;
+        }
+        let value = value?;
         if let (Some((start, (prev_count, prev_bytes))), Some(stats)) =
             (start, &self.control.profile)
         {
@@ -2774,25 +2855,12 @@ impl Vm<'_> {
         if let Some(probes) = &self.control.coverage {
             probes.hit(expr.span);
         }
-        if let Some(debugger) = &self.control.debugger {
-            let mut locals = BTreeMap::new();
-            for frame in env {
-                frame.for_each(|name, value| {
-                    let summary = match value {
-                        Value::Lit(Literal::String(s)) => {
-                            format!("{:?}", s.chars().take(120).collect::<String>())
-                        }
-                        Value::Lit(_) => value.to_string(),
-                        _ => "<compound>".to_string(),
-                    };
-                    locals.insert(name.to_owned(), summary);
-                });
-            }
-            if !debugger(expr.span, self.depth, locals) {
-                return Err(
-                    Diagnostic::new("SHK-D001", expr.span, "debugger stopped evaluation").into(),
-                );
-            }
+        if let Some(debugger) = &self.control.debugger
+            && !debugger(expr.span, self.depth, &crate::Locals(env))
+        {
+            return Err(
+                Diagnostic::new("SHK-D001", expr.span, "debugger stopped evaluation").into(),
+            );
         }
         Ok(())
     }
@@ -3084,8 +3152,9 @@ impl Vm<'_> {
         if self.fuel.is_some() {
             return None;
         }
+        let mut frames = vec![];
         #[cfg(not(target_family = "wasm"))]
-        {
+        let result = {
             if self.control.debugger.is_some() || self.control.coverage.is_some() {
                 return None;
             }
@@ -3102,10 +3171,10 @@ impl Vm<'_> {
             };
             let poll: numeric::Poll =
                 (!control.deadlines.is_empty() || !control.groups.is_empty()).then_some(&cancel);
-            // A profile counts the calls of named functions, and a notebook
-            // can answer them from its cells.
-            let functions =
-                self.cells.is_none() && self.widgets.is_none() && control.profile.is_none();
+            // A notebook can answer the calls of named functions from its
+            // cells. A profile counts the ones a loop inlines (#1160).
+            let functions = self.cells.is_none() && self.widgets.is_none();
+            let mut calls = vec![];
             let result = numeric::run(
                 expr,
                 env,
@@ -3118,15 +3187,18 @@ impl Vm<'_> {
                     functions,
                     poll,
                     types: self.types,
+                    counted: control.profile.is_some().then_some(&mut calls),
+                    frames: &mut frames,
                 },
             );
-            if let Some(loops) = loops {
-                self.control.profile.as_mut().unwrap().loops = Some(loops);
+            if let Some(profile) = &mut self.control.profile {
+                profile.loops = loops;
+                profile.inlined(calls);
             }
             result
-        }
+        };
         #[cfg(target_family = "wasm")]
-        numeric::run(
+        let result = numeric::run(
             expr,
             env,
             self.globals,
@@ -3137,8 +3209,18 @@ impl Vm<'_> {
                 types: self.types,
                 functions: self.cells.is_none() && self.widgets.is_none(),
                 poll: None,
+                counted: None,
+                frames: &mut frames,
             },
-        )
+        );
+        result.map(|r| {
+            r.map_err(|mut d| {
+                if !frames.is_empty() {
+                    self.attach_inlined(&mut d, frames);
+                }
+                d
+            })
+        })
     }
 
     /// A compiled loop nest reached a `return`: evaluate its result with the
@@ -4312,11 +4394,55 @@ pub(crate) fn in_range(value: &Literal, lo: &Literal, hi: &Literal, inclusive: b
         }
 }
 
-/// One lexical scope across submissions. Each input keeps its own source ID
-/// so that closure capture sites remain stable when more code is appended.
+/// Turns the functions that hold the statements of a session into its body.
+/// A loader applies it to the linked program before anything checks it.
+pub type Assemble = Box<dyn Fn(&mut Program)>;
+
+/// How a session reads its source. The CLI loads modules as `shiki run`
+/// does; the default knows the bundled modules only.
+pub trait SessionLoader {
+    /// `input` as the frozen parser can read it, at the same offsets.
+    fn syntax(&self, input: &str) -> String {
+        input.to_owned()
+    }
+
+    /// Link `source`, the text of the whole session, and `assemble` it.
+    fn load(&mut self, source: &str, assemble: Assemble) -> Fallible<Program>;
+}
+
+struct Bundled;
+
+impl SessionLoader for Bundled {
+    fn load(&mut self, source: &str, assemble: Assemble) -> Fallible<Program> {
+        let mut program = shiki_syntax::load(source, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such module",
+            ))
+        })?;
+        assemble(&mut program);
+        crate::c_import::prepare(&mut program);
+        Ok(program)
+    }
+}
+
+/// The function that becomes `@session`, and with `_N` those that hold the
+/// statements of each submission until the program is linked.
+const SESSION: &str = "__shiki_session";
+/// The room for imports. They come first in a file, but a later one must not
+/// move the submissions before it.
+const IMPORTS: usize = 16 * 1024;
+
+/// One lexical scope across submissions. Their source only ever grows at its
+/// end, so the spans that identify the capture sites of closures remain
+/// stable when more code is appended.
 #[derive(Default)]
 pub struct Session {
-    inputs: Vec<String>,
+    imports: Vec<String>,
+    /// The effects that the session declares or imports, without modules.
+    effects: std::collections::BTreeSet<String>,
+    body: String,
+    submissions: usize,
     scope: Scope,
 }
 
@@ -4327,97 +4453,150 @@ impl Session {
         type_only: bool,
         out: &mut dyn Write,
     ) -> Fallible<Option<String>> {
-        let mut program = parse("fn session() effects { Console } {}")?;
-        program.functions[0].name.text = "@session".into();
-        let mut statements = vec![];
-        let mut start = 0;
-        let mut tail_span = None;
-        let mut defined: Vec<String> = vec![];
-        let mut implicit: Vec<String> = vec![];
-        for (index, text) in self
-            .inputs
-            .iter()
-            .map(String::as_str)
-            .chain([input])
-            .enumerate()
-        {
-            let id = index + 1;
-            start = statements.len();
-            tail_span = None;
-            let names: Vec<&str> = defined.iter().map(String::as_str).collect();
-            if let Ok(items) = parse_submission_in(text, id, &program.operations, &names) {
-                if items.module.is_some() || !items.imports.is_empty() {
-                    return Err(Diagnostic::new(
-                        "SHK-I002",
-                        Span::default(),
-                        "module loading is unavailable in the REPL",
-                    ));
-                }
-                defined.extend(
-                    items
-                        .type_names()
-                        .chain(items.value_names())
-                        .map(|n| n.text.clone()),
-                );
-                implicit.extend(items.implicit);
-                program.functions.extend(items.functions);
-                program.operations.extend(items.operations);
-                program.proofs.extend(items.proofs);
-                program.aliases.extend(items.aliases);
-                program.structs.extend(items.structs);
-                program.enums.extend(items.enums);
-                program.impls.extend(items.impls);
-                program.traits.extend(items.traits);
-                continue;
-            }
-            let mut wrapper = parse_submission_in(
-                &format!("fn session() {{\n{text}\n}}"),
-                id,
-                &program.operations,
-                &names,
-            )?;
-            implicit.extend(wrapper.implicit);
-            let ExprKind::Block(body, tail) = wrapper.functions.remove(0).body.kind else {
-                unreachable!()
-            };
-            // A binding of an earlier submission shadows an implicit module
-            // in later ones (ADR 0291).
-            for statement in &body {
-                match statement {
-                    Statement::Let { name, .. } => defined.push(name.text.clone()),
-                    Statement::Bind(pattern, ..) => {
-                        defined.extend(pattern.bindings().into_iter().map(|n| n.text.clone()))
-                    }
-                    _ => {}
-                }
-            }
-            statements.extend(body);
-            if let Some(expr) = tail {
-                tail_span = Some(expr.span);
-                statements.push(Statement::Discard(*expr));
-            }
+        self.submit_with(input, type_only, out, &mut Bundled)
+    }
+
+    /// The source of the session with one more import or submission.
+    fn source(&self, import: Option<&str>, item: &str) -> Fallible<String> {
+        // Linking qualifies the names of a file only if it has an import.
+        // This one is always there, so that a value or closure keeps its
+        // names when the first import arrives.
+        let mut source = format!("import std.bench as {SESSION}_base\n");
+        for line in self.imports.iter().map(String::as_str).chain(import) {
+            source += line;
+            source.push('\n');
         }
-        program.functions[0].body.kind = ExprKind::Block(statements, None);
-        // `WebFormat.encode` names a module written in Shiki (ADR 0291); its
-        // files follow the submissions' IDs.
-        let first_file = self.inputs.len() + 2;
-        let mut program = shiki_syntax::link_implicit(program, &implicit, first_file)?;
-        // The session is assembled from submissions, so generic traits are
-        // expanded here as `parse` does for a file (ADR 0161).
-        expand_generic_traits(&mut program)?;
-        crate::c_import::prepare(&mut program);
+        if source.len() >= IMPORTS {
+            return Err(Diagnostic::new(
+                "SHK-C002",
+                Span::default(),
+                "too many imports in one session; :reset starts a new one",
+            ));
+        }
+        source.extend(std::iter::repeat_n(' ', IMPORTS - source.len()));
+        source += &format!("\nfn {SESSION}() effects {{ Console }} {{}}\n");
+        source += &self.body;
+        source += item;
+        Ok(source)
+    }
+
+    /// Whether `syntax` consists of imports. They are read before anything
+    /// else in a file, so they cannot share a submission with other code.
+    fn imports(syntax: &str) -> Fallible<bool> {
+        let count = |text: &str| parse_imports(text).map_or(0, |found| found.len());
+        let error = |code, message: &str| Err(Diagnostic::new(code, Span::default(), message));
+        let found = count(syntax);
+        if found == 0 {
+            let (tokens, _) = lex_recovering(syntax);
+            let mut words = tokens
+                .iter()
+                .filter(|t| !matches!(t.kind, Kind::Trivia | Kind::Newline))
+                .map(|t| (t.kind, t.text(syntax)));
+            if words.next().is_some_and(|(_, word)| word == "module")
+                && words.next().is_some_and(|(kind, _)| kind == Kind::Ident)
+            {
+                return error("SHK-I002", "a REPL session is not a module; omit `module`");
+            }
+            return Ok(false);
+        }
+        // Another import can follow only if nothing else came before it.
+        if count(&format!("{syntax}\nimport {SESSION}\n")) == found {
+            return error(
+                "SHK-P001",
+                "enter an import on its own, and the code that uses it after that",
+            );
+        }
+        Ok(true)
+    }
+
+    /// Whether `syntax` holds declarations only, which stay at the top level.
+    /// The parser must know the modules and effects of the session: it
+    /// rejects an effect row that names any other, and a `fn` taken for a
+    /// statement would be local to its submission.
+    fn declares(&self, syntax: &str) -> bool {
+        let mut source = self.imports.join("\n");
+        source.push('\n');
+        source += syntax;
+        parse_syntax(&(source + &self.effects())).is_ok()
+    }
+
+    /// Declarations that tell `parse_syntax` the effects of the session. An
+    /// `import a.{E}` alone does not say that `E` is one.
+    pub fn effects(&self) -> String {
+        (self.effects.iter())
+            .map(|effect| format!("\neffect {effect}() -> Int"))
+            .collect()
+    }
+
+    pub fn submit_with(
+        &mut self,
+        input: &str,
+        type_only: bool,
+        out: &mut dyn Write,
+        loader: &mut dyn SessionLoader,
+    ) -> Fallible<Option<String>> {
+        let syntax = loader.syntax(input);
+        let import = Self::imports(&syntax)?;
+        if import && !type_only && self.imports.iter().any(|line| line == input) {
+            return Ok(None);
+        }
+        let submission = self.submissions + 1;
+        let item = if import {
+            String::new()
+        } else if self.declares(&syntax) {
+            format!("{input}\n")
+        } else {
+            // A binding of an earlier submission shadows any declaration of
+            // the same name, also one that arrives later. Only the linker
+            // sees these parameters.
+            let (tokens, _) = lex_recovering(&syntax);
+            let used: std::collections::BTreeSet<_> = tokens
+                .iter()
+                .filter(|t| t.kind == Kind::Ident)
+                .map(|t| t.text(&syntax))
+                .filter(|word| self.scope.contains_key(*word))
+                .collect();
+            let bound: Vec<_> = used.iter().map(|name| format!("{name}: Int")).collect();
+            format!(
+                "fn {SESSION}_{submission}({}) {{\n{input}\n}}\n",
+                bound.join(", ")
+            )
+        };
+        let source = self.source(import.then_some(input), &item)?;
+        // How many statements the submission has, and whether the last one
+        // is its value.
+        let added = std::rc::Rc::new(std::cell::Cell::new((0, false)));
+        let counted = added.clone();
+        let program = loader.load(
+            &source,
+            Box::new(move |program| counted.set(assemble(program, submission))),
+        )?;
+        let (added, has_value) = added.get();
         let layout = crate::types::ModuleLayout::Repl;
-        let checked = crate::check::check_with_layout(&program, layout);
-        let checked = crate::c_import::verify(&program, layout, checked)?;
+        let checked = if self.imports.is_empty() && !import {
+            // Everything but the bundled modules is one module here.
+            let checked = crate::check::check_with_layout(&program, layout);
+            let mut checked = crate::c_import::verify(&program, layout, checked)?;
+            crate::comptime_closures::evaluate(&mut checked)?;
+            checked
+        } else {
+            crate::check(&program)?
+        };
+        let session = program.functions.iter().find(|f| f.name.text == "@session");
+        let Some(ExprKind::Block(stmts, _)) = session.map(|f| &f.body.kind) else {
+            unreachable!("every session source declares its function")
+        };
+        let new = &stmts[stmts.len() - added..];
+        let tail_span = match new.last() {
+            Some(Statement::Discard(value)) if has_value => Some(value.span),
+            _ => None,
+        };
         if type_only {
             let ty = tail_span.and_then(|s| checked.type_at(s)).ok_or_else(|| {
                 Diagnostic::new("SHK-P001", Span::default(), ":type expects an expression")
             })?;
             return Ok(Some(ty.to_string()));
         }
-        let ExprKind::Block(stmts, _) = &program.functions[0].body.kind else {
-            unreachable!()
-        };
         let mut env = vec![ScopeFrame::from_map(self.scope.clone())];
         let mut vm = Vm {
             globals: &checked.globals,
@@ -4445,7 +4624,6 @@ impl Session {
             fuel: None,
             call_stack: Vec::new(),
         };
-        let new = &stmts[start..];
         let eval = if let (Some(_), Some((Statement::Discard(last), rest))) =
             (tail_span, new.split_last())
         {
@@ -4467,9 +4645,70 @@ impl Session {
         // Commit bindings only after all the new statements succeed. Never
         // execute earlier statements again, even when a new definition arrives.
         self.scope = env.remove(0).into_map();
-        self.inputs.push(input.to_owned());
+        self.effects = (program.operations.iter())
+            .filter_map(|operation| operation.name.text.rsplit("::").next())
+            .map(str::to_owned)
+            .collect();
+        if import {
+            self.imports.push(input.to_owned());
+        } else {
+            self.body += &item;
+            self.submissions = submission;
+        }
         Ok((result != UNIT).then(|| result.to_string()))
     }
+}
+
+/// Move the statements of every submission into the body of the session.
+/// The checker allows a value without a use only at the end, where the REPL
+/// prints it. It has printed the earlier ones, so they become `let _ = ...`.
+/// Returns how many `last` has and whether it ends with a value.
+fn assemble(program: &mut Program, last: usize) -> (usize, bool) {
+    let mut parts = BTreeMap::new();
+    let mut session = None;
+    for (i, function) in program.functions.iter_mut().enumerate() {
+        let Some(rest) = function
+            .name
+            .text
+            .strip_prefix("@::")
+            .and_then(|name| name.strip_prefix(SESSION))
+        else {
+            continue;
+        };
+        if rest.is_empty() {
+            function.name.text = "@session".into();
+            session = Some(i);
+        } else if let Some(n) = rest.strip_prefix('_').and_then(|n| n.parse::<usize>().ok())
+            && let ExprKind::Block(body, tail) =
+                std::mem::replace(&mut function.body.kind, ExprKind::Block(vec![], None))
+        {
+            parts.insert(n, (body, tail));
+        }
+    }
+    let added = parts.get(&last).map_or((0, false), |(body, tail)| {
+        (body.len() + usize::from(tail.is_some()), tail.is_some())
+    });
+    let statements = parts
+        .into_iter()
+        .flat_map(|(n, (body, tail))| {
+            let value = tail.map(|e| match n == last {
+                true => Statement::Discard(*e),
+                false => {
+                    let (span, kind) = (e.span, PatKind::Wild);
+                    Statement::Bind(Pattern { span, kind }, None, *e)
+                }
+            });
+            body.into_iter().chain(value)
+        })
+        .collect();
+    if let Some(i) = session {
+        program.functions[i].body.kind = ExprKind::Block(statements, None);
+    }
+    let holder = format!("@::{SESSION}_");
+    program
+        .functions
+        .retain(|f| !f.name.text.starts_with(&holder));
+    added
 }
 
 /// The name, argument and span of one `.concat(argument)`.

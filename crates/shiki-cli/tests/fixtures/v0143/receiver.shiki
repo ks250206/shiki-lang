@@ -1,0 +1,114 @@
+// Issue #1125. The last use of a receiver may be in its own arguments' call.
+struct B { n: String }
+
+fn free(b: B) -> String { "/" + b.n }
+async fn call(path: String) -> String effects { Async } { path }
+
+impl B {
+  fn path(self: Self) -> String { "/" + self.n }
+  fn key(self: Self, ok: Bool) -> Result[String, String] { if ok { Ok(self.path()) } else { Err("bad " + self.n) } }
+  fn plain(self: Self, path: String) -> String { self.n + path }
+  fn twin(self: Self) -> B { B { n: self.n + self.n } }
+  async fn call(self: Self, path: String) -> String effects { Async } { path }
+  async fn slow(self: Self, path: String) -> String effects { Async, Clock } {
+    await Task.sleep(1)
+    self.n + path
+  }
+  async fn request(self: Self, verb: String, path: String) -> Result[String, String] effects { Async, Clock } {
+    await Task.sleep(0)
+    Ok(verb + " " + self.n + path)
+  }
+  async fn get(self: Self, ok: Bool) -> Result[String, String] effects { Async, Clock } {
+    await self.request("GET", self.key(ok)?)
+  }
+  async fn make(self: Self, n: String) -> B effects { Async } { B { n: self.n + n } }
+}
+
+struct Box[T] { item: T, items: Array[T] }
+impl[T] Box[T] {
+  fn first(self: Self) -> T { self.items[0] }
+  async fn pick(self: Self, x: T, n: Int) -> Array[T] effects { Async } { self.items.push(x).push(self.item).take(n) }
+}
+
+struct Holder { b: B, bs: Array[B] }
+
+async fn table() effects { Async, Clock, Console } {
+  let b = B { n: "x" }
+  println(await b.call(b.path()))
+  let b = B { n: "x" }
+  println(await b.call("/" + b.n))
+  let b = B { n: "x" }
+  println(await b.call(free(b)))
+  let b = B { n: "x" }
+  let c = B { n: "x" }
+  println(await b.call(c.path()))
+  let b = B { n: "x" }
+  println(b.plain(b.path()))
+  let b = B { n: "x" }
+  println(await call(b.path()))
+  let b = B { n: "x" }
+  let p = b.path()
+  println(await b.call(p))
+}
+
+async fn nested() -> Result[Unit, String] effects { Async, Clock, Console } {
+  let b = B { n: "a" }
+  println(await b.slow(await b.slow(await b.call(b.path()))))
+  let b = B { n: "b" }
+  println(await b.slow(b.plain(b.plain(b.path()))))
+  let b = B { n: "c" }
+  println(await b.twin().slow(b.path()))
+  let b = B { n: "d" }
+  println(await (await b.make(b.path())).slow(b.n))
+  let b = B { n: "e" }
+  println(await b.request("PUT", b.key(true)?)?)
+  let b = B { n: "f" }
+  println(await b.get(true)?)
+  println(match await b.get(false) {
+    Ok(s) => s,
+    Err(e) => "error " + e,
+  })
+  let h = Holder { b: B { n: "g" }, bs: [B { n: "h" }, B { n: "i" }] }
+  println(await h.b.slow(h.b.path()))
+  println(await h.bs[1].slow(h.bs[0].path() + h.b.n))
+  let x = Box { item: "p", items: ["q", "r"] }
+  println((await x.pick(x.first(), x.items.len() + 2)).join(","))
+  let mut m = B { n: "m" }
+  m = await m.make(m.path())
+  m = await m.make(m.n)
+  println(m.n)
+  let mut last = ""
+  for i in 0..<3 {
+    let b = B { n: i.to_string() }
+    last = last + await b.slow(b.path() + last)
+  }
+  println(last)
+  let d = B { n: "k" }
+  let run = async fn() -> String effects { Async, Clock } { await d.slow(d.path()) }
+  println(await run())
+  Ok(())
+}
+
+async fn grouped() effects { Async, Clock, Console } {
+  let b = B { n: "x" }
+  let c = B { n: "y" }
+  let (p, q) = await Task.zip(b.slow(b.path()), c.slow("/" + c.n))
+  println(p + " " + q)
+  let b = B { n: "z" }
+  let (p, q) = await Task.zip(b.slow(free(b)), b.call(b.path()))
+  println(p + " " + q)
+  let b = B { n: "j" }
+  println((await Task.join(b.slow(b.path()), b.slow("/" + b.n))).join(" "))
+  let b = B { n: "t" }
+  println(match await Task.timeout(10000, b.slow(b.path())) {
+    Ok(s) => s,
+    Err(e) => e,
+  })
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console } {
+  await table()
+  await nested()?
+  await grouped()
+  Ok(())
+}

@@ -207,7 +207,7 @@ shiki build handler.shiki --target wasip2 -o handler.wasm
 wasmtime serve -S cli=n --addr 127.0.0.1:8080 handler.wasm
 ```
 
-Commands and socket-enabled handlers support persistent outbound `Tcp.connect` streams. Both command and HTTP components support `std.web` clients, HTTP body streaming and SSE. Grant HTTPS by exact hostname in `https_hosts`. See the [HTTP and TCP policy examples](../http/#outbound-tcp-and-https). Preview 1 rejects network operations with `SHK-B001`.
+Commands and socket-enabled handlers support persistent outbound `Tcp.connect` streams. Both command and HTTP components support `std.web` clients, HTTP body streaming and SSE. Grant HTTPS by exact hostname in `https_hosts`, as on [the interpreter and Native](../http/#https-by-hostname). See the [HTTP and TCP policy examples](../http/#outbound-tcp-and-https). Preview 1 rejects network operations with `SHK-B001`.
 
 Outbound operations require `Async` and `Network`. Build and run embed the destinations allowed by `--policy` in the guest. Rebuild after changing them. The default denies all destinations. Standalone hosts must also enable the required services, for example `wasmtime run -S http,inherit-network,allow-ip-name-lookup app.wasm` for a command using all three. Only grant ambient network access to trusted output. See [ADR 0337](https://github.com/ks250206/shiki-lang/blob/main/specification/0337-wasi-http-and-sockets-components.md).
 

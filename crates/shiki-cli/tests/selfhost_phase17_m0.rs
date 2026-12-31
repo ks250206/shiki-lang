@@ -308,7 +308,7 @@ fn requires_stage2_run_and_test_execute_without_stage0() {
         "test_ok failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let report = parse_first_json(&String::from_utf8_lossy(&out.stderr));
+    let report = parse_first_json(&String::from_utf8_lossy(&out.stdout));
     assert_eq!(report["passed"], 1, "{report}");
 
     fs::write(
@@ -324,7 +324,8 @@ fn requires_stage2_run_and_test_execute_without_stage0() {
     assert!(!out.status.success(), "test_fail should fail");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("SHK-R003"), "{stderr}");
-    assert!(stderr.contains("\"failed\":1"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"failed\":1"), "{stdout}");
 }
 
 #[test]
@@ -947,7 +948,7 @@ fn sibling_tests_dir_and_transitive_path_deps_trigger_requires_stage2() {
         "shiki test . with Stage 2 in tests/ failed: {}",
         String::from_utf8_lossy(&ok.stderr)
     );
-    let report = parse_first_json(&String::from_utf8_lossy(&ok.stderr));
+    let report = parse_first_json(&String::from_utf8_lossy(&ok.stdout));
     assert_eq!(report["passed"], 2, "{report}");
     let tests_list = report["tests"].as_array().expect("tests array");
     assert_eq!(
@@ -1432,7 +1433,10 @@ fn assist_json_guard_and_post_patch_recheck_and_comptime_derive() {
         "fn len[const N: Nat](v: Vector[Int, N]) -> Int { ?body }\nfn main() {}\n",
     )
     .unwrap();
-    let inspected = run_stage0(dir.path(), &["inspect", "hole_const.shiki"]);
+    let inspected = run_stage0(
+        dir.path(),
+        &["inspect", "hole_const.shiki", "--format=json"],
+    );
     assert!(
         inspected.status.success(),
         "initial inspect of ordinary hole file should succeed: {}",
@@ -1606,7 +1610,7 @@ fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module(
     let prove_stdout = String::from_utf8_lossy(&prove_out.stdout);
     let prove_stderr = String::from_utf8_lossy(&prove_out.stderr);
     assert!(
-        prove_stdout.contains("tests::answer")
+        prove_stdout.contains("tests.answer")
             && !prove_stderr.contains("SHK-B001")
             && !prove_stderr.contains("SHK-B002"),
         "`shiki prove --offline .` must ignore sibling tests/ Stage 2 syntax and prove src/tests.shiki:\nstdout: {prove_stdout}\nstderr: {prove_stderr}"
@@ -1620,7 +1624,7 @@ fn ordinary_run_and_build_ignore_sibling_tests_stage2_and_keep_src_tests_module(
         "shiki test . should run tests/s2.shiki via Stage 2: {}",
         String::from_utf8_lossy(&test_ok.stderr)
     );
-    let report = parse_first_json(&String::from_utf8_lossy(&test_ok.stderr));
+    let report = parse_first_json(&String::from_utf8_lossy(&test_ok.stdout));
     assert_eq!(report["passed"], 1, "{report}");
 
     let junit = run_stage2(&app, &stage, &["test", "--junit", "report.xml", "."]);

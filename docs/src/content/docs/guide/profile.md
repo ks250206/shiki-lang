@@ -66,7 +66,7 @@ fn main() effects { Console } {
 [0, 0, 0]
 ```
 
-インタプリタは通常の `Array[F64]` と `Array[Int]` を 1 要素 8 バイトの連続した領域に保持します。自動微分の追跡中の要素には、計算の履歴も保持できる表現を使います。汎用の処理で値の一覧が必要になると、読み取り用の一覧を追加で作る場合があります。数値だけのループでは、変数の位置と演算を先に決めて反復中に再利用します。ループの中のクロージャーや名前付き関数、構造体と列挙子のメソッドの呼び出しは呼び出し側に展開し、`return`、整数・文字のリテラルの `match`、`<<`・`>>` も同じ経路で実行します。型引数のない構造体と列挙型の値、`Option`、タプル、これらの配列も、フィールドの読み書き、構築、`==`、`match` と分解を含めて同じ経路で扱います。タスクや `Task.timeout` の中でも同じで、キャンセルは反復 256 回ごとに確かめます。ブレークポイントやカバレッジを記録する場合は、各式を順に評価します（[ADR 0224](https://github.com/ks250206/shiki-lang/blob/main/specification/0224-numeric-path-functions-return-match.md)、[ADR 0226](https://github.com/ks250206/shiki-lang/blob/main/specification/0226-numeric-path-in-tasks.md)、[ADR 0236](https://github.com/ks250206/shiki-lang/blob/main/specification/0236-numeric-path-values.md)）。
+インタプリタは通常の `Array[F64]` と `Array[Int]` を 1 要素 8 バイトの連続した領域に保持します。自動微分の追跡中の要素には、計算の履歴も保持できる表現を使います。汎用の処理で値の一覧が必要になると、読み取り用の一覧を追加で作る場合があります。数値だけのループでは、変数の位置と演算を先に決めて反復中に再利用します。ループの中のクロージャーや名前付き関数、構造体と列挙子のメソッドの呼び出しは呼び出し側に展開し、`return`、`?`、`assert`、整数・文字のリテラルの `match`、`<<`・`>>` も同じ経路で実行します。`iter()`、`enumerate()`、`zip()`、`step_by()`、`rev()` のループ、`c[i][j] += x` のような行列の要素への代入、`F32`・`I32` などの数値型、`Complex`、`Quantity[F64, …]` も対象です。型引数のない構造体と列挙型の値、`Option`、タプル、これらの配列も、フィールドの読み書き、構築、`==`、`match` と分解を含めて同じ経路で扱います。タスクや `Task.timeout` の中でも同じで、キャンセルは反復 256 回ごとに確かめます。ブレークポイントやカバレッジを記録する場合は、各式を順に評価します（[ADR 0224](https://github.com/ks250206/shiki-lang/blob/main/specification/0224-numeric-path-functions-return-match.md)、[ADR 0226](https://github.com/ks250206/shiki-lang/blob/main/specification/0226-numeric-path-in-tasks.md)、[ADR 0236](https://github.com/ks250206/shiki-lang/blob/main/specification/0236-numeric-path-values.md)）。
 
 ## クロージャーと一括演算のステンシルを比較する
 
@@ -157,6 +157,7 @@ shiki profile count.shiki --format json > profile.json
 | `runNs` | インタプリタでの実行時間 |
 | `functions[].inclusiveNs` | その関数を呼び出してから戻るまでの時間の合計。呼び出し先と待機時間を含みます。 |
 | `functions[].calls` | 正常に完了した呼び出しの数。`file` と `startByte` で宣言位置を識別します。 |
+| `functions[].inlinedCalls` | `calls` のうち、`packed` のループが展開した呼び出しの数。0 のときは省きます。その時間と割り当てはループとその周りの関数に入り、この行の `inclusiveNs` には入りません。 |
 
 時間の単位はナノ秒です。`main` の時間には `step` の時間が含まれます。再帰や並行タスクでも時間が重なるため、行を合計すると `runNs` を超えることがあります。`inclusiveNs` を `calls` で割ると、1 回あたりの平均が分かります。
 
@@ -179,7 +180,7 @@ shiki profile count.shiki --loops --format=json > loops.json
 | `entries`、`iterations` | ループに入った回数と本体を開始した回数の合計。空の範囲は 1 回入って 0 回反復します。`break` や `return` の回も数えます。 |
 | `inclusiveNs`、`selfNs` | ループの経過時間の合計と、各実行で直接の子ループの時間を引いた残りの合計です。数値ループのコンパイルとレジスタ準備はそのループの時間に含めません。 |
 | `intervalAllocations` | 関数と同じプロセス全体のヒープ割り当ての差分です。子ループ、並行タスク、測定処理の影響を含みますが、当該評価器のループ記録用の表とスタックの拡張は除きます。 |
-| `route`、`routeChangedByProfiling` | `packed` は数値用のレジスタ命令、`tree_walk` は式ごとの評価です。`--loops` は通常の `profile` の経路を保つため、後者のフィールドは `false` です。 |
+| `route`、`routeChangedByProfiling` | `packed` は数値用のレジスタ命令、`tree_walk` は式ごとの評価です。ループは、補助関数を呼ぶ場合も、計測しないときの評価器と同じ経路で実行します。後者のフィールドが `true`（表では `tree_walk*`）になるのは、通常の実行なら周りの関数全体をコンパイルするループだけです。計測時は時間を測るために関数の本体を評価するので、たとえば再帰呼び出しのあるループは通常の実行でだけ `packed` になります。関数ごとに最初の呼び出しで判定します。 |
 
 `while let` は条件がすべて成立した回だけを反復に数えます。ジェネレーターは `yield` で計測を中断し、次の要素を要求したときや反復を打ち切って後始末をするときに計測を再開します。再開時に `entries` は増えず、呼び出し側での処理はジェネレーターの時間や割り当てに含みません。
 

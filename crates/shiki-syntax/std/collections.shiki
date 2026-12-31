@@ -294,20 +294,24 @@ impl[T] RingBuffer[T] {
   pub fn is_full(self: Self) -> Bool { self.items.len() >= self.cap }
 
   pub fn push(self: Self, value: T) -> Self {
-    let mut q = self.items
-    if q.len() >= self.cap {
-      match q.pop_front() {
-        Some((_, rest)) => { q = rest },
-        None => (),
+    // Take the fields apart first: a later read of `self`, or a branch that
+    // keeps `items`, would share the deque and make every push copy it.
+    let RingBuffer { cap, items } = self
+    let kept = if items.len() < cap {
+      items
+    } else {
+      match items.pop_front() {
+        Some((_, rest)) => rest,
+        None => Deque.new(),
       }
     }
-    q = q.push_back(value)
-    RingBuffer.try_from[T](self.cap, q).unwrap()
+    RingBuffer.try_from[T](cap, kept.push_back(value)).unwrap()
   }
 
   pub fn pop_front(self: Self) -> Option[(T, Self)] {
-    match self.items.pop_front() {
-      Some((v, rest)) => Some((v, RingBuffer.try_from[T](self.cap, rest).unwrap())),
+    let RingBuffer { cap, items } = self
+    match items.pop_front() {
+      Some((v, rest)) => Some((v, RingBuffer.try_from[T](cap, rest).unwrap())),
       None => None,
     }
   }
@@ -381,15 +385,17 @@ fn split_edge(old: PrefixNode, leaf: PrefixNode, key: Array[String], start: Int)
   PrefixNode { path: leaf.path.substring(0, depth).unwrap(), depth, terminal: false, children }
 }
 
-fn insert_word(node: PrefixNode, leaf: PrefixNode, key: Array[String]) -> Option[PrefixNode] {
-  if node.depth == leaf.depth {
-    if node.terminal {
-      return None
-    }
-    return Some(PrefixNode { path: node.path, depth: node.depth, terminal: true, children: node.children })
+// `node` with the word of `leaf`, and whether the word is new. Every level
+// takes its node apart and leaves `leaf` in the place of the child it descends
+// into, so nothing else holds that child and its own children change in place.
+fn insert_word(node: PrefixNode, leaf: PrefixNode, key: Array[String]) -> (PrefixNode, Bool) {
+  let PrefixNode { path, depth, terminal, children } = node
+  if depth == leaf.depth {
+    return (PrefixNode { path, depth, terminal: true, children }, !terminal)
   }
-  let c = edge_char(leaf.path, key, node.depth)
-  let mut children = node.children
+  let c = edge_char(leaf.path, key, depth)
+  let mut children = children
+  let mut added = true
   let i = child_index(children, c)
   if i == children.len() {
     children = children.push((c, leaf))
@@ -397,14 +403,16 @@ fn insert_word(node: PrefixNode, leaf: PrefixNode, key: Array[String]) -> Option
     children = children.slice(0, i).unwrap().push((c, leaf)).concat(children.slice(i, children.len()).unwrap())
   } else {
     let old = children[i].1
-    let child = if leaf.path.starts_with(old.path) {
-      insert_word(old, leaf, key)?
+    if leaf.path.starts_with(old.path) {
+      children[i] = (c, leaf)
+      let (child, fresh) = insert_word(old, leaf, key)
+      children[i] = (c, child)
+      added = fresh
     } else {
-      split_edge(old, leaf, key, node.depth + 1)
+      children[i] = (c, split_edge(old, leaf, key, depth + 1))
     }
-    children[i] = (c, child)
   }
-  Some(PrefixNode { path: node.path, depth: node.depth, terminal: node.terminal, children })
+  (PrefixNode { path, depth, terminal, children }, added)
 }
 
 // Save only unvisited siblings. The output array stays in the traversal
@@ -421,10 +429,9 @@ impl PrefixSet {
   pub fn insert(self: Self, word: String) -> Self {
     let key = index_path(word)
     let leaf = PrefixNode { path: word, depth: word.len(), terminal: true, children: [] }
-    match insert_word(self.root, leaf, key) {
-      Some(root) => PrefixSet { root, size: self.size + 1 },
-      None => self,
-    }
+    let PrefixSet { root, size } = self
+    let (root, added) = insert_word(root, leaf, key)
+    PrefixSet { root, size: if added { size + 1 } else { size } }
   }
 
   // Follow the discriminating characters and verify the skipped parts

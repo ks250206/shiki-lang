@@ -694,7 +694,7 @@ struct Row { x: Int }
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    let summary: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(summary["passed"], 1);
 }
 
@@ -717,7 +717,7 @@ fn encode(s: String) -> Result[String, String] { Json.encode(s) }
         .output()
         .unwrap();
     assert!(test.status.success(), "{test:?}");
-    let summary: serde_json::Value = serde_json::from_slice(&test.stderr).unwrap();
+    let summary: serde_json::Value = serde_json::from_slice(&test.stdout).unwrap();
     assert_eq!(summary["passed"], 1);
 }
 
@@ -756,7 +756,7 @@ import helper
             .output()
             .unwrap();
         assert!(test.status.success(), "{test:?}");
-        let summary: serde_json::Value = serde_json::from_slice(&test.stderr).unwrap();
+        let summary: serde_json::Value = serde_json::from_slice(&test.stdout).unwrap();
         assert_eq!(summary["passed"], 1);
         let bench = command(dir, false)
             .args(["bench", ".", "--iterations", "1", "--warmup", "0"])

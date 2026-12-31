@@ -3177,6 +3177,7 @@ function method(ctx, v, op, args, bits, span) {
     case "atan2": return fmAtan2(v, a);
     case "hypot": return fmHypot(v, a);
     case "total_cmp": return totalCmp(v, a);
+    case "cmp": return BigInt(floatOrder(v, a));
     case "round": return roundAway(v);
     case "signum": return Number.isNaN(v) ? NaN : (v < 0 || Object.is(v, -0) ? -1 : 1);
     case "pow": case "powi": return scalarPower(v, a, span);
@@ -3601,12 +3602,11 @@ function method(ctx, v, op, args, bits, span) {
       return op === "count" ? index : none();
     }
     case "range": case "range_inclusive": {
-      const values = [];
-      for (const key of iterable(v)) {
-        const upper = keyCompare(key, b);
+      const values = [], cache = sortedKeys(v);
+      for (let i = keySlot(cache, a); i < cache.keys.length; i++) {
+        const key = cache.keys[i], upper = keyCompare(key, b);
         if (upper > 0 || (upper === 0 && op === "range")) break;
-        if (keyCompare(key, a) >= 0)
-          values.push(v instanceof Map ? variant("@tuple", [key, v.get(key)], span) : key);
+        values.push(v instanceof Map ? variant("@tuple", [key, v.get(key)], span) : key);
       }
       return method(ctx, array(values, span), "iter", [], 0, span);
     }

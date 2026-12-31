@@ -457,6 +457,22 @@ fn main() {
   }
   let rounded = linalg.from_rows([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]).unwrap()
   assert linalg.det(rounded).unwrap() == 0.0
+  // The limit of a pivot neither overflows nor vanishes at the ends of F64.
+  let wide = linalg.from_rows([[1e308, 0.0], [0.0, 1e-308]]).unwrap()
+  assert (linalg.det(wide).unwrap() - 1.0).abs() < 1e-15
+  assert linalg.solve(wide, [1e308, 1e-308]).unwrap() == [1.0, 1.0]
+  assert linalg.inv(wide).unwrap().to_flat() == [1.0 / 1e308, 0.0, 0.0, 1.0 / 1e-308]
+  assert linalg.least_squares(wide, [1e308, 1e-308]).unwrap() == [1.0, 1.0]
+  let mut huge = Array.filled(40000, 0.0)
+  for i in 0..<200 { huge[i * 201] = 1e306 }
+  let huge = linalg.from_flat(200, 200, huge).unwrap()
+  assert linalg.solve(huge, Array.filled(200, 1e306)).unwrap() == Array.filled(200, 1.0)
+  assert linalg.least_squares(huge, Array.filled(200, 1e306)).unwrap() == Array.filled(200, 1.0)
+  let subnormal = linalg.from_rows([[1e-310, 3e-310], [1e-310 / 3.0, 1e-310]]).unwrap()
+  assert linalg.det(subnormal).unwrap() == 0.0
+  assert linalg.solve(subnormal, [1e-310, 1e-310]) == Err("matrix is singular")
+  assert linalg.inv(subnormal).is_err()
+  assert linalg.least_squares(subnormal, [1e-310, 1e-310]) == Err("rank-deficient matrix in least_squares")
   // Running out of Jacobi sweeps is an error.
   let m = linalg.from_rows([[2.0, 1.0, 1.0], [1.0, 2.0, 1.0], [1.0, 1.0, 2.0]]).unwrap()
   assert linalg.jacobi_eigen(m, 1, 1e-12).is_err()

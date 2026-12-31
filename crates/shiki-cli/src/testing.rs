@@ -63,6 +63,16 @@ impl Options {
     }
 }
 
+/// What the reports need to know about the package under test.
+#[derive(Clone, Copy)]
+pub(crate) struct Origin<'a> {
+    /// The name a linked name has in the source.
+    pub rename: &'a dyn Fn(&str) -> String,
+    /// Whether a source file is part of the selected package. The tests of
+    /// its dependencies belong to their own `shiki test`.
+    pub owned: &'a dyn Fn(&str) -> bool,
+}
+
 /// Writes test output through and keeps a copy for the JUnit report.
 struct Tee<'a> {
     out: &'a mut dyn Write,
@@ -82,15 +92,24 @@ impl Write for Tee<'_> {
     }
 }
 
+/// What the tests may do on the host (#1164). Without a policy that is
+/// nothing, as the portable runner has it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) type Policy = std::sync::Arc<shiki_interpreter::Policy>;
+#[cfg(target_family = "wasm")]
+pub(crate) type Policy = std::convert::Infallible;
+
 /// Run the selected tests and report them. `Err` is a load-time problem of
 /// the run itself, such as an unwritable report file.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     checked: &Checked<'_>,
     sources: &[(String, String)],
     entry: &Path,
     json: bool,
     options: &Options,
-    rename: &dyn Fn(&str) -> String,
+    policy: Option<Policy>,
+    origin: Origin<'_>,
 ) -> Fallible<ExitCode> {
     let mut execution = Duration::ZERO;
     run_on(
@@ -100,7 +119,8 @@ pub(crate) fn run(
         entry,
         json,
         options,
-        rename,
+        policy,
+        origin,
         &mut execution,
     )
 }
@@ -118,7 +138,7 @@ pub(crate) fn run_jit(
     entry: &Path,
     json: bool,
     options: &Options,
-    rename: &dyn Fn(&str) -> String,
+    origin: Origin<'_>,
     execution: &mut Duration,
 ) -> Fallible<ExitCode> {
     run_on(
@@ -128,7 +148,8 @@ pub(crate) fn run_jit(
         entry,
         json,
         options,
-        rename,
+        None,
+        origin,
         execution,
     )
 }
@@ -202,28 +223,30 @@ fn run_on(
     entry: &Path,
     json: bool,
     options: &Options,
-    rename: &dyn Fn(&str) -> String,
+    policy: Option<Policy>,
+    origin: Origin<'_>,
     execution: &mut Duration,
 ) -> Fallible<ExitCode> {
     let mut plan = checked.test_plan()?;
-    #[cfg(not(target_family = "wasm"))]
-    if let Some(path) = &options.scope {
-        // Imports may carry their own tests. Exclude those before applying
-        // --filter, --list, --failed, or compiling selected JIT entries.
-        let selected: Vec<_> = sources
-            .iter()
-            .map(|(file, _)| {
-                Path::new(file).starts_with(path)
-                    && fs::canonicalize(file).is_ok_and(|file| file.starts_with(path))
-            })
-            .collect();
-        plan.retain(|case| selected[case.span.file]);
-    }
+    // Imports may carry their own tests. Exclude those before applying
+    // --filter, --list, --failed, or compiling selected JIT entries.
+    let covered = |file: &str| {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(path) = &options.scope
+            && !(Path::new(file).starts_with(path)
+                && fs::canonicalize(file).is_ok_and(|file| file.starts_with(path)))
+        {
+            return false;
+        }
+        (origin.owned)(file)
+    };
+    let selected: Vec<_> = sources.iter().map(|(file, _)| covered(file)).collect();
+    plan.retain(|case| selected[case.span.file]);
     // Integration tests in a package's tests/ come from an internal
     // package; name them `tests.file...` as the user wrote the path.
     for case in &mut plan {
-        case.name = rename(&case.name);
-        case.module = rename(&case.module);
+        case.name = (origin.rename)(&case.name);
+        case.module = (origin.rename)(&case.module);
     }
     // Those places are in the text as written, so show all places there.
     #[cfg(not(target_family = "wasm"))]
@@ -293,7 +316,7 @@ fn run_on(
             }
         }
         if json {
-            eprintln!("{}", json!({"schemaVersion":1,"event":"list","tests":rows}));
+            crate::test_report::print_list(rows);
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -319,6 +342,7 @@ fn run_on(
     });
     #[cfg(not(target_family = "wasm"))]
     {
+        run_options.policy = policy;
         run_options.coverage = probes
             .as_ref()
             .map(|p| shiki_interpreter::Probes::new(p.iter().map(|(span, _)| *span)));
@@ -367,13 +391,14 @@ fn run_on(
         let mut output = vec![];
         let started = Instant::now();
         // Like cargo test, keep the output of a test and show it only when
-        // the test fails; --no-capture streams it (ADR 0131).
+        // the test fails; --no-capture streams it (ADR 0131). With JSON it is
+        // the `stdout` of the test in the summary, which owns stdout.
         let result = match engine {
             #[cfg(not(target_family = "wasm"))]
             Engine::Jit(jit, places) => {
                 use shiki_interpreter::native_codegen::jit::Deadline;
                 let timeout = case.timeout_ms.or(run_options.timeout_ms);
-                let capture_jit = !options.no_capture || crate::json_capture::is_active();
+                let capture_jit = !options.no_capture || json || crate::json_capture::is_active();
                 jit.call_uncounted(
                     natives[_index].unwrap(),
                     timeout.map(Deadline::after),
@@ -391,7 +416,7 @@ fn run_on(
             Engine::Interpreter if options.no_capture && crate::json_capture::is_active() => {
                 checked.run_test_case(case, &mut output, &run_options)
             }
-            Engine::Interpreter if options.no_capture => {
+            Engine::Interpreter if options.no_capture && !json => {
                 let mut lock = stdout.lock();
                 let mut tee = Tee {
                     out: &mut lock,
@@ -416,27 +441,28 @@ fn run_on(
                 }
             }
             Ok(None) => (None, None),
-            Err(diagnostic) => (
-                None,
-                Some(Failure {
-                    diagnostic,
-                    diff: vec![],
-                }),
-            ),
+            Err(mut diagnostic) => {
+                if let Some(hint) = permission_hint(&diagnostic.message) {
+                    diagnostic.message = format!("{}; {hint}", diagnostic.message);
+                }
+                (
+                    None,
+                    Some(Failure {
+                        diagnostic,
+                        diff: vec![],
+                    }),
+                )
+            }
         };
         if let Some(failure) = &failure {
             if !options.no_capture && !output.is_empty() {
                 #[cfg(not(target_family = "wasm"))]
-                if crate::json_capture::push_test_output(
+                let captured = crate::json_capture::push_test_output(
                     String::from_utf8_lossy(&output).into_owned(),
-                ) {
-                    // Captured into structured workspace JSON output instead of raw stdout.
-                } else {
-                    let mut lock = stdout.lock();
-                    let _ = lock.write_all(&output).and_then(|()| lock.flush());
-                }
+                );
                 #[cfg(target_family = "wasm")]
-                {
+                let captured = false;
+                if !captured && !json {
                     let mut lock = stdout.lock();
                     let _ = lock.write_all(&output).and_then(|()| lock.flush());
                 }
@@ -461,7 +487,8 @@ fn run_on(
     let selection = options.filter.is_some() || options.failed;
     #[cfg(target_family = "wasm")]
     let selection = options.filter.is_some();
-    let declared = (options.update && !selection).then(|| declared_snapshots(&cases, sources));
+    let declared =
+        (options.update && !selection).then(|| declared_snapshots(&cases, sources, covered));
     snapshots.save(declared.as_ref())?;
     // Write every report before the summary, so that a summary is the last
     // line of a run that wrote all of its files.
@@ -487,6 +514,15 @@ fn run_on(
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// How to allow an operation that a test was denied.
+fn permission_hint(message: &str) -> Option<&'static str> {
+    // `shiki test` has no option for the input of a program.
+    if message.contains("permission denied: Cli.") {
+        return Some("a test has no program arguments or standard input");
+    }
+    super::permission_hint(message)
 }
 
 fn print_failure(case: &TestCase, failure: &Failure, sources: &[(String, String)], json: bool) {

@@ -146,9 +146,17 @@ impl<'a> Vm<'a> {
             if let ExprKind::Method(base, method, args) = &expr.kind
                 && !crate::check::handler_shape(base, method)
             {
-                let receiver = self.suspend(base, env).await?;
-                let mut values = vec![receiver];
-                values.extend(self.arguments(args, env).await?);
+                // As in `suspend`: the arguments may read a variable receiver
+                // too, and only its last use moves the value (ADR 0105).
+                let values = if crate::uniqueness::late_receiver(base, args) {
+                    let mut values = self.arguments(args, env).await?;
+                    values.insert(0, self.suspend(base, env).await?);
+                    values
+                } else {
+                    let mut values = vec![self.suspend(base, env).await?];
+                    values.extend(self.arguments(args, env).await?);
+                    values
+                };
                 let f = self
                     .user_method(&values[0], &method.text)
                     .expect("checked async method");

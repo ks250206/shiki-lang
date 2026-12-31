@@ -171,9 +171,10 @@ fn path_sources_and_registry_diamonds_share_verified_snapshots() {
     fs::write(app.join("src/main.shiki"),"import wrapper\nimport other\nfn main() effects { Console } { println(wrapper.f()+other.f()) }").unwrap();
     run(app, LOCK);
     assert_eq!(run(app, &["run", "--locked"]).stdout, b"40\n");
+    // The test in the dependency `numbers` is not one of this package (#1134).
     assert_eq!(
         run(app, &["test", "--offline"]).stderr,
-        b"1 test(s) passed\n"
+        b"no tests found; mark a function with @test\n"
     );
     let bom = json_out(run(app, &["sbom"]));
     assert_eq!(bom["components"].as_array().unwrap().len(), 3);
@@ -509,7 +510,8 @@ fn profile_counts_more_allocation_traffic_for_a_loop_and_rejects_incomplete_runs
     let dir = tmp.path();
     let file = dir.join("main.shiki");
     let profile = |end| {
-        fs::write(&file,format!("fn step(n:Int)->Int {{ n+1 }} fn main() {{ let mut n=0\n while n < {end} {{ n=step(n) }} }}")).unwrap();
+        // The loop inlines the call as in a run, so only the text allocates.
+        fs::write(&file,format!("fn step(n:Int)->Int {{ n+1 }} fn main() {{ let mut n=0\n let mut s=\"\"\n while n < {end} {{ n=step(n)\n s=s+\"x\" }} }}")).unwrap();
         json_out(run(dir, &["profile", "main.shiki"]))
     };
     let once = profile(1);
@@ -675,6 +677,56 @@ fn main() effects { Console } { println(kernels(16)) }
     assert!(!text.contains("private"));
     invoke(dir, &["run", "main.shiki", "--loops"], false);
     invoke(dir, &["profile", "main.shiki", "--loops", "--loops"], false);
+}
+
+#[test]
+fn profile_loops_keep_the_route_of_a_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    // A helper call stays packed (#1160). A recursive one is packed only in
+    // a run, which compiles the whole function.
+    let source = r#"fn helper(x: F64) -> F64 { x * x + 1.0 }
+fn calls(a: Array[F64]) -> F64 {
+  let mut s = 0.0
+  for i in 0..<a.len() { s += helper(a[i]) }
+  s
+}
+fn leaves(n: Int) -> Int {
+  if n == 0 { return 1 }
+  let mut s = 0
+  for i in 0..<2 { s += leaves(n - 1) }
+  s
+}
+fn main() effects { Console } { println((calls(Array.filled(50, 0.5)), leaves(3))) }
+"#;
+    fs::write(dir.join("main.shiki"), source).unwrap();
+    let report = json_out(run(
+        dir,
+        &["profile", "main.shiki", "--loops", "--format=json"],
+    ));
+    let rows = report["loops"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for (row, (function, route, changed)) in rows
+        .iter()
+        .zip([("calls", "packed", false), ("leaves", "tree_walk", true)])
+    {
+        assert_eq!(row["function"], function);
+        assert_eq!(row["route"], route);
+        assert_eq!(row["routeChangedByProfiling"], changed);
+    }
+    for (row, (name, calls, inlined)) in report["functions"].as_array().unwrap().iter().zip([
+        ("helper", 50, json!(50)),
+        ("calls", 1, Value::Null),
+        ("leaves", 15, Value::Null),
+        ("main", 1, Value::Null),
+    ]) {
+        assert_eq!(row["name"], name);
+        assert_eq!(row["calls"], calls);
+        assert_eq!(row["inlinedCalls"], inlined);
+    }
+    let text = String::from_utf8(run(dir, &["profile", "--loops", "main.shiki"]).stdout).unwrap();
+    assert!(text.contains("calls for packed 1 50"), "{text}");
+    assert!(text.contains("leaves for tree_walk* "), "{text}");
 }
 
 #[test]

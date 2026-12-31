@@ -103,6 +103,8 @@ shiki kernel examples/equality.shiki --certificate equality.json
 shiki model examples/workflow.json
 ```
 
+`shiki model --help` で入力の形式を確認できます。`transitions` の要素は `{"from": "draft", "event": "submit", "to": "review"}` とも書けます。[`std.fsm`](../../reference/std/fsm/) の `Transition` を `Json.encode` した形と同じで、`event` は検査に影響しません。
+
 この例では `safe` と到達できる3状態が返ります。`transitions` に `["review", "withdrawn"]` を加えると、禁止状態への最短経路 `draft → review → withdrawn` を返します。終了状態以外で遷移先がない場合は `deadlock` です。レビューと差し戻しを繰り返す可能性があるため、必ず公開されるという保証はありません。
 
 ## すべての経路でいつか公開されるか

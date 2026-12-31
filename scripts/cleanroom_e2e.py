@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -267,24 +268,24 @@ def verify_package_tests(work, cli, run):
         "tests.root_case",
         "tests.nested.deep.deep_ok",
     ]
-    direct = json.loads(run(cli, "test", pkg, "--format=json").stderr)
+    direct = json.loads(run(cli, "test", pkg, "--format=json").stdout)
     require(direct["passed"] == 6 and [t["name"] for t in direct["tests"]] == expected,
             f"unexpected cleanroom package test summary: {direct}")
-    junit = json.loads(run(cli, "test", pkg, "--junit", pkg / "report.xml", "--format=json").stderr)
+    junit = json.loads(run(cli, "test", pkg, "--junit", pkg / "report.xml", "--format=json").stdout)
     require(junit["passed"] == 6 and [t["name"] for t in junit["tests"]] == expected,
             f"unexpected cleanroom junit package test summary: {junit}")
     # Direct failure must populate the failed-test record for immediate `--failed`.
     deep.write_text("import pkg_e2e as p\n\n@test fn deep_ok() { assert p.double(3) == 7 }\n",
                     encoding="utf-8")
-    fail_lines = [json.loads(line) for line in run(cli, "test", pkg, "--format=json", fails=True).stderr.splitlines() if line]
+    fail_lines = [json.loads(line) for line in run(cli, "test", pkg, "--format=json", fails=True).stdout.splitlines() if line]
     require(fail_lines[-1]["failed"] == 1 and fail_lines[-1]["failures"] == ["tests.nested.deep.deep_ok"],
             f"unexpected direct failure summary: {fail_lines}")
-    rerun_lines = [json.loads(line) for line in run(cli, "test", pkg, "--failed", "--format=json", fails=True).stderr.splitlines() if line]
+    rerun_lines = [json.loads(line) for line in run(cli, "test", pkg, "--failed", "--format=json", fails=True).stdout.splitlines() if line]
     require(rerun_lines[-1]["failed"] == 1 and rerun_lines[-1]["skipped"] == 5 and rerun_lines[-1]["failures"] == ["tests.nested.deep.deep_ok"],
             f"unexpected --failed rerun summary: {rerun_lines}")
     deep.write_text(valid_deep, encoding="utf-8")
     run(cli, "test", pkg, "--format=json")
-    cleared = json.loads(run(cli, "test", pkg, "--failed", "--format=json").stderr)
+    cleared = json.loads(run(cli, "test", pkg, "--failed", "--format=json").stdout)
     require(cleared["passed"] == 0 and cleared["skipped"] == 6,
             f"expected cleared --failed record: {cleared}")
     deep.write_text('fn bad() -> Int { "nope" }\n', encoding="utf-8")
@@ -342,6 +343,19 @@ def verify_gpu(work, cli, env):
         print("GPU native: adapter unavailable, verified SHK-B002", flush=True)
 
 
+def unlink_after_exit(path, attempts=5, delay=0.2):
+    """Remove an executable that has just exited. On Windows, a virus scan can
+    keep the file open for a moment (WinError 32), so try again a few times."""
+    for left in reversed(range(attempts)):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if not WINDOWS or not left:
+                raise
+            time.sleep(delay)
+
+
 def verify_offline_isolation(env, node, work=None):
     """When SHIKI_OFFLINE_VERIFY=1, assert outbound non-loopback TCP fails for Python, Node, and dynamic binaries."""
     if os.environ.get("SHIKI_OFFLINE_VERIFY") != "1":
@@ -375,7 +389,7 @@ def verify_offline_isolation(env, node, work=None):
                 "offline isolation breach: dynamically created executable opened an outbound connection to 1.1.1.1:443",
             )
         finally:
-            dynamic_probe.unlink(missing_ok=True)
+            unlink_after_exit(dynamic_probe)
 
 
 def exercise(work, cli, version, revision=None):
@@ -448,7 +462,7 @@ def exercise(work, cli, version, revision=None):
     run(cli, "fmt", "--check", sample)
     suite = work / "suite.shiki"
     suite.write_text("@test fn works() { assert true }\n@bench fn add() { assert 1 + 1 == 2 }\n", encoding="utf-8")
-    summary = json.loads(run(cli, "test", suite, "--format=json").stderr)
+    summary = json.loads(run(cli, "test", suite, "--format=json").stdout)
     require(summary["passed"] >= 1, summary)
     verify_package_tests(work, cli, run)
     report = json.loads(run(cli, "bench", suite, "--iterations", "10", "--format=json").stdout)

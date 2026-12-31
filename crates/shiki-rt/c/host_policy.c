@@ -630,6 +630,7 @@ static int policy_document(char **p, HostPolicy *policy) {
         {"starts", policy_starts, 0},
         {"c_functions", policy_grants, 0},
         {"network", policy_provider, GRANT_LIST},
+        {"https_hosts", policy_provider, GRANT_LIST},
         {"listen", policy_provider, GRANT_LIST},
         {"http_clients", policy_provider, GRANT_LIST},
         {"tcp_listen", policy_provider, GRANT_LIST},

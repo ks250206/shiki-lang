@@ -281,7 +281,8 @@ def check_diagnostics():
             require(a==code.encode().index(token.encode()),item)
     source(path,'fn main() {}')
     p = run('check',path,'--format','json','--all')
-    require(not p.stderr and not p.stdout, (p.stdout,p.stderr))
+    ok = {'schemaVersion':1,'command':'check','status':'ok','diagnostics':[]}
+    require(not p.stderr and json.loads(p.stdout)==ok, (p.stdout,p.stderr))
     run('unrecognized-subcommand',status=2)
     run('check',path,'--unknown',status=2)
     run('check',path,'--locked',status=2)

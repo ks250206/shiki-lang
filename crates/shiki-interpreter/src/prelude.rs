@@ -900,6 +900,8 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::F64, "to_fixed") => (vec![Int], Ty::Option(Box::new(Ty::String))),
         (Ty::Narrow(_) | Ty::F64, "is_finite") => (vec![], Bool),
         (Ty::Narrow(_) | Ty::F64, "total_cmp") => (vec![ty.clone()], Int),
+        // The order of `sorted` (ADR 0091): every NaN is equal and comes last.
+        (Ty::Narrow(_) | Ty::F64, "cmp") => (vec![ty.clone()], Int),
         (Ty::Narrow(_) | Ty::Fixed(_), "to_f64") => (vec![], Ty::F64),
         (Ty::F64, op) if let Some(dt) = Dtype::conversion(op) => (vec![], Ty::Narrow(dt)),
         (Int | Ty::String, op) if let Some(w) = Width::conversion(op) => {

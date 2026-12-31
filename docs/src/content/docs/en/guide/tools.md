@@ -4,7 +4,7 @@ description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, c
 ---
 
 - **VS Code & LSP**: Install the extension from `editors/vscode` or point any LSP-capable editor to `shiki lsp` for diagnostics, navigation, and completion. The [LSP guide](../lsp/) shows how to enable type hints and compares the Stage 2 and Stage 0 backends.
-- **Interactive REPL**: `shiki repl` evaluates expressions, shows types, and supports multi-line declarations.
+- **Interactive REPL**: `shiki repl` evaluates expressions, shows types, and supports multi-line declarations. Enter `import std.math` on a line of its own to use a standard module or a `.shiki` file in the current directory. Interpolated strings such as `f"{1 + 1}"` need the distributed Stage 2 CLI; a Stage 0-only build reports `SHK-B002`.
 - **Multi-error & SQL Policy Checking**:
   ```sh
   shiki check src/ --all --format json
@@ -12,7 +12,7 @@ description: Set up VS Code, shiki lsp, shiki repl, shiki notebook, shiki mcp, c
   ```
 - **Runtime Trap Backtraces**: set `SHIKI_BACKTRACE=1` (or `full`) to include full call stacks (including dependency aliases, methods, associated constants, closures, and async tasks) in `shiki run`, `shiki test`, `--watch`, and `--format json`.
 - **Reactive Notebooks**: `shiki notebook serve analysis.shiki` opens a token-protected local notebook UI; export static HTML with `--html` or Jupyter `.ipynb` with `--ipynb`.
-- **Linter, `--fix` Safety & `[lint]` Severities**: With the distributed Stage 2 CLI, `shiki lint [PATH] [--fix]` performs Stage 2 semantic lint checks (`SHK-W001`–`SHK-W013`, including Phase 17 syntax such as `affine struct ... invariant`, `local` borrows, `const N: Nat`, and `dyn Generic[Int]`). Packages can configure per-rule severities in `shiki.toml` under `[lint]` using rule codes (`SHK-W001`–`SHK-W013`) or names (`unused_parameter`, `formatting`, `unused_variable`, `unused_mut`, `unused_import`, `dead_function`, `unreachable_code`, `invalid_allow`, `unreachable_arm`, `lost_groups`, `unused_result`, `discarded_sleep`, `nested_await`) set to `"allow"` (suppress), `"warn"` (emit warning, exit 0), or `"deny"` (emit error, exit 1). `--fix` safely applies fixes on exact authored spans and refuses non-exact synthetic (macro-expanded) or transformed spans—reporting `note[lint-fix-skipped]` (text) or `skippedFixes` (JSON)—instead of corrupting source files. Stage 0-only builds fail closed with `SHK-B002` on Phase 17 packages.
+- **Linter, `--fix` Safety & `[lint]` Severities**: With the distributed Stage 2 CLI, `shiki lint [PATH] [--fix]` performs Stage 2 semantic lint checks (`SHK-W001`–`SHK-W013`, including Phase 17 syntax such as `affine struct ... invariant`, `local` borrows, `const N: Nat`, and `dyn Generic[Int]`). Packages can configure per-rule severities in `shiki.toml` under `[lint]` using rule codes (`SHK-W001`–`SHK-W013`) or names (`unused_parameter`, `formatting`, `unused_variable`, `unused_mut`, `unused_import`, `dead_function`, `unreachable_code`, `invalid_allow`, `unreachable_arm`, `lost_groups`, `unused_result`, `discarded_sleep`, `nested_await`) set to `"allow"` (suppress), `"warn"` (emit warning, exit 0), or `"deny"` (emit error, exit 1). A formatting difference (`SHK-W002`) alone exits with 0. Add `--deny-warnings` to fail on every warning. `--fix` safely applies fixes on exact authored spans and refuses non-exact synthetic (macro-expanded) or transformed spans—reporting `note[lint-fix-skipped]` (text) or `skippedFixes` (JSON)—instead of corrupting source files. Stage 0-only builds fail closed with `SHK-B002` on Phase 17 packages.
 - **API Documentation (`shiki doc`)**: `shiki doc [PATH] [--format json]` uses Stage 2's versioned query API to emit Markdown or JSON API docs for `pub` types (including `affine struct` with `invariant` and private-field masking), traits (including generic traits), effects, functions with `requires`/`ensures`/`decreases` contracts, constants, theorems, and `pub import` re-exports. Stage 0-only builds fail closed with `SHK-B002` on Phase 17 packages.
 - **AI Agent Integration**: `shiki mcp` exposes compiler checking, inspection (`shiki inspect`), and typed-hole patching (`shiki patch`) over stdio MCP.
 - **Core IR verifier & dump (contributors)**: inside `shiki-interpreter`, `ir::verify` checks a typed Core IR program ([ADR 0258](https://github.com/ks250206/shiki-lang/blob/main/specification/0258-two-stage-typed-ir.md)) before anything executes it. It returns `Verified` only when every check passes, and otherwise a list of `Violation`s sorted by function, block and instruction. The checks cover undefined or non-dominating uses, mismatched block-argument counts or types, non-`Bool` conditions, wrong return types, duplicate or missing `Switch` cases, open blocks and edges into the entry block. `ir::dump_core` prints the same program as the same byte-identical text every time:
@@ -45,9 +45,61 @@ fn zero_input() {
 
 Inside a package, pass a path such as `shiki test tests/foo.shiki` or `shiki test tests/` to [run only those tests](../../reference/cli/#test-part-of-a-package). Dependencies come from the enclosing `shiki.toml`.
 
+## Test code that uses a database or the network
+
+Tests may not touch the host by default: `Db.query`, for example, returns `Err("permission denied: Db.query")`. Pass a policy with `--policy` to allow what they need. It is read like the one of `shiki run`.
+
+```shiki policy title="jobs.shiki"
+struct Job { name: String }
+
+@before_each
+async fn clear() effects { Async, Database } {
+  let cleared = await Db.execute("app", "clear", ())
+  assert cleared.is_ok()
+}
+
+@test
+async fn stores_a_job_once() effects { Async, Database } {
+  assert await Db.execute("app", "add", "mail") == Ok(1)
+  assert (await Db.execute("app", "add", "mail")).is_err()
+  let jobs: Result[Array[Job], String] = await Db.query("app", "all", ())
+  assert jobs == Ok([Job { name: "mail" }])
+}
+```
+
+```json title="test-policy.json"
+{
+  "databases": {
+    "app": {
+      "driver": "sqlite",
+      "path": "test.db",
+      "statements": {
+        "clear": "DELETE FROM job",
+        "add": "INSERT INTO job VALUES (?)",
+        "all": "SELECT name FROM job"
+      }
+    }
+  }
+}
+```
+
+```sh
+python3 -c 'import sqlite3; sqlite3.connect("test.db").execute("CREATE TABLE job (name TEXT PRIMARY KEY)")'
+shiki test jobs.shiki --policy test-policy.json
+```
+
+```text title="Output"
+1 test(s) passed
+```
+
+- Tests run one after another, in the order they are written. What one leaves in a database or file is there for the next, so clear it in `@before_each`. Use a database made for tests.
+- Files made by `Fs.create_temp_file` or `Fs.create_temp_dir`, also in `@before_each`, last until the `@after_each` of that test has run.
+- With `--workspace`, every member gets the same policy. Test a member with `-p NAME` to give it one of its own.
+- Such tests run on the interpreter. `--target jit` does not take a policy. `--filter`, `--failed`, `--watch` and `--junit` work as usual.
+
 ## Run Stage 2 tests in CI
 
-The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case.
+The Stage 2 compiler expands `@test` declarations into a versioned `TestPlan` (`schemaVersion: 1`). List cases before running them to see IDs, names, locations, hooks, parameters, snapshot flags and timeout overrides. Listing includes `@test(ignore)` and `@test(skip)` and never runs a case. With `--format json`, the list and the summary go to stdout and the diagnostics of failed tests to stderr.
 
 ```sh
 shiki test . --list --format json

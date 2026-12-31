@@ -48,6 +48,7 @@ fn preview(req: http.Request) -> Result[http.Response, String] {
 
 ## フォームとファイル
 
+- `html.unescape` は `&amp;`、`&lt;`、`&gt;`、`&quot;`、`&apos;` と、`&#65;` や `&#x1F600;` の数値文字参照を文字に戻します。0、サロゲート、U+10FFFF を超える番号は HTML の規則どおり U+FFFD になり、`&nbsp;` などほかの名前と、`;` のない参照は元のまま残ります。
 - `url.encode` と `url.decode` は UTF-8 の成分を変換します。`url.parse_query` は先頭の `?` を除いた文字列を受け取り、同名のパラメーターも順番に保持します。`url.build_query` は空白を `%20` に変換します。`url.parse` は `user:pass@host` の `userinfo`、`file:///path`、`mailto:` などの不透明な URL を受け付け、パスの `.` と `..` を取り除きます。`userinfo` は `origin()` に含めません。不透明な URL と `file:` の `origin()` は `"null"` です。
 - `url` と `http.form` が使う `WebFormat` は Shiki で書かれた `std.webformat` で、すべてのターゲットで同じ結果になります（[ADR 0291](https://github.com/ks250206/shiki-lang/blob/main/specification/0291-pure-stdlib-and-higher-order-methods-in-shiki.md)）。
 - `http.form(req, 65536)` は URL エンコード形式と multipart の本文を最大 65536 バイト、256 項目まで解析します。`Part.data` はバイト配列です。テキストなら `bytes.from_utf8` を使います。送信元のファイル名や種類は表示用の情報として扱い、保存先には使いません。
@@ -55,4 +56,4 @@ fn preview(req: http.Request) -> Result[http.Response, String] {
 
 ## 署名付き Cookie
 
-`session.sign(key, value, expires_at)` で値に有効期限と署名を付け、`http.set_cookie(reply, "sid", signed, 600)` で HTTPS 用の Cookie にします。`http.cookies(req)` で受け取った値を `session.verify(key, signed, now)` に渡します。時刻は同じ基準の Unix 秒、Cookie の寿命は秒数です。鍵はサーバーだけが持つ暗号学的乱数を32バイト以上使います。値は暗号化されないので秘密の情報は入れません。
+`session.sign(key, value, expires_at)` で値に有効期限と署名を付け、`http.set_cookie(reply, "sid", signed, 600)` で HTTPS 用の Cookie にします。`http.cookies(req)` で受け取った値を `session.verify(key, signed, now)` に渡します。時刻は同じ基準の Unix 秒、Cookie の寿命は秒数です。鍵はサーバーだけが持つ暗号学的乱数を32バイト以上使います。値は暗号化されないので秘密の情報は入れません。鍵を `Bytes` で持っているなら `session.sign_bytes` と `session.verify_bytes` に渡します。

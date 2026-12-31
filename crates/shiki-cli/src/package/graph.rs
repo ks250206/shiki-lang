@@ -9,6 +9,7 @@ use crate::Package;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use shiki_interpreter::Statements;
 use shiki_syntax::Effects;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -99,9 +100,49 @@ struct Pin {
     license: Option<String>,
     effects: Effects,
     dependencies: BTreeMap<String, usize>,
+    /// The SHA-256 of each SQL statement by driver and name (ADR 0474), so
+    /// that an update and a review of this file show which ones changed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    statements: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Pin {
+    /// What differs from the statements of `old`, the previous pins of the
+    /// same package.
+    fn statement_changes(&self, old: &[&Self]) -> Vec<String> {
+        let names = |pin: &Self| -> Vec<(String, String)> {
+            let drivers = pin.statements.iter();
+            drivers
+                .flat_map(|(d, s)| s.keys().map(|n| (d.clone(), n.clone())))
+                .collect()
+        };
+        let digest = |pin: &Self, (driver, name): &(String, String)| {
+            pin.statements.get(driver)?.get(name).cloned()
+        };
+        let mut all: BTreeSet<_> = names(self).into_iter().collect();
+        all.extend(old.iter().flat_map(|pin| names(pin)));
+        all.iter()
+            .filter_map(|key| {
+                let new = digest(self, key);
+                let mut before = old.iter().map(|pin| digest(pin, key));
+                let present = old.iter().any(|pin| digest(pin, key).is_some());
+                if before.any(|digest| digest == new) {
+                    return None;
+                }
+                let change = match (present, new) {
+                    (_, None) => "removed",
+                    (true, _) => "changed",
+                    (false, _) => "added",
+                };
+                Some(format!(
+                    "{change} {} {}",
+                    key.0,
+                    git::sanitize_terminal(&key.1)
+                ))
+            })
+            .collect()
+    }
+
     fn all_tags(&self) -> impl Iterator<Item = &str> {
         self.tag
             .as_deref()
@@ -191,15 +232,16 @@ impl Lock {
     fn check_update(&self, next: &Self, path: &Path, json: bool) -> Result<()> {
         for pin in next.packages.iter().skip(1) {
             let mut added = pin.effects.clone();
+            let mut olds = Vec::new();
             if pin.source == "git" {
                 // Match prior Git pins by repository identity `(git, subdir)` regardless of
                 // `[package].name` so renaming a package cannot bypass immutable-tag checks.
-                for old in self
-                    .packages
-                    .iter()
-                    .skip(1)
-                    .filter(|p| p.source == "git" && p.git == pin.git && p.subdir == pin.subdir)
-                {
+                for old in self.packages.iter().skip(1).filter(|p| {
+                    let url = pin.git.as_deref().unwrap_or_default();
+                    p.source == "git"
+                        && git::same_repository(p.git.as_deref(), url)
+                        && p.subdir == pin.subdir
+                }) {
                     for tag in pin.all_tags() {
                         if old.has_tag(tag) && (pin.rev != old.rev || pin.sha256 != old.sha256) {
                             return Err(error(
@@ -215,6 +257,7 @@ impl Lock {
                         }
                     }
                     added.retain(|e| !old.effects.contains(e));
+                    olds.push(old);
                 }
             } else {
                 for old in self
@@ -236,7 +279,17 @@ impl Lock {
                         ));
                     }
                     added.retain(|e| !old.effects.contains(e));
+                    olds.push(old);
                 }
+            }
+            let changes = pin.statement_changes(&olds);
+            if !json && !olds.is_empty() && !changes.is_empty() {
+                eprintln!(
+                    "warning: {} {}: SQL statements differ from the previous lock: {}; with the new lock, a policy that names this library in statements_from approves them",
+                    pin.name,
+                    pin.version,
+                    changes.join(", ")
+                );
             }
             if !json && !added.is_empty() {
                 eprintln!(
@@ -249,11 +302,101 @@ impl Lock {
     }
 }
 
-#[derive(Hash, PartialEq, Eq, Clone)]
+/// One commit of a repository. Two spellings of a URL give equal keys (see
+/// `git::repository`). `url` is the first one met, and is what a fetch uses.
+#[derive(Clone)]
 struct GitKey {
     url: String,
     commit: String,
     subdir: Option<String>,
+}
+
+impl GitKey {
+    fn identity(&self) -> (String, &str, Option<&str>) {
+        let repository = git::repository(&self.url);
+        (repository, &self.commit, self.subdir.as_deref())
+    }
+
+    /// Whether a lock entry is this commit of this repository.
+    fn pinned_by(&self, pin: &Pin) -> bool {
+        git::same_repository(pin.git.as_deref(), &self.url)
+            && pin.rev.as_deref() == Some(self.commit.as_str())
+            && pin.subdir == self.subdir
+    }
+}
+
+impl PartialEq for GitKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for GitKey {}
+
+impl std::hash::Hash for GitKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
+}
+
+/// Which packages a type mismatch is about, when it names two types alike that
+/// come from different ones (#1163). `file` is where the mismatch is, and
+/// `message` the checker's, which names a package by the alias of its user.
+pub fn mismatched_packages(file: &Path, message: &str) -> Option<String> {
+    let (_, types) = message.split_once("expected ")?;
+    let (expected, found) = types.split_once(", found ")?;
+    let paths = |text: &str| -> Vec<(String, String)> {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+            .filter_map(|path| {
+                let (alias, _) = path.split_once('.')?;
+                let (_, name) = path.rsplit_once('.')?;
+                Some((alias.to_owned(), name.to_owned()))
+            })
+            .collect()
+    };
+    let pairs: Vec<_> = paths(expected).into_iter().zip(paths(found)).collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    let path = file.ancestors().skip(1).find_map(|dir| {
+        let lock = dir.join("shiki.lock");
+        lock.is_file().then_some(lock)
+    })?;
+    let lock = Lock::read(&path).ok()?;
+    let named = |alias: &str| -> BTreeSet<usize> {
+        let users = lock.packages.iter();
+        users
+            .filter_map(|p| p.dependencies.get(alias).copied())
+            .filter(|id| *id < lock.packages.len())
+            .collect()
+    };
+    pairs.into_iter().find_map(|((a, a_type), (b, b_type))| {
+        let mut ids = named(&a);
+        ids.extend(named(&b));
+        let mut packages = ids.iter().map(|id| &lock.packages[*id]);
+        let first = packages.next()?;
+        let alike = a == b || packages.all(|p| p.name == first.name);
+        if a_type != b_type || ids.len() < 2 || !alike {
+            return None;
+        }
+        let origins: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                let pin = &lock.packages[*id];
+                let origin = match (&pin.git, &pin.rev) {
+                    (Some(url), Some(rev)) => {
+                        format!("{url} at {}", rev.get(..12).unwrap_or(rev))
+                    }
+                    _ => pin.source.clone(),
+                };
+                git::sanitize_terminal(&format!("{} {} ({origin})", pin.name, pin.version))
+            })
+            .collect();
+        Some(format!(
+            "{a_type} comes from different packages: {}",
+            origins.join(", ")
+        ))
+    })
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -271,11 +414,14 @@ struct Graph<'a> {
     updating: bool,
     skip_external: bool,
     skip_registry: bool,
+    /// Only the SQL of the packages matters: no Stage 2 query of effects.
+    statements_only: bool,
     read_only_cache: bool,
     root_lint: LintConfig,
     warnings: Vec<ManifestWarning>,
     packages: Vec<Package>,
     permissions: Vec<Vec<String>>,
+    statements: Vec<BTreeMap<String, Statements>>,
     declared: Vec<Declared>,
     old_lock_ids: Vec<Option<usize>>,
     ids: HashMap<Source, usize>,
@@ -297,11 +443,13 @@ impl<'a> Graph<'a> {
             updating,
             skip_external: false,
             skip_registry: false,
+            statements_only: false,
             read_only_cache: false,
             root_lint: LintConfig::default(),
             warnings: vec![],
             packages: vec![],
             permissions: vec![],
+            statements: vec![],
             declared: vec![],
             old_lock_ids: vec![],
             ids: HashMap::new(),
@@ -346,7 +494,7 @@ impl<'a> Graph<'a> {
         let child_id = *lock.packages.get(parent)?.dependencies.get(alias)?;
         let pin = lock.packages.get(child_id).filter(|p| {
             p.source == "git"
-                && p.git.as_deref() == Some(spec.url.as_str())
+                && git::same_repository(p.git.as_deref(), &spec.url)
                 && p.subdir == spec.subdir
                 && p.rev.as_deref().is_some_and(git::is_full_sha)
                 && p.sha256.len() == 64
@@ -772,9 +920,7 @@ impl<'a> Graph<'a> {
                 .get(id)
                 .filter(|p| {
                     p.source == "git"
-                        && p.git.as_deref() == Some(key.url.as_str())
-                        && p.rev.as_deref() == Some(key.commit.as_str())
-                        && p.subdir == key.subdir
+                        && key.pinned_by(p)
                         && p.sha256.len() == 64
                         && p.sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 })
@@ -787,9 +933,7 @@ impl<'a> Graph<'a> {
                 .get(old_id)
                 .filter(|p| {
                     p.source == "git"
-                        && p.git.as_deref() == Some(key.url.as_str())
-                        && p.rev.as_deref() == Some(key.commit.as_str())
-                        && p.subdir == key.subdir
+                        && key.pinned_by(p)
                         && p.sha256.len() == 64
                         && p.sha256.bytes().all(|b| b.is_ascii_hexdigit())
                 })
@@ -854,7 +998,23 @@ impl<'a> Graph<'a> {
             }
         };
         let file = dir.join(MANIFEST);
-        if let Some(&id) = self.ids.get(&source) {
+        let known = match (&source, self.pinned, old_lock_id) {
+            // A lock from before #1163 can hold one repository twice, by two
+            // spellings of its URL. Its own edges say which packages are one,
+            // so it stays readable until the next `shiki lock` merges them.
+            (Source::Git(key), Some(_), Some(id)) => self
+                .next
+                .packages
+                .get(id)
+                .map(|p| {
+                    (p.source == "git" && key.pinned_by(p))
+                        .then_some(id)
+                        .ok_or_else(|| error(&self.root.join("shiki.lock"), "invalid git pin"))
+                })
+                .transpose()?,
+            _ => self.ids.get(&source).copied(),
+        };
+        if let Some(id) = known {
             if self.active.contains(&id) {
                 return Err(error(&file, "cyclic package dependency"));
             }
@@ -866,7 +1026,7 @@ impl<'a> Graph<'a> {
         if let Source::Git(key) = &source
             && self
                 .active_git_repos
-                .contains(&(key.url.clone(), key.subdir.clone()))
+                .contains(&(git::repository(&key.url), key.subdir.clone()))
         {
             return Err(error(&file, "cyclic package dependency"));
         }
@@ -878,7 +1038,7 @@ impl<'a> Graph<'a> {
         self.active.insert(id);
         let active_git_key = match &source {
             Source::Git(key) => {
-                let k = (key.url.clone(), key.subdir.clone());
+                let k = (git::repository(&key.url), key.subdir.clone());
                 self.active_git_repos.insert(k.clone());
                 Some(k)
             }
@@ -918,6 +1078,7 @@ impl<'a> Graph<'a> {
                         Bundle {
                             manifest,
                             sources: BTreeMap::new(),
+                            statements: BTreeMap::new(),
                         },
                         h,
                         if id == 0 { "root" } else { "path" },
@@ -927,28 +1088,25 @@ impl<'a> Graph<'a> {
         };
         // Check local input before following any of its dependency edges.
         if let Some(lock) = self.pinned {
-            let expected_git = match &source {
-                Source::Git(k) => (
-                    Some(k.url.as_str()),
-                    Some(k.commit.as_str()),
-                    k.subdir.as_deref(),
-                ),
-                _ => (None, None, None),
+            let origin = |p: &Pin| match &source {
+                Source::Git(key) => key.pinned_by(p),
+                _ => p.git.is_none() && p.rev.is_none() && p.subdir.is_none(),
             };
-            if lock.packages.get(id).is_none_or(|p| {
-                p.sha256 != hash
-                    || p.source != kind
-                    || p.git.as_deref() != expected_git.0
-                    || p.rev.as_deref() != expected_git.1
-                    || p.subdir.as_deref() != expected_git.2
-            }) {
+            if lock
+                .packages
+                .get(id)
+                .is_none_or(|p| p.sha256 != hash || p.source != kind || !origin(p))
+            {
                 return Err(error(
                     &file,
                     "manifest or dependency SHA-256 changed; run shiki lock",
                 ));
             }
         }
-        let len = bundle.manifest.len() + bundle.sources.values().map(String::len).sum::<usize>();
+        let sql = bundle.statements.values().flatten();
+        let len = bundle.manifest.len()
+            + bundle.sources.values().map(String::len).sum::<usize>()
+            + sql.map(|(name, sql)| name.len() + sql.len()).sum::<usize>();
         self.remaining = self
             .remaining
             .checked_sub(len)
@@ -966,9 +1124,15 @@ impl<'a> Graph<'a> {
         let pkg_name = pkg["name"].as_str().unwrap().to_owned();
         let pkg_version = pkg["version"].as_str().unwrap().to_owned();
         if let Source::Git(key) = &source {
+            // An existing lock is taken as it is, also one from before #1163
+            // that pins two spellings of one repository to different commits.
+            let repository = match self.pinned {
+                Some(_) => key.url.clone(),
+                None => git::repository(&key.url),
+            };
             git::check_conflict(
                 &mut self.git_tracks,
-                &key.url,
+                &repository,
                 key.subdir.as_deref(),
                 &pkg_name,
                 &pkg_version,
@@ -980,19 +1144,37 @@ impl<'a> Graph<'a> {
             && (self.updating
                 || self.pinned.is_some()
                 || matches!(&source, Source::Registry(_, _) | Source::Git(_)));
-        let declared = if snapshot {
+        if snapshot {
+            bundle.check_statements(&doc, &file)?;
+        }
+        let declared = if snapshot && !self.statements_only {
             bundle.declared(&file)?
         } else {
             Declared::default()
         };
         let perms = git::declared_permissions(&doc);
         let (pin_git, pin_rev, pin_tag, pin_subdir) = match &source {
-            Source::Git(key) => (
-                Some(key.url.clone()),
-                Some(key.commit.clone()),
-                git_tag,
-                key.subdir.clone(),
-            ),
+            Source::Git(key) => {
+                // An entry that is kept keeps its spelling of the URL, so that
+                // another one in a manifest does not make the lock stale.
+                let locked = match self.pinned {
+                    Some(lock) => lock.packages.get(id),
+                    None => self
+                        .preserve_lock
+                        .zip(old_lock_id)
+                        .and_then(|(lock, id)| lock.packages.get(id)),
+                };
+                let url = locked
+                    .filter(|p| key.pinned_by(p))
+                    .and_then(|p| p.git.as_ref())
+                    .unwrap_or(&key.url);
+                (
+                    Some(url.clone()),
+                    Some(key.commit.clone()),
+                    git_tag,
+                    key.subdir.clone(),
+                )
+            }
             _ => (None, None, None, None),
         };
         self.next.packages.push(Pin {
@@ -1011,7 +1193,18 @@ impl<'a> Graph<'a> {
                 .map(str::to_owned),
             effects: declared.effects.clone(),
             dependencies: BTreeMap::new(),
+            statements: bundle
+                .statements
+                .iter()
+                .map(|(driver, statements)| {
+                    let digests = statements
+                        .iter()
+                        .map(|(name, sql)| (name.clone(), digest(sql.as_bytes())));
+                    (driver.clone(), digests.collect())
+                })
+                .collect(),
         });
+        self.statements.push(bundle.statements);
         self.permissions.push(perms);
         self.declared.push(declared);
         self.old_lock_ids.push(old_lock_id);
@@ -1023,54 +1216,51 @@ impl<'a> Graph<'a> {
         });
         for (alias, dep) in deps {
             let (child, child_tag, child_old_id) = match dep {
-                Dependency::Path(p) => {
-                    match &source {
-                        Source::Git(parent_git) => {
-                            let next_sub =
-                                git::resolve_subdir_path(parent_git.subdir.as_deref(), &p, &file)?;
-                            let preserved_child = self.preserve_lock.and_then(|lock| {
-                                let old_pid = self.old_lock_ids.get(id).copied().flatten()?;
-                                let cid = *lock.packages.get(old_pid)?.dependencies.get(&alias)?;
-                                let cpin = lock.packages.get(cid)?;
-                                (cpin.source == "git"
-                                    && cpin.git.as_deref() == Some(parent_git.url.as_str())
-                                    && cpin.rev.as_deref() == Some(parent_git.commit.as_str())
-                                    && cpin.subdir == next_sub)
-                                    .then_some(cid)
-                            });
-                            (
-                                Source::Git(GitKey {
-                                    url: parent_git.url.clone(),
-                                    commit: parent_git.commit.clone(),
-                                    subdir: next_sub,
-                                }),
-                                self.next.packages[id].tag.clone(),
-                                preserved_child,
-                            )
-                        }
-                        Source::Registry(_, _) => {
-                            return Err(error(
-                                &file,
-                                "registry packages cannot contain path dependencies",
-                            ));
-                        }
-                        Source::Local(_) => {
-                            let preserved_child = self.preserve_lock.and_then(|lock| {
-                                let old_pid = self.old_lock_ids.get(id).copied().flatten()?;
-                                let cid = *lock.packages.get(old_pid)?.dependencies.get(&alias)?;
-                                let cpin = lock.packages.get(cid)?;
-                                (cpin.source == "path").then_some(cid)
-                            });
-                            (
-                                Source::Local(dir.join(p).canonicalize().map_err(|e| {
-                                    error(&file, format!("dependency '{alias}': {e}"))
-                                })?),
-                                None,
-                                preserved_child,
-                            )
-                        }
+                Dependency::Path(p) => match &source {
+                    Source::Git(parent_git) => {
+                        let next_sub =
+                            git::resolve_subdir_path(parent_git.subdir.as_deref(), &p, &file)?;
+                        let child = GitKey {
+                            url: parent_git.url.clone(),
+                            commit: parent_git.commit.clone(),
+                            subdir: next_sub,
+                        };
+                        let preserved_child = self.pinned.or(self.preserve_lock).and_then(|lock| {
+                            let old_pid = self.old_lock_ids.get(id).copied().flatten()?;
+                            let cid = *lock.packages.get(old_pid)?.dependencies.get(&alias)?;
+                            let cpin = lock.packages.get(cid)?;
+                            (cpin.source == "git" && child.pinned_by(cpin)).then_some(cid)
+                        });
+                        (
+                            Source::Git(child),
+                            self.next.packages[id].tag.clone(),
+                            preserved_child,
+                        )
                     }
-                }
+                    Source::Registry(_, _) => {
+                        return Err(error(
+                            &file,
+                            "registry packages cannot contain path dependencies",
+                        ));
+                    }
+                    Source::Local(_) => {
+                        let preserved_child = self.preserve_lock.and_then(|lock| {
+                            let old_pid = self.old_lock_ids.get(id).copied().flatten()?;
+                            let cid = *lock.packages.get(old_pid)?.dependencies.get(&alias)?;
+                            let cpin = lock.packages.get(cid)?;
+                            (cpin.source == "path").then_some(cid)
+                        });
+                        (
+                            Source::Local(
+                                dir.join(p).canonicalize().map_err(|e| {
+                                    error(&file, format!("dependency '{alias}': {e}"))
+                                })?,
+                            ),
+                            None,
+                            preserved_child,
+                        )
+                    }
+                },
                 Dependency::Registry(name, req) => {
                     if self.skip_external || self.skip_registry {
                         continue;
@@ -1167,6 +1357,81 @@ impl<'a> Graph<'a> {
                 }
             }
         }
+    }
+}
+
+/// The SQL statements of the direct dependencies of an application, as its
+/// `shiki.lock` pins them (ADR 0474).
+#[allow(dead_code)]
+pub struct Libraries {
+    root: PathBuf,
+    aliases: BTreeMap<String, usize>,
+    packages: Vec<(String, BTreeMap<String, Statements>)>,
+}
+
+#[allow(dead_code)]
+impl Libraries {
+    /// Verify every package of `root` against its lock, without the network
+    /// and without writing anything.
+    pub fn open(root: &Path) -> Result<Self> {
+        let lock_path = root.join("shiki.lock");
+        if !lock_path.exists() && !lock_path.is_symlink() {
+            return Err(error(
+                &lock_path,
+                "statements_from takes SQL only from locked packages, and this file does not exist yet; run shiki lock",
+            ));
+        }
+        let options = Options {
+            locked: true,
+            offline: true,
+            json: true,
+            ..Options::default()
+        };
+        let lock = Lock::read(&lock_path)?;
+        let mut graph = Graph::new(root, &options, Some(&lock), false);
+        graph.statements_only = true;
+        graph.visit(Source::Local(root.to_owned()), None, Some(0), None)?;
+        // The hashes of the packages agree. So must the digests of the SQL,
+        // which are what a review of the lock sees.
+        let sql = |lock: &Lock| -> Vec<_> {
+            let pins = lock.packages.iter();
+            pins.map(|pin| (pin.name.clone(), pin.statements.clone()))
+                .collect()
+        };
+        if sql(&lock) != sql(&graph.next) {
+            return Err(error(
+                &lock_path,
+                "SQL statements of a dependency changed; run shiki lock",
+            ));
+        }
+        let names = graph.next.packages.into_iter().map(|pin| pin.name);
+        Ok(Self {
+            root: root.to_owned(),
+            aliases: std::mem::take(&mut graph.packages[0].deps),
+            packages: names.zip(graph.statements).collect(),
+        })
+    }
+
+    /// The statements for `driver` of the dependency that `[dependencies]`
+    /// calls `alias`. The application itself names every library whose SQL
+    /// it approves, so a dependency of a dependency is not enough.
+    pub fn statements(
+        &self,
+        alias: &str,
+        driver: &str,
+    ) -> std::result::Result<&Statements, String> {
+        let Some(&id) = self.aliases.get(alias) else {
+            let hint =
+                shiki_syntax::suggest::did_you_mean(alias, self.aliases.keys().map(String::as_str));
+            return Err(format!(
+                "library '{alias}' of statements_from is not in [dependencies] of {}{hint}",
+                self.root.join(MANIFEST).display()
+            ));
+        };
+        let (name, statements) = &self.packages[id];
+        statements.get(driver).ok_or_else(|| {
+            format!("library '{alias}' (package {name}) has no {driver} statements: its shiki.toml has no {driver} in [statements]")
+        })
     }
 }
 
@@ -1348,6 +1613,14 @@ impl Relock {
             root_lint,
             warnings,
         }))
+    }
+
+    /// A package whose SQL differs from the existing lock. A policy may
+    /// approve it by the name of the library, so nobody but `shiki lock`
+    /// accepts it (ADR 0474). Only for a lock with the same packages.
+    fn changed_sql(&self) -> Option<&Pin> {
+        let mut pins = self.previous.packages.iter().zip(&self.next.packages);
+        pins.find_map(|(old, new)| (old.statements != new.statements).then_some(new))
     }
 
     /// Whether only path dependencies differ from the existing lock.
@@ -1555,6 +1828,14 @@ fn resolve_with_entry(
                             lint: relock.root_lint,
                             warnings: relock.warnings,
                         })
+                    } else if let Some(pin) = relock.changed_sql() {
+                        Err(error(
+                            &root.join("shiki.lock"),
+                            format!(
+                                "the SQL statements of the path dependency {} changed; review them and run shiki lock",
+                                pin.name
+                            ),
+                        ))
                     } else {
                         relock.write(root)?;
                         if !options.json {
