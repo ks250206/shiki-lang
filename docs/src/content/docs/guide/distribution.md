@@ -128,5 +128,27 @@ shiki add sub  --git github.com/owner/monorepo --tag v1.2.0 --subdir packages/su
 - `shiki.lock` には解決された **40 桁のコミットハッシュ (`rev`)** と **パッケージ内容の SHA-256 (`sha256`)** の両方を記録します。リモート側でタグが強制移動（リタグ）された場合、`shiki check --locked` や `shiki lock` は改ざんとして即座に拒否します。
 - URL の末尾の `.git` や `/`、ホスト名の大文字と小文字だけが違う依存は、同じリポジトリとして扱います。同じコミットなら 1 つのパッケージにまとまり、互いの型をそのまま受け渡せます。以前の `shiki.lock` に別々に記録されている場合は、`shiki lock` を実行するとまとまります。
 - ローカルキャッシュ（`$SHIKI_CACHE_DIR/git`、未指定時は `~/.shiki/cache/git`）にベアミラーと検証済みバンドルを保存するため、`shiki run --offline` はネットワークやリモート Git へ一切接続せずに実行できます。
-- プライベートな GitHub リポジトリは `GITHUB_TOKEN`（または利用可能な場合の `gh auth token`）を Git の環境変数スコープ付きヘッダーで認証します。トークンは `shiki.toml`・`shiki.lock`・キャッシュ・ログへ一切書き出されません。
+- プライベートな GitHub リポジトリは `GITHUB_TOKEN`（または利用可能な場合の `gh auth token`）を Git の環境変数スコープ付きヘッダーで認証します。トークンは `shiki.toml`・`shiki.lock`・キャッシュ・ログへ一切書き出されません。GitHub がトークンを拒否したときは、トークンなしで 1 回だけ試し直すので、期限切れの値が環境に残っていても公開リポジトリは取得できます。それでも拒否されれば、使ったトークンの出どころ（`GITHUB_TOKEN`・`GH_TOKEN`・`gh`）をエラーに示します。
 - 中央レジストリなしでのパッケージ発見には、GitHub リポジトリトピック `shiki-package` の付与を推奨します。
+
+### 依存の版の衝突を `[patch]` で解決する
+
+アプリとライブラリが同じ Git パッケージの別のコミットを求めると、`shiki lock` は `conflicting versions` で止まり、どのパッケージがどのコミットを求めたかを示します。アプリの `shiki.toml` に `[patch]` を書くと、依存全体で使うものを 1 つに決められます（[ADR 0480](https://github.com/ks250206/shiki-lang/blob/main/specification/0480-package-patches-and-token-fallback.md)）。
+
+```toml title="shiki.toml"
+[patch]
+miyabi = { git = "https://github.com/ks250206/miyabi.git", rev = "b9395723ea9080012eb9f8e4540300d9a6005951" }
+```
+
+手元の変更を試すときは、作業中のディレクトリを指定します。ライブラリ側の書き換えはいりません。
+
+```toml title="shiki.toml"
+[patch]
+miyabi = { path = "../miyabi" }
+```
+
+- 左辺は置き換えるパッケージの `package.name` です。`[dependencies]` で付けた別名ではありません。値には Git 依存とパス依存の書き方がそのまま使えます。
+- 間接的な依存も含めて、その名前のパッケージを求めるすべての箇所が同じものを使います。求められた版と互換性のない版に替えると、`shiki lock` が警告します。
+- 効くのは最上位のパッケージだけで、依存先の `shiki.toml` にある `[patch]` は無視します。[ワークスペース](../../next/packages/#ワークスペース一括実行workspace) のルートに書いた `[patch]` は、全メンバーに効きます（メンバー自身の指定が優先）。
+- `shiki.lock` は、そのパッケージの `patched` に元の版とコミットを記録します。`[patch]` を変えたら `shiki lock` を実行してください。
+- 新しくロックを作るときは、名前を調べるために元のコミットも取得します。

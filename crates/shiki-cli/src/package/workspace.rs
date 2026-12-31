@@ -9,7 +9,7 @@
 
 use super::{
     Dependency, MANIFEST, ManifestWarning, Result, bundle, dedup_warnings, error, git, graph,
-    mandatory_error, manifest, parse_manifest, read_manifest,
+    mandatory_error, manifest, parse_manifest, parse_patches, read_manifest,
 };
 use serde_json::{Value, json};
 use std::{
@@ -172,6 +172,38 @@ pub fn find_root(start: Option<&Path>) -> Result<Option<PathBuf>> {
     Ok(Some(chosen))
 }
 
+/// The `[patch]` of the workspace that lists `dir` as a member, with the
+/// manifest it is from (ADR 0480). Members have locks of their own, but share
+/// the overrides of their workspace.
+pub(super) fn inherited_patches(
+    dir: &Path,
+) -> Result<Option<(PathBuf, BTreeMap<String, Dependency>)>> {
+    let dir = fs::canonicalize(dir).map_err(|e| error(dir, e))?;
+    for ancestor in dir.ancestors().skip(1) {
+        let file = ancestor.join(MANIFEST);
+        if !file.is_file() {
+            continue;
+        }
+        // An unrelated or broken manifest further up is none of our business.
+        let Ok(doc) = read_manifest(ancestor) else {
+            continue;
+        };
+        let members = doc
+            .get("workspace")
+            .and_then(|w| w.as_table_like()?.get("members")?.as_array());
+        let listed = members.is_some_and(|members| {
+            members.iter().filter_map(|m| m.as_str()).any(|member| {
+                fs::canonicalize(ancestor.join(member)).is_ok_and(|member| member == dir)
+            })
+        });
+        if listed {
+            let patches = parse_patches(&doc, &file)?;
+            return Ok((!patches.is_empty()).then_some((file, patches)));
+        }
+    }
+    Ok(None)
+}
+
 /// Normalize a relative path string lexically, rejecting absolute paths and
 /// any `..` traversal that escapes above the workspace root.
 fn check_lexical_within_root(raw: &str, manifest_file: &Path) -> Result<()> {
@@ -272,6 +304,8 @@ impl Workspace {
             &root_manifest,
             &manifest::current_cli_version(),
         )?;
+
+        parse_patches(&root_doc, &root_manifest)?;
 
         let ws_table = root_doc
             .get("workspace")

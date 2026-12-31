@@ -9,14 +9,14 @@ use std::{
 use tempfile::TempDir;
 use url::Url;
 
-fn file_url(path: &Path) -> String {
+pub(crate) fn file_url(path: &Path) -> String {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     Url::from_file_path(&abs)
         .expect("valid file path URL")
         .to_string()
 }
 
-fn git_cmd(dir: &Path, args: &[&str]) -> Output {
+pub(crate) fn git_cmd(dir: &Path, args: &[&str]) -> Output {
     let out = Command::new("git")
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Shiki Test")
@@ -41,14 +41,14 @@ fn git_head(work: &Path) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-struct BareRepo {
-    bare: PathBuf,
-    work: PathBuf,
-    url: String,
+pub(crate) struct BareRepo {
+    pub(crate) bare: PathBuf,
+    pub(crate) work: PathBuf,
+    pub(crate) url: String,
 }
 
 impl BareRepo {
-    fn new(root: &Path, name: &str) -> Self {
+    pub(crate) fn new(root: &Path, name: &str) -> Self {
         let bare = root.join(format!("{name}.git"));
         let work = root.join(format!("{name}-work"));
         fs::create_dir_all(&bare).unwrap();
@@ -60,7 +60,7 @@ impl BareRepo {
         Self { bare, work, url }
     }
 
-    fn write_file(&self, rel: &str, content: &str) {
+    pub(crate) fn write_file(&self, rel: &str, content: &str) {
         let full = self.work.join(rel);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).unwrap();
@@ -68,7 +68,7 @@ impl BareRepo {
         fs::write(full, content).unwrap();
     }
 
-    fn commit_and_push(&self, msg: &str) -> String {
+    pub(crate) fn commit_and_push(&self, msg: &str) -> String {
         git_cmd(&self.work, &["add", "-A"]);
         git_cmd(&self.work, &["commit", "-m", msg]);
         let branch =
@@ -78,12 +78,12 @@ impl BareRepo {
         git_head(&self.work)
     }
 
-    fn tag_annotated(&self, tag: &str, msg: &str) {
+    pub(crate) fn tag_annotated(&self, tag: &str, msg: &str) {
         git_cmd(&self.work, &["tag", "-a", tag, "-m", msg]);
         git_cmd(&self.work, &["push", "origin", tag]);
     }
 
-    fn force_move_tag(&self, tag: &str, target: &str) {
+    pub(crate) fn force_move_tag(&self, tag: &str, target: &str) {
         git_cmd(&self.work, &["tag", "-f", "-a", tag, "-m", "moved", target]);
         git_cmd(&self.work, &["push", "--force", "origin", tag]);
     }
@@ -93,7 +93,7 @@ impl BareRepo {
     }
 }
 
-fn shiki(
+pub(crate) fn shiki(
     dir: &Path,
     cache: &Path,
     args: &[&str],

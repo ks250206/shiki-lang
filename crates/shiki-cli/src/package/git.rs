@@ -10,6 +10,7 @@ use super::{
 };
 use semver::{Version, VersionReq};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
     env, fs,
     io::Read,
@@ -45,6 +46,18 @@ pub enum GitSelector {
     Branch(String),
     Version(VersionReq),
     DefaultHead,
+}
+
+impl std::fmt::Display for GitSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tag(tag) => write!(f, "tag {tag}"),
+            Self::Rev(rev) => write!(f, "rev {rev}"),
+            Self::Branch(branch) => write!(f, "branch {branch}"),
+            Self::Version(req) => write!(f, "version {req}"),
+            Self::DefaultHead => f.write_str("default branch"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -163,10 +176,50 @@ fn valid_host_token(host: &str) -> bool {
         })
 }
 
+/// Where a token came from. Diagnostics name this, never the token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenSource {
+    GithubToken,
+    GhToken,
+    GhCli,
+}
+
+impl std::fmt::Display for TokenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::GithubToken => "GITHUB_TOKEN",
+            Self::GhToken => "GH_TOKEN",
+            Self::GhCli => "the gh CLI (gh auth token)",
+        })
+    }
+}
+
+/// The token to send: `GITHUB_TOKEN`, then `GH_TOKEN`, then the one of `gh`.
+fn choose_token(
+    var: impl Fn(&str) -> Option<String>,
+    gh: impl FnOnce() -> Option<String>,
+) -> Option<(TokenSource, String)> {
+    let trimmed = |token: String| {
+        let token = token.trim();
+        (!token.is_empty()).then(|| token.to_owned())
+    };
+    [
+        ("GITHUB_TOKEN", TokenSource::GithubToken),
+        ("GH_TOKEN", TokenSource::GhToken),
+    ]
+    .into_iter()
+    .find_map(|(name, source)| Some((source, trimmed(var(name)?)?)))
+    .or_else(|| Some((TokenSource::GhCli, trimmed(gh()?)?)))
+}
+
 #[derive(Default)]
 struct AuthContext {
     host_prefix: Option<String>,
     header_value: Option<String>,
+    source: Option<TokenSource>,
+    /// The server refused the token, but answered without it (#1174). The
+    /// other commands of this operation no longer send it.
+    rejected: Cell<bool>,
     secrets: Vec<String>,
 }
 
@@ -210,26 +263,29 @@ impl AuthContext {
             return ctx;
         }
 
-        let env_token = env::var("GITHUB_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env::var("GH_TOKEN").ok().filter(|s| !s.trim().is_empty()));
-        let token = env_token.or_else(|| gh_cli_token(host));
-        if let Some(tok) = token {
-            let trimmed = tok.trim().to_owned();
-            if !trimmed.is_empty() {
-                ctx.add_secret(&trimmed);
-                let encoded = base64_encode(format!("x-access-token:{trimmed}").as_bytes());
-                ctx.secrets.push(encoded.clone());
-                let authority = match parsed.port() {
-                    Some(port) => format!("{host}:{port}"),
-                    None => host.to_owned(),
-                };
-                ctx.host_prefix = Some(format!("https://{authority}/"));
-                ctx.header_value = Some(format!("AUTHORIZATION: basic {encoded}"));
-            }
+        if let Some((source, token)) =
+            choose_token(|name| env::var(name).ok(), || gh_cli_token(host))
+        {
+            let authority = match parsed.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_owned(),
+            };
+            ctx.set_token(source, &token, format!("https://{authority}/"));
         }
         ctx
+    }
+
+    fn set_token(&mut self, source: TokenSource, token: &str, host_prefix: String) {
+        self.add_secret(token);
+        let encoded = base64_encode(format!("x-access-token:{token}").as_bytes());
+        self.host_prefix = Some(host_prefix);
+        self.header_value = Some(format!("AUTHORIZATION: basic {encoded}"));
+        self.source = Some(source);
+    }
+
+    /// The source of the token that the next network command sends, if any.
+    fn sends(&self) -> Option<TokenSource> {
+        self.source.filter(|_| !self.rejected.get())
     }
 
     fn add_secret(&mut self, raw: &str) {
@@ -253,6 +309,9 @@ impl AuthContext {
     }
 
     fn apply_network(&self, cmd: &mut Command) {
+        if self.sends().is_none() {
+            return;
+        }
         if let (Some(prefix), Some(header)) = (&self.host_prefix, &self.header_value) {
             cmd.env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", format!("http.{prefix}.extraHeader"))
@@ -726,6 +785,99 @@ fn readonly_git_command() -> Command {
     cmd
 }
 
+/// Whether the stderr of a failed network command (in the C locale) says that
+/// the server wants other credentials. A missing repository or ref, a failed
+/// connection, a certificate and a proxy say something else.
+fn is_auth_failure(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    [
+        "authentication failed",
+        "could not read username for",
+        "could not read password for",
+        "invalid username or",
+        "bad credentials",
+        "the requested url returned error: 401",
+        "the requested url returned error: 403",
+    ]
+    .iter()
+    .any(|pattern| text.contains(pattern))
+}
+
+/// Why a network command failed.
+struct NetworkError {
+    error: super::Error,
+    /// No other command can succeed with the credentials at hand.
+    auth: bool,
+}
+
+impl From<NetworkError> for super::Error {
+    fn from(failure: NetworkError) -> Self {
+        failure.error
+    }
+}
+
+/// Run `git args` against the remote `url`. When the server refuses the token
+/// (#1174), try once more without it: a public repository needs none, and an
+/// expired token must not get in the way. No other failure is tried again.
+#[allow(clippy::too_many_arguments)]
+fn run_network_git(
+    url: &str,
+    auth: &AuthContext,
+    dir: Option<&Path>,
+    args: &[&str],
+    stdout_limit: usize,
+    timeout: Duration,
+    file: &Path,
+    context: &str,
+) -> std::result::Result<BoundedOutput, NetworkError> {
+    let other = |error| NetworkError { error, auth: false };
+    let scheme = url_scheme(url).ok_or_else(|| other(error(file, "invalid git URL")))?;
+    let run = || {
+        let mut cmd = base_git_command(Some(scheme), Some(auth));
+        // `is_auth_failure` reads the messages, so they must not be translated.
+        cmd.env("LC_ALL", "C");
+        if let Some(dir) = dir {
+            cmd.arg("-C").arg(dir);
+        }
+        cmd.args(args);
+        run_command_bounded(&mut cmd, stdout_limit, STDERR_LIMIT, timeout)
+            .map_err(|e| other(invocation_error(auth, file, context, &e)))
+    };
+    let refused = |out: &BoundedOutput| {
+        !out.status.success() && is_auth_failure(&String::from_utf8_lossy(&out.stderr))
+    };
+    let first = run()?;
+    if !refused(&first) {
+        return check_status(first, auth, file, context).map_err(other);
+    }
+    let Some(source) = auth.sends() else {
+        let error = check_status(first, auth, file, context).err();
+        let error = error.unwrap_or_else(|| self::error(file, "git authentication failed"));
+        return Err(NetworkError { error, auth: true });
+    };
+    auth.rejected.set(true);
+    let second = run()?;
+    if !refused(&second) {
+        return check_status(second, auth, file, context).map_err(other);
+    }
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    let detail = format!(
+        "git {context} failed: {url} refused the token from {source}, and access without a token failed too; the token may be invalid or expired, or may not have access to this repository (git: {})",
+        stderr.trim()
+    );
+    Err(NetworkError {
+        error: error(file, auth.redact(&detail)),
+        auth: true,
+    })
+}
+
+fn invocation_error(auth: &AuthContext, file: &Path, context: &str, reason: &str) -> super::Error {
+    error(
+        file,
+        auth.redact(&format!("failed to invoke git ({context}): {reason}")),
+    )
+}
+
 fn run_git(
     mut cmd: Command,
     auth: &AuthContext,
@@ -734,12 +886,17 @@ fn run_git(
     file: &Path,
     context: &str,
 ) -> Result<BoundedOutput> {
-    let out = run_command_bounded(&mut cmd, stdout_limit, STDERR_LIMIT, timeout).map_err(|e| {
-        error(
-            file,
-            auth.redact(&format!("failed to invoke git ({context}): {e}")),
-        )
-    })?;
+    let out = run_command_bounded(&mut cmd, stdout_limit, STDERR_LIMIT, timeout)
+        .map_err(|e| invocation_error(auth, file, context, &e))?;
+    check_status(out, auth, file, context)
+}
+
+fn check_status(
+    out: BoundedOutput,
+    auth: &AuthContext,
+    file: &Path,
+    context: &str,
+) -> Result<BoundedOutput> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let msg = stderr.trim();
@@ -1034,9 +1191,19 @@ fn fetch_ref_or_commit(
         return Ok(full);
     }
 
-    let scheme = url_scheme(url).ok_or_else(|| error(file, "invalid git URL"))?;
     let auth = AuthContext::for_network_url(url);
-    ensure_bare_repo(bare_dir, &auth, file)?;
+    fetch_with(bare_dir, url, refspec, target_rev, &auth, file)
+}
+
+fn fetch_with(
+    bare_dir: &Path,
+    url: &str,
+    refspec: Option<&str>,
+    target_rev: Option<&str>,
+    auth: &AuthContext,
+    file: &Path,
+) -> Result<String> {
+    ensure_bare_repo(bare_dir, auth, file)?;
 
     let mut attempts: Vec<Vec<String>> = Vec::new();
     if let Some(r) = refspec {
@@ -1084,9 +1251,17 @@ fn fetch_ref_or_commit(
 
     let mut last_err = None;
     for args in attempts {
-        let mut cmd = base_git_command(Some(scheme), Some(&auth));
-        cmd.arg("-C").arg(bare_dir).args(&args);
-        match run_git(cmd, &auth, STDERR_LIMIT, TIMEOUT_FETCH, file, "fetch") {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match run_network_git(
+            url,
+            auth,
+            Some(bare_dir),
+            &args,
+            STDERR_LIMIT,
+            TIMEOUT_FETCH,
+            file,
+            "fetch",
+        ) {
             Ok(_) => {
                 if let Some(rev) = target_rev {
                     if let Some(full) = has_commit(bare_dir, rev) {
@@ -1100,8 +1275,10 @@ fn fetch_ref_or_commit(
                     return Ok(full);
                 }
             }
+            // The other attempts would meet the same refusal.
+            Err(e) if e.auth => return Err(e.error),
             Err(e) => {
-                last_err = Some(e);
+                last_err = Some(e.error);
             }
         }
     }
@@ -1216,21 +1393,20 @@ pub fn is_bundle_cached(project_root: &Path, sha256: &str) -> bool {
 
 /// Resolve a `GitSpec` against the remote repository (or local bare cache for full SHAs).
 pub fn resolve_remote(spec: &GitSpec, project_root: &Path, file: &Path) -> Result<GitResolved> {
-    let scheme = url_scheme(&spec.url).ok_or_else(|| error(file, "invalid git URL"))?;
     match &spec.selector {
         GitSelector::Tag(tag) => {
             let auth = AuthContext::for_network_url(&spec.url);
-            let mut cmd = base_git_command(Some(scheme), Some(&auth));
-            cmd.args([
-                "ls-remote",
-                "--",
+            let out = run_network_git(
                 &spec.url,
-                &format!("refs/tags/{tag}"),
-                &format!("refs/tags/{tag}^{{}}"),
-            ]);
-            let out = run_git(
-                cmd,
                 &auth,
+                None,
+                &[
+                    "ls-remote",
+                    "--",
+                    &spec.url,
+                    &format!("refs/tags/{tag}"),
+                    &format!("refs/tags/{tag}^{{}}"),
+                ],
                 LS_REMOTE_LIMIT,
                 TIMEOUT_LS_REMOTE,
                 file,
@@ -1255,11 +1431,11 @@ pub fn resolve_remote(spec: &GitSpec, project_root: &Path, file: &Path) -> Resul
         }
         GitSelector::Version(req) => {
             let auth = AuthContext::for_network_url(&spec.url);
-            let mut cmd = base_git_command(Some(scheme), Some(&auth));
-            cmd.args(["ls-remote", "--tags", "--", &spec.url]);
-            let out = run_git(
-                cmd,
+            let out = run_network_git(
+                &spec.url,
                 &auth,
+                None,
+                &["ls-remote", "--tags", "--", &spec.url],
                 LS_REMOTE_LIMIT,
                 TIMEOUT_LS_REMOTE,
                 file,
@@ -1285,17 +1461,17 @@ pub fn resolve_remote(spec: &GitSpec, project_root: &Path, file: &Path) -> Resul
         }
         GitSelector::Branch(branch) => {
             let auth = AuthContext::for_network_url(&spec.url);
-            let mut cmd = base_git_command(Some(scheme), Some(&auth));
-            cmd.args([
-                "ls-remote",
-                "--heads",
-                "--",
+            let out = run_network_git(
                 &spec.url,
-                &format!("refs/heads/{branch}"),
-            ]);
-            let out = run_git(
-                cmd,
                 &auth,
+                None,
+                &[
+                    "ls-remote",
+                    "--heads",
+                    "--",
+                    &spec.url,
+                    &format!("refs/heads/{branch}"),
+                ],
                 LS_REMOTE_LIMIT,
                 TIMEOUT_LS_REMOTE,
                 file,
@@ -1330,11 +1506,11 @@ pub fn resolve_remote(spec: &GitSpec, project_root: &Path, file: &Path) -> Resul
         }
         GitSelector::DefaultHead => {
             let auth = AuthContext::for_network_url(&spec.url);
-            let mut cmd = base_git_command(Some(scheme), Some(&auth));
-            cmd.args(["ls-remote", "--", &spec.url, "HEAD"]);
-            let out = run_git(
-                cmd,
+            let out = run_network_git(
+                &spec.url,
                 &auth,
+                None,
+                &["ls-remote", "--", &spec.url, "HEAD"],
                 LS_REMOTE_LIMIT,
                 TIMEOUT_LS_REMOTE,
                 file,
@@ -1360,19 +1536,18 @@ pub fn resolve_remote(spec: &GitSpec, project_root: &Path, file: &Path) -> Resul
 /// Verify that a pinned Git tag still points to the locked commit on the remote.
 /// Immediately detects force-moved / re-tagged releases under `--locked`.
 pub fn verify_remote_tag(url: &str, tag: &str, expected_commit: &str, file: &Path) -> Result<()> {
-    let scheme = url_scheme(url).ok_or_else(|| error(file, "invalid git URL"))?;
     let auth = AuthContext::for_network_url(url);
-    let mut cmd = base_git_command(Some(scheme), Some(&auth));
-    cmd.args([
-        "ls-remote",
-        "--",
+    let out = run_network_git(
         url,
-        &format!("refs/tags/{tag}"),
-        &format!("refs/tags/{tag}^{{}}"),
-    ]);
-    let out = run_git(
-        cmd,
         &auth,
+        None,
+        &[
+            "ls-remote",
+            "--",
+            url,
+            &format!("refs/tags/{tag}"),
+            &format!("refs/tags/{tag}^{{}}"),
+        ],
         LS_REMOTE_LIMIT,
         TIMEOUT_LS_REMOTE,
         file,
@@ -1845,40 +2020,25 @@ pub fn compat_track(version: &str) -> CompatTrack {
     }
 }
 
-/// Helper to check whether two resolved pins for the same `(url, subdir)` conflict.
+/// Record a resolved package, and return the `(name, version, commit)` before
+/// it that has another commit in the same compatibility track.
 /// `url` is the identity of the repository (see [`repository`]).
-pub fn check_conflict(
+pub fn find_conflict(
     tracks: &mut TrackMap,
     url: &str,
     subdir: Option<&str>,
     name: &str,
     version: &str,
     commit: &str,
-    file: &Path,
-) -> Result<()> {
+) -> Option<(String, String, String)> {
     let key = (
         url.to_owned(),
         subdir.map(str::to_owned),
         compat_track(version),
     );
-    if let Some((prev_name, prev_ver, prev_commit)) = tracks.get(&key) {
-        if prev_commit != commit {
-            return Err(error(
-                file,
-                format!(
-                    "conflicting versions for git package '{name}' ({url}): {prev_name} {prev_ver} ({}) vs {name} {version} ({})",
-                    &prev_commit[..12.min(prev_commit.len())],
-                    &commit[..12.min(commit.len())],
-                ),
-            ));
-        }
-    } else {
-        tracks.insert(
-            key,
-            (name.to_owned(), version.to_owned(), commit.to_owned()),
-        );
-    }
-    Ok(())
+    let new = || (name.to_owned(), version.to_owned(), commit.to_owned());
+    let first = tracks.entry(key).or_insert_with(new);
+    (first.2 != commit).then(|| first.clone())
 }
 
 #[cfg(test)]
@@ -2117,5 +2277,283 @@ network = ["\u001b[31mevil.example\u001b[0m\r\nspoof"]
         assert!(!valid_host_token("github.com/evil"));
         assert!(!valid_host_token("github.com\nevil"));
         assert!(valid_host_token("github.enterprise.internal"));
+    }
+
+    #[test]
+    fn tokens_come_from_the_environment_before_gh() {
+        let choose = |github: &str, gh: &str, cli: Option<&str>| {
+            choose_token(
+                |name| match name {
+                    "GITHUB_TOKEN" => Some(github.to_owned()),
+                    "GH_TOKEN" => Some(gh.to_owned()),
+                    _ => None,
+                },
+                || cli.map(str::to_owned),
+            )
+        };
+        let found = |source, token: &str| Some((source, token.to_owned()));
+        assert_eq!(
+            choose(" a\n", "b", Some("c")),
+            found(TokenSource::GithubToken, "a")
+        );
+        assert_eq!(
+            choose(" ", "b", Some("c")),
+            found(TokenSource::GhToken, "b")
+        );
+        assert_eq!(choose("", "", Some("c\n")), found(TokenSource::GhCli, "c"));
+        assert_eq!(choose("", "", Some("\n")), None);
+        assert_eq!(choose("", "", None), None);
+    }
+
+    #[test]
+    fn only_refused_credentials_are_auth_failures() {
+        for refused in [
+            "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+            "fatal: could not read Password for 'https://x@github.com': terminal prompts disabled",
+            "remote: Invalid username or token. Password authentication is not supported for Git operations.\nfatal: Authentication failed for 'https://github.com/o/r.git/'",
+            "remote: Bad credentials\nfatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 401",
+            "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 403",
+        ] {
+            assert!(is_auth_failure(refused), "{refused}");
+        }
+        for other in [
+            "",
+            "fatal: couldn't find remote ref refs/tags/v9",
+            "fatal: remote error: upload-pack: not our ref 401403",
+            "remote: Repository not found.\nfatal: repository 'https://github.com/o/r/' not found",
+            "fatal: unable to access 'https://github.com/o/r/': Could not resolve host: github.com",
+            "fatal: unable to access 'https://github.com/o/r/': Failed to connect to github.com port 443",
+            "fatal: unable to access 'https://github.com/o/r/': SSL certificate problem: self-signed certificate",
+            "fatal: unable to access 'https://github.com/o/r/': CONNECT tunnel failed, response 403",
+            "fatal: unable to access 'https://github.com/o/r/': The requested URL returned error: 500",
+            "fatal: transport 'http' not allowed",
+        ] {
+            assert!(!is_auth_failure(other), "{other}");
+        }
+    }
+
+    const TOKEN: &str = "ghp_unit_test_token_1234567890";
+
+    /// Serves a bare repository over plain HTTP. `status` decides on each
+    /// request by whether it has an `Authorization` header.
+    struct Server {
+        url: String,
+        commit: String,
+        /// Whether each request had the header.
+        requests: Arc<std::sync::Mutex<Vec<bool>>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl Server {
+        fn new(status: fn(bool) -> u16) -> Self {
+            use std::io::{BufRead, BufReader, Write};
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo.git");
+            let git = |args: &[&str]| {
+                let out = Command::new("git")
+                    .arg("-C")
+                    .arg(dir.path())
+                    .args(["-c", "user.name=t", "-c", "user.email=t@shiki.invalid"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{args:?}: {out:?}");
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "-q", "-b", "main", "work"]);
+            git(&["-C", "work", "commit", "-q", "--allow-empty", "-m", "one"]);
+            git(&["-C", "work", "tag", "v1.0.0"]);
+            let commit = git(&["-C", "work", "rev-parse", "HEAD"]);
+            git(&["clone", "-q", "--bare", "work", "repo.git"]);
+            git(&["-C", "repo.git", "update-server-info"]);
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = Arc::clone(&requests);
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    let Some(Ok(first)) = lines.next() else {
+                        continue;
+                    };
+                    let mut sent = false;
+                    for line in lines.map_while(std::result::Result::ok) {
+                        if line.is_empty() {
+                            break;
+                        }
+                        sent |= line.to_ascii_lowercase().starts_with("authorization:");
+                    }
+                    log.lock().unwrap().push(sent);
+                    let path = first.split(' ').nth(1).unwrap_or_default();
+                    let path = path.split('?').next().unwrap().trim_start_matches('/');
+                    let body = path
+                        .strip_prefix("repo.git/")
+                        .and_then(|path| fs::read(repo.join(path)).ok());
+                    let (code, body) = match (status(sent), body) {
+                        (200, Some(body)) => (200, body),
+                        (200, None) => (404, Vec::new()),
+                        (code, _) => (code, Vec::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {code} x\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            });
+            Self {
+                url,
+                commit,
+                requests,
+                dir,
+            }
+        }
+
+        fn auth(&self, source: Option<TokenSource>) -> AuthContext {
+            let mut auth = AuthContext::default();
+            if let Some(source) = source {
+                let host = self.url.strip_suffix("repo.git").unwrap();
+                auth.set_token(source, TOKEN, host.to_owned());
+            }
+            auth
+        }
+
+        fn ls_remote(
+            &self,
+            auth: &AuthContext,
+        ) -> std::result::Result<BTreeMap<String, String>, String> {
+            run_network_git(
+                &self.url,
+                auth,
+                None,
+                &["ls-remote", "--", &self.url],
+                LS_REMOTE_LIMIT,
+                TIMEOUT_LS_REMOTE,
+                Path::new("shiki.toml"),
+                "ls-remote",
+            )
+            .map(|out| parse_ls_remote(&out.stdout))
+            .map_err(|e| e.error.message)
+        }
+
+        fn requests(&self) -> Vec<bool> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+    }
+
+    /// The server of a public repository that checks a token when it gets one.
+    fn public(token: bool) -> u16 {
+        if token { 401 } else { 200 }
+    }
+
+    #[test]
+    fn a_refused_token_is_left_out_once_for_a_public_repository() {
+        for status in [public as fn(bool) -> u16, |t| if t { 403 } else { 200 }] {
+            let server = Server::new(status);
+            let auth = server.auth(Some(TokenSource::GithubToken));
+            let refs = server.ls_remote(&auth).unwrap();
+            assert_eq!(refs["refs/tags/v1.0.0"], server.commit);
+            assert_eq!(server.requests()[..2], [true, false]);
+            // The rest of the same operation does not send it again.
+            server.ls_remote(&auth).unwrap();
+            assert!(server.requests().iter().all(|sent| !sent));
+        }
+
+        let server = Server::new(public);
+        let auth = server.auth(Some(TokenSource::GhToken));
+        let mirror = server.dir.path().join("mirror.git");
+        let commit = server.commit.clone();
+        let fetched = fetch_with(
+            &mirror,
+            &server.url,
+            Some("refs/tags/v1.0.0"),
+            Some(&commit),
+            &auth,
+            Path::new("shiki.toml"),
+        );
+        assert_eq!(fetched.unwrap(), commit);
+        let requests = server.requests();
+        assert_eq!(requests.iter().filter(|sent| **sent).count(), 1);
+        assert!(requests[0]);
+    }
+
+    #[test]
+    fn a_token_that_works_is_sent_every_time() {
+        let server = Server::new(|token| if token { 200 } else { 401 });
+        let auth = server.auth(Some(TokenSource::GithubToken));
+        server.ls_remote(&auth).unwrap();
+        server.ls_remote(&auth).unwrap();
+        assert!(server.requests().iter().all(|sent| *sent));
+    }
+
+    #[test]
+    fn a_private_repository_names_the_source_of_the_refused_token() {
+        for (source, name) in [
+            (TokenSource::GithubToken, "the token from GITHUB_TOKEN,"),
+            (TokenSource::GhToken, "the token from GH_TOKEN,"),
+            (
+                TokenSource::GhCli,
+                "the token from the gh CLI (gh auth token),",
+            ),
+        ] {
+            let server = Server::new(|_| 401);
+            let auth = server.auth(Some(source));
+            let message = server.ls_remote(&auth).unwrap_err();
+            assert!(message.contains(name), "{message}");
+            assert!(message.contains("invalid or expired"), "{message}");
+            assert!(message.contains("may not have access"), "{message}");
+            assert!(!message.contains(TOKEN), "{message}");
+            assert!(!message.contains(&base64_encode(TOKEN.as_bytes())));
+            assert_eq!(server.requests(), [true, false]);
+
+            // A fetch has several ways to try, which all need the same access.
+            let auth = server.auth(Some(source));
+            let mirror = server.dir.path().join("mirror.git");
+            let fetched = fetch_with(
+                &mirror,
+                &server.url,
+                Some("refs/tags/v1.0.0"),
+                Some(&server.commit),
+                &auth,
+                Path::new("shiki.toml"),
+            );
+            let message = fetched.unwrap_err().message;
+            assert!(message.contains(name), "{message}");
+            assert!(!message.contains(TOKEN), "{message}");
+            assert_eq!(server.requests(), [true, false]);
+        }
+    }
+
+    #[test]
+    fn other_failures_and_missing_tokens_are_not_tried_again() {
+        // Neither a server error nor a missing repository is about the token.
+        for status in [|_| 500, (|_| 404) as fn(bool) -> u16] {
+            let server = Server::new(status);
+            let auth = server.auth(Some(TokenSource::GithubToken));
+            let message = server.ls_remote(&auth).unwrap_err();
+            assert!(!message.contains("GITHUB_TOKEN"), "{message}");
+            let requests = server.requests();
+            assert!(!requests.is_empty() && requests.iter().all(|sent| *sent));
+        }
+        // A commit that does not exist.
+        let server = Server::new(|_| 200);
+        let auth = server.auth(Some(TokenSource::GithubToken));
+        let mirror = server.dir.path().join("mirror.git");
+        let missing = "0123456789".repeat(4);
+        let file = Path::new("shiki.toml");
+        let fetched = fetch_with(&mirror, &server.url, None, Some(&missing), &auth, file);
+        let message = fetched.unwrap_err().message;
+        assert!(message.contains("not found"), "{message}");
+        assert!(!message.contains("GITHUB_TOKEN"), "{message}");
+        assert!(server.requests().iter().all(|sent| *sent));
+        // Without a token there is nothing to leave out.
+        let server = Server::new(|_| 401);
+        let message = server.ls_remote(&server.auth(None)).unwrap_err();
+        assert!(message.contains("could not read Username"), "{message}");
+        assert!(!message.contains("token"), "{message}");
+        assert_eq!(server.requests(), [false]);
     }
 }

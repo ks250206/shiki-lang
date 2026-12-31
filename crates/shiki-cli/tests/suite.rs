@@ -31,6 +31,8 @@ mod eventstore;
 mod files;
 #[path = "git_dependencies.rs"]
 mod git_dependencies;
+#[path = "git_patches.rs"]
+mod git_patches;
 #[path = "images.rs"]
 mod images;
 #[path = "kernel.rs"]
