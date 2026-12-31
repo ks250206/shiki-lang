@@ -1317,7 +1317,7 @@ function replace(values, index, value, span) {
   return array(copy, span);
 }
 // The emitter tracks ownership per growth web, independently of the
-// legacy OWNED flag. A shared read costs nothing until the next write.
+// OWNED flag. A shared read costs nothing until the next write.
 function coreBuffer(a) {
   const copy = a.slice();
   copy[depth] = a[depth];
@@ -1790,7 +1790,7 @@ function builtinHook(ctx, v, op, args, span, shape) {
   }
   fail(span, "SHK-R003", "missing trait method " + op);
 }
-// ADR 0440. Legacy and Core use different qualified names for the same
+// ADR 0440. The two Core emitters use different names for the same
 // canonical decimal field. Equal-length magnitudes compare digit by digit.
 function isBigintRecord(value) {
   // A local std.exact module can declare a different record with the same name.
@@ -2290,7 +2290,7 @@ function showValue(out, value, shape) {
   // @with tensor
   if (value.dtype) return out.push(displayTensor(value));
   if (value.tag) {
-    // Flat variants carry names. Legacy programs use a private E@V record (ADR 0120).
+    // Flat variants carry names. Nested payloads use a private E@V record (ADR 0120).
     const key = value.tag === "@tuple" ? "" : value.tag.split("::").at(-1), name = variantName(key);
     const fields = shape?.v?.[key || "@tuple"];
     if (value.names) {
@@ -2613,7 +2613,8 @@ function partialCompare(a, b) {
   if (a?.name?.startsWith("@quantity")) return partialCompare(a.fields.value, b.fields.value);
   if (a?.unit !== undefined) return partialCompare(a.value, b.value);
   if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
-  return compare(a, b);
+  // IEEE equality includes signed zeros. Only sorting distinguishes them.
+  return a === b ? 0 : compare(a, b);
 }
 // Canonicalize arithmetic NaN to positive quiet NaN (0x7ff8_0000_0000_0000)
 // so runtime F64 operations match the interpreter and native targets (#295).
@@ -2651,9 +2652,7 @@ function binary(a, op, b, bits, span, unit, dtype) {
   // Tuples compare lexicographically, quantities by value (ADR 0115). An
   // unordered pair (NaN) makes every comparison false, as in Rust.
   if (["<", ">", "<=", ">="].includes(op) && (a?.tag === "@tuple" || a?.unit !== undefined)) {
-    // Only a top-level Quantity equates signed zeros. Tuple fields use
-    // the same ordering as the underlying scalar, including its zero sign.
-    const c = a?.unit !== undefined && a.value === b.value ? 0 : partialCompare(a, b);
+    const c = partialCompare(a, b);
     if (Number.isNaN(c)) return false;
     return op === "<" ? c < 0 : op === ">" ? c > 0 : op === "<=" ? c <= 0 : c >= 0;
   }

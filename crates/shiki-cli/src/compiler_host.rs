@@ -1403,7 +1403,7 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0policy" => {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
             // JS reports policy load errors at the program's default span.
-            let js_entry = args.get(5).filter(|_| target == "js" && json != "true");
+            let js_entry = args.get(5).filter(|_| target == "js");
             let check = if js_entry.is_some() {
                 crate::library_sql::load(path).map(drop)
             } else {
@@ -1411,10 +1411,14 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
             };
             let mut result = status(check.is_ok());
             if let Err(e) = check {
-                result[2] = if json == "true" {
+                result[2] = if let Some(entry) = js_entry {
+                    if json == "true" {
+                        positioned_diagnostic("SHK-I005", &e, entry, Some(""), 0, 0)
+                    } else {
+                        format!("{entry}:1:1: error[SHK-I005]: {e}")
+                    }
+                } else if json == "true" {
                     diagnostic("SHK-I005", &e, path, "", 0, 0)
-                } else if let Some(entry) = js_entry {
-                    format!("{entry}:1:1: error[SHK-I005]: {e}")
                 } else {
                     format!("SHK-I005 {e}")
                 } + "\n";
@@ -2339,9 +2343,27 @@ fn diagnostic(
     start: usize,
     end: usize,
 ) -> String {
+    positioned_diagnostic(
+        code,
+        message,
+        path,
+        (!source.is_empty()).then_some(source),
+        start,
+        end,
+    )
+}
+
+fn positioned_diagnostic(
+    code: &str,
+    message: &str,
+    path: &str,
+    source: Option<&str>,
+    start: usize,
+    end: usize,
+) -> String {
     use serde_json::json;
     let mut value = json!({"schemaVersion":1,"severity":"error","code":code,"message":message,"span":{"file":path,"startByte":start,"endByte":end},"suggestedFixes":[]});
-    if !source.is_empty() {
+    if let Some(source) = source {
         let (line, column) = crate::lines::line_column(source, start);
         let (el, ec) = crate::lines::line_column(source, end);
         value["line"] = json!(line);

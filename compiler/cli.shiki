@@ -44,6 +44,7 @@ import types
 pub struct Package {
   pub parsed: Map[String, ast.Program],
   pub cache: Bool,
+  pub bundled_modules: Set[String],
   pub host_syntax: Bool,
   pub stage2_reason: String,
   pub has_dynamic: Bool,
@@ -96,6 +97,21 @@ pub async fn overlay(entry: String, docs: Map[String, String]) -> Result[Package
   await gather(entry, docs, Map.new(), None, "", false, false, true, false)
 }
 
+fn hidden_std(key: String) -> Bool { key == "std.octets" || key == resolve.EVENTS || key == resolve.ONESHOT }
+
+// Apply the same search to imports in the entry and its dependencies.
+// Never consult the disk for a package pinned to a source snapshot.
+async fn module_file(dir: String, base: String, roots: Map[String, String], docs: Map[String, String]) -> Result[String, String] effects { Async, FileSystem } {
+  // Stage 0 only looks for std/foo.shiki before trying the library.
+  for suffix in if base.starts_with("std/") { [".shiki"] } else { [".shiki", "/mod.shiki"] } {
+    let path = dir + base + suffix
+    if docs.contains_key(path) || roots.contains_key("snapshot:" + path) || !roots.contains_key("pinned:" + dir) && await Fs.exists(path)? {
+      return Ok(base + suffix)
+    }
+  }
+  Ok("")
+}
+
 // `contract` has the generated modules of a WIT contract (ADR 0364). They
 // have no file, and nothing else can supply a module below `wit`.
 async fn gather(entry: String, docs: Map[String, String], roots: Map[String, String], contract: Option[Map[String, String]], providers: String, implicit_modules: Bool, keep_paths: Bool, caching: Bool, report: Bool) -> Result[Package, String] effects { Async, FileSystem, Console, Process } {
@@ -117,37 +133,44 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
   // path when two names reach the same file (ADR 0131).
   let mut seen_files: Set[String] = Set.new()
   let mut seen_paths: Map[String, Int] = Map.new()
+  let mut bundled_modules: Set[String] = Set.new()
   let mut host_syntax = false
   let mut stage2_reason = ""
   let mut has_dynamic = false
   while !pending.is_empty() {
     let (key, owner) = pending.last().unwrap()
-    let bundled = key.starts_with("std.")
+    let standard = key.starts_with("std.")
     let generated = contract != None && key.starts_with("wit.")
-    let (dir, base) = if generated { ("", key.replace(".", "/")) } else { packages.module_base(roots, key, if bundled { "" } else { owner }) }
+    let (dir, base) = if generated { ("", key.replace(".", "/")) } else { packages.module_base(roots, key, owner) }
     pending = pending.iter().take(pending.len() - 1).collect()
     let file_key = dir + "\0" + base
-    if key != "@" && !bundled && !generated && seen_files.contains(file_key) { continue }
+    if key != "@" && !generated && seen_files.contains(file_key) { continue }
     let mut path = entry
     let mut logical = entry.replace("\\", "/").split("/").last().unwrap()
-    if bundled {
-      if seen.contains_key(key) { continue }
-      logical = base + ".shiki"
-      path = logical
-    } else if generated {
+    let mut bundled = false
+    if generated {
       if seen.contains_key(key) { continue }
       // The host reports an import that the contract does not have.
       if !contract.unwrap().contains_key(key) { continue }
       logical = base + ".shiki"
       path = logical
     } else if key != "@" {
-      logical = if docs.contains_key(dir + base + ".shiki") || roots.contains_key("snapshot:" + dir + base + ".shiki") || (!roots.contains_key("pinned:" + dir) && await Fs.exists(dir + base + ".shiki")?) { base + ".shiki" } else if roots.contains_key("snapshot:" + dir + base + "/mod.shiki") || !roots.contains_key("pinned:" + dir) && (docs.contains_key(dir + base + "/mod.shiki") || await Fs.exists(dir + base + "/mod.shiki")?) { base + "/mod.shiki" } else {
+      // Standard modules are a fallback after the importing package's
+      // sources. The three hidden compiler modules always come from the host.
+      logical = if hidden_std(key) { "" } else { await module_file(dir, base, roots, docs)? }
+      if logical == "" && standard {
+        bundled = true
+        logical = base + ".shiki"
+      } else if logical == "" {
         // `import x.Model` may name an item of `x` (`resolve.missing_import`).
         if let Some((outer, _)) = key.rsplit_once(".") { pending = pending.push((outer, owner)) }
         continue
       }
-      path = dir + logical
+      path = if bundled { logical } else { dir + logical }
     }
+    // A bundled type has one identity across the graph, even when another
+    // package supplies a local module with the same import spelling.
+    if bundled && seen.contains_key(key) { continue }
     let local = base.replace("/", ".")
     let mut owner_id = 0
     let mut pkg_name = ""
@@ -192,17 +215,22 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       let cand = if local == "lib" { pkg_name } else { pkg_name + "." + local }
       if seen.get(cand).unwrap_or(dir) != dir { "pkg" + owner_id.to_string() + "_" + pkg_name + "." + local } else { cand }
     }
+    // Reserve std.* identities for actual library sources. The unspellable
+    // prefix survives resolution, Core and all runtime type descriptors.
+    let shadow = !bundled && canonical.starts_with("std.")
+    let canonical = if shadow { "#local." + canonical } else { canonical }
     if seen.get(canonical).unwrap_or(dir) != dir {
       return Err("ambiguous module " + canonical)
     }
     if seen.contains_key(canonical) { continue }
     seen = seen.insert(canonical, dir)
+    if bundled { bundled_modules = bundled_modules.insert(canonical) }
     if key != "@" && !bundled && !generated {
       seen_files = seen_files.insert(file_key)
       seen_paths = seen_paths.insert(path, sources.len())
     }
     let implicit = if implicit_modules && (!bundled || providers == "") { resolve.implicit_imports(source) } else { [] }
-    let qualified = if !bundled && !generated && dir != root { canonical + "\0" + local + "#" + owner_id.to_string() } else { canonical }
+    let qualified = if !bundled && !generated && dir != root { canonical + "\0" + local + "#" + owner_id.to_string() } else if shadow { canonical + "\0" + local + "#" } else { canonical }
     sources = sources.push((qualified, source))
     trace_files = trace_files.push((path, source))
     files = files.push((if !keep_paths && docs.is_empty() && roots.is_empty() { logical } else { path }, source))
@@ -270,7 +298,7 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       pending = pending.push(("std.octets", dir))
     }
     if entry != "-" {
-      let from = if generated { root } else { dir }
+      let from = if generated || bundled { root } else { dir }
       for name in imports.iter().rev() { pending = pending.push((name, from)) }
     }
   }
@@ -296,8 +324,9 @@ async fn gather(entry: String, docs: Map[String, String], roots: Map[String, Str
       sources[0] = ("@\0" + edges.join(","), sources[0].1)
     }
   }
+  sources = resolve.with_bundled(sources, bundled_modules)
   if report { await incremental.phase("") }
-  Ok(Package { sources, files, parsed, cache, host_syntax, stage2_reason, has_dynamic, trace_files })
+  Ok(Package { sources, files, parsed, cache, bundled_modules, host_syntax, stage2_reason, has_dynamic, trace_files })
 }
 
 async fn format_files(args: Array[String]) -> Result[Unit, String] effects { Async, FileSystem, Console } {
@@ -1189,6 +1218,7 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     if direct && !changed && next_sources != cur_sources {
       for i in 0..<sources.len() {
         let key = sources[i].0
+        if !pkg.bundled_modules.contains(key) { continue }
         // The JS form of std.wire lacks the document host of these providers.
         if key == "std.serde" || key == "std.csv" || key == "std.wire" && action == "js" {
           let provider = await Fs.read_text(shelf + key)?
@@ -1211,6 +1241,11 @@ async fn specialize_codecs(pkg: Package, checked: infer.Checked, bound: Array[(S
     if (need_serde || need_csv && wasi) && !sources.iter().any(fn(x: (String, String)) { x.0 == "std.wire" }) {
       let lib = ("std.wire", await Fs.read_text(shelf + "std.wire")?)
       sources = sources.push(lib)
+    }
+    if sources.len() > next_sources.len() {
+      let mut added: Set[String] = Set.new()
+      for i in next_sources.len()..<sources.len() { added = added.insert(sources[i].0) }
+      sources = resolve.with_bundled(sources, added)
     }
     // An injected import can renumber the modules. Keep the sources in the
     // order of the file ids, and lead each id to its written file. Injected

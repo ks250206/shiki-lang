@@ -7,4 +7,6 @@ fn main() effects { Console } {
   let xs = [(0.5, 3), (nan, 1), (1.5, 2)]
   println(xs.sorted_desc())
   println([(nan, 1), (0.5, 3)].is_sorted())
+  println(BinaryHeap.min().push((0.0, 1)).push((-0.0, 2)))
+  println(BinaryHeap.max().push((-0.0, 2)).push((0.0, 1)))
 }

@@ -24,6 +24,21 @@ enum Step {
 }
 type Idx = (Span, Step);
 
+fn has_half_argument(t: &Ty) -> bool {
+    match t {
+        Ty::Narrow(ast::Dtype::F16 | ast::Dtype::BF16) => true,
+        Ty::Array(x)
+        | Ty::Slice(x)
+        | Ty::Option(x)
+        | Ty::Sized(x, _)
+        | Ty::Deque(x)
+        | Ty::BinaryHeap(x) => has_half_argument(x),
+        Ty::Result(x, y) | Ty::Map(x, y) => has_half_argument(x) || has_half_argument(y),
+        Ty::Named(_, args) => args.iter().any(has_half_argument),
+        _ => false,
+    }
+}
+
 fn unsupported(span: Span, feature: &'static str) -> Unsupported {
     Unsupported { span, feature }
 }
@@ -1834,6 +1849,13 @@ impl<'a> Builder<'a, '_> {
             .collect()
     }
 
+    // Core carries both half types in F64. Retain the checked argument
+    // span for the JS display shape even after SSA copies disappear.
+    fn js_display(&self, source: &ast::Expr, value: Expr) -> Result<Expr> {
+        let kind = self.js_import(source.span, "display.typed", vec![value], &IrTy::String)?;
+        Ok(self.made(source.span, IrTy::String, kind))
+    }
+
     /// Keep target-specific operations out of the portable intrinsic table.
     /// Their import signatures are closed and verified before JS emission.
     fn js_import(&self, span: Span, name: &str, inputs: Vec<Expr>, ty: &IrTy) -> Result<H> {
@@ -2536,6 +2558,42 @@ impl<'a> Builder<'a, '_> {
         Ok(string(H::Block(scope, vec![bind], Box::new(preview))))
     }
 
+    /// Bind the operands once, in source order, before reading their fields
+    /// or using them again in a failed assertion.
+    fn bind_operands(
+        &mut self,
+        scope: ScopeId,
+        left: Expr,
+        right: Expr,
+    ) -> (Vec<hir::Statement>, Vec<(LocalId, IrTy)>) {
+        let mut lets = vec![];
+        let mut reads = vec![];
+        for (name, x) in [("$left", left), ("$right", right)] {
+            let id = self.frame.locals.bind(hir::Local {
+                item: synthetic(name),
+                ty: x.ty.clone(),
+                scope,
+                local: false,
+                affine: false,
+                mutable: false,
+            });
+            self.origins.insert(id, x.origins.clone());
+            reads.push((id, x.ty.clone()));
+            lets.push(hir::Statement {
+                span: x.span,
+                kind: hir::StatementKind::Let(
+                    hir::Pattern {
+                        span: x.span,
+                        ty: x.ty.clone(),
+                        kind: hir::PatternKind::Bind(id),
+                    },
+                    x,
+                ),
+            });
+        }
+        (lets, reads)
+    }
+
     /// `assert test`: Unit, or a trap `SHK-R003` with the evaluator's text;
     /// a comparison shows both operands, each evaluated once.
     fn assertion(&mut self, test: &ast::Expr, scope: ScopeId) -> Result<Expr> {
@@ -2553,31 +2611,7 @@ impl<'a> Builder<'a, '_> {
             let outer = self.child_scope(scope, span);
             let left = self.expr(l, scope)?;
             let right = self.expr(r, scope)?;
-            let mut lets = vec![];
-            let mut reads = vec![];
-            for (name, x) in [("$left", left), ("$right", right)] {
-                let id = self.frame.locals.bind(hir::Local {
-                    item: synthetic(name),
-                    ty: x.ty.clone(),
-                    scope: outer,
-                    local: false,
-                    affine: false,
-                    mutable: false,
-                });
-                self.origins.insert(id, x.origins.clone());
-                reads.push((id, x.ty.clone()));
-                lets.push(hir::Statement {
-                    span: x.span,
-                    kind: hir::StatementKind::Let(
-                        hir::Pattern {
-                            span: x.span,
-                            ty: x.ty.clone(),
-                            kind: hir::PatternKind::Bind(id),
-                        },
-                        x,
-                    ),
-                });
-            }
+            let (lets, reads) = self.bind_operands(outer, left, right);
             let read =
                 |this: &Self, k: usize| this.made(span, reads[k].1.clone(), H::Read(reads[k].0));
             let condition = self.binary(op, read(self, 0), read(self, 1), span)?;
@@ -3375,16 +3409,12 @@ impl<'a> Builder<'a, '_> {
                 console(self.operations);
                 let mut value = self.expr(&args[0], scope)?;
                 if self.extensions.javascript
-                    && let Some(Ty::Narrow(w @ (ast::Dtype::F16 | ast::Dtype::BF16))) =
-                        self.checked.type_at(args[0].span)
+                    && self
+                        .checked
+                        .type_at(args[0].span)
+                        .is_some_and(has_half_argument)
                 {
-                    let text = self.js_import(
-                        span,
-                        &format!("display.{w:?}"),
-                        vec![value],
-                        &IrTy::String,
-                    )?;
-                    value = self.made(span, IrTy::String, text);
+                    value = self.js_display(&args[0], value)?;
                 }
                 H::Perform(EffectOpId(k), vec![value])
             }
@@ -3492,20 +3522,24 @@ impl<'a> Builder<'a, '_> {
                     && matches!(n.text.as_str(), "Array.filled" | "format") =>
             {
                 let mut inputs = Vec::new();
-                if n.text == "format" {
-                    let widths = args
-                        .iter()
-                        .skip(1)
-                        .map(|a| match self.checked.type_at(a.span) {
+                let mut widths = String::new();
+                for (i, a) in args.iter().enumerate() {
+                    let mut value = self.expr(a, scope)?;
+                    if n.text == "format" && i != 0 {
+                        widths.push(match self.checked.type_at(a.span) {
                             Some(Ty::Narrow(ast::Dtype::F16)) => 'h',
                             Some(Ty::Narrow(ast::Dtype::BF16)) => 'b',
+                            Some(t) if has_half_argument(t) => {
+                                value = self.js_display(a, value)?;
+                                't'
+                            }
                             _ => '-',
-                        })
-                        .collect();
-                    inputs.push(self.made(span, IrTy::String, H::Text(widths)));
+                        });
+                    }
+                    inputs.push(value);
                 }
-                for a in args {
-                    inputs.push(self.expr(a, scope)?);
+                if n.text == "format" {
+                    inputs.insert(0, self.made(span, IrTy::String, H::Text(widths)));
                 }
                 self.js_import(n.span, &n.text, inputs, &ty)?
             }
@@ -5227,6 +5261,43 @@ impl<'a> Builder<'a, '_> {
         }
     }
 
+    fn partial_field(&self, ty: &IrTy) -> bool {
+        match ty {
+            IrTy::F32 | IrTy::F64 => true,
+            IrTy::Adt(id, args) if self.adts.borrow().adts[id.0].item.name == ast::TUPLE => {
+                args.iter().any(|t| self.partial_field(t))
+            }
+            _ => self.is_quantity(ty),
+        }
+    }
+
+    // ADR 0115. Equal fields (including signed zeros) defer to the next
+    // field. A deciding NaN is neither equal nor strictly before its peer.
+    fn tuple_relation(&mut self, op: &str, left: Expr, right: Expr, span: Span) -> Result<H> {
+        let IrTy::Adt(_, fields) = left.ty.clone() else {
+            unreachable!()
+        };
+        let scope = self.child_scope(ScopeId(0), span);
+        let (lets, reads) = self.bind_operands(scope, left, right);
+        let boolean = |kind| Expr::new(span, IrTy::Bool, kind);
+        let strict = op.trim_end_matches('=');
+        let mut rest = boolean(H::Literal(Literal::Bool(op != strict)));
+        for (i, ty) in fields.into_iter().enumerate().rev() {
+            let field = |k: usize| {
+                let base = Expr::new(span, reads[k].1.clone(), H::Read(reads[k].0));
+                Expr::new(span, ty.clone(), H::Field(Box::new(base), FieldId(i)))
+            };
+            let equal = self.binary("==", field(0), field(1), span)?;
+            let before = self.binary(strict, field(0), field(1), span)?;
+            rest = boolean(H::If {
+                condition: Box::new(boolean(equal)),
+                then_: Box::new(rest),
+                else_: Box::new(boolean(before)),
+            });
+        }
+        Ok(H::Block(scope, lets, Box::new(rest)))
+    }
+
     fn binary(&mut self, op: &str, a: Expr, b: Expr, span: Span) -> Result<H> {
         if (matches!(a.ty, IrTy::Tensor(..)) || matches!(b.ty, IrTy::Tensor(..)))
             && let Some(i) = match op {
@@ -5353,12 +5424,16 @@ impl<'a> Builder<'a, '_> {
             if scalar {
                 return Ok(H::Binary(B::Compare(c), Box::new(a), Box::new(b)));
             }
-            // Tuple relations are partial on NaN. Reserve ValueCmp for total order.
-            if self.extensions.javascript
-                && c.ordering()
+            // Keep value.cmp for total ordering (e.g. collection keys).
+            if c.ordering()
                 && matches!(&a.ty, IrTy::Adt(id, _) if self.adts.borrow().adts[id.0].item.name == ast::TUPLE)
             {
-                return self.js_import(span, &format!("tuple.{op}"), vec![a, b], &IrTy::Bool);
+                if self.extensions.javascript {
+                    return self.js_import(span, &format!("tuple.{op}"), vec![a, b], &IrTy::Bool);
+                }
+                if self.partial_field(&a.ty) {
+                    return self.tuple_relation(op, a, b, span);
+                }
             }
             let (i, rhs) = if c.ordering() {
                 (N::ValueCmp, core::Compare::of(op).unwrap())

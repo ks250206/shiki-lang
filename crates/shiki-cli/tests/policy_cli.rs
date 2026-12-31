@@ -1998,7 +1998,7 @@ async fn main() -> Result[Unit,String] effects { Async, Network, Clock, Process 
 }
 
 #[test]
-fn js_run_policy_error_points_to_the_program_in_text_mode() {
+fn js_run_policy_error_points_to_the_program_in_text_and_json() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::write(dir.join("app.shiki"), "fn main() {}\n").unwrap();
@@ -2018,4 +2018,18 @@ fn js_run_policy_error_points_to_the_program_in_text_mode() {
         "{core:?}"
     );
     assert_eq!(run_with_stage2_if_configured(dir, &args), core);
+
+    for path in ["invalid.json", "missing.json"] {
+        let json = [&args[..5], &[path, "--format=json"]].concat();
+        let reference = run_stage0(dir, &json);
+        let actual = run_with_stage2_if_configured(dir, &json);
+        assert_eq!(actual.status.code(), Some(1));
+        assert!(actual.stdout.is_empty());
+        let d = parse_json(&actual.stderr);
+        assert_eq!(d, parse_json(&reference.stderr));
+        assert_eq!(d["code"], "SHK-I005");
+        assert_eq!(d["span"]["file"], "app.shiki");
+        assert_eq!(d["line"], 1);
+        assert_eq!(d["column"], 1);
+    }
 }

@@ -3435,11 +3435,8 @@ fn import_path_for(gen: Gen, target_file: Int) -> Option[(Gen, String)] {
   if path.starts_with("std.") || path.starts_with("wit.") {
     return Some((gen, path))
   }
-  if gen.edges.is_empty() {
-    return Some((gen, path))
-  }
   let target_local = module_local_name(gen.sources[target_file].0)
-  if target_md.package == gen.md.package {
+  if gen.edges.is_empty() || target_md.package == gen.md.package {
     return Some((gen, target_local))
   }
   let edge_prefix = gen.md.package + ":"

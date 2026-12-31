@@ -1,5 +1,6 @@
 //! Verified Core to ESM (ADR 0271).
 use super::*;
+use shiki_interpreter::Ty;
 use shiki_interpreter::ir::{
     self, IrTy, Literal, Shape, Unsupported, ValueId, core::*, intrinsic::Intrinsic, seq::Write,
 };
@@ -92,21 +93,52 @@ pub(super) fn generate(
 // Char and String both use JS strings. Reconstruct the display shape from
 // closed Core types, delaying field expansion for recursive declarations.
 fn debug_shape(t: &IrTy) -> String {
+    typed_shape(t, None)
+}
+
+// Core uses F64 for half values. Recover the erased widths from the
+// argument type and the source fields without expanding recursive ADTs.
+fn typed_shape(t: &IrTy, source: Option<&Ty>) -> String {
     match t {
         IrTy::Char => "'c'".into(),
         IrTy::F32 => "'F32'".into(),
-        IrTy::Array(x) | IrTy::Slice(x) => format!("{{i:{}}}", debug_shape(x)),
+        IrTy::F64 => match source {
+            Some(Ty::Narrow(w)) => format!("'{w:?}'"),
+            _ => "0".into(),
+        },
+        IrTy::Array(x) | IrTy::Slice(x) => {
+            let item = match source {
+                Some(Ty::Array(v) | Ty::Slice(v) | Ty::Sized(v, _)) => Some(v.as_ref()),
+                _ => None,
+            };
+            format!("{{i:{}}}", typed_shape(x, item))
+        }
         IrTy::Param(id) => format!("p[{}]", id.0),
-        IrTy::Adt(id, args) => format!(
-            "$debug{}({})",
-            id.0,
-            args.iter().map(debug_shape).collect::<Vec<_>>().join(",")
-        ),
+        IrTy::Adt(id, args) => {
+            let parts = args
+                .iter()
+                .enumerate()
+                .map(|(i, arg)| {
+                    let part = match source {
+                        Some(Ty::Named(_, ts)) => ts.get(i),
+                        Some(Ty::Option(t) | Ty::Deque(t) | Ty::BinaryHeap(t)) => Some(t.as_ref()),
+                        Some(Ty::Result(x, y) | Ty::Map(x, y)) => {
+                            Some(if i == 0 { x.as_ref() } else { y.as_ref() })
+                        }
+                        _ => None,
+                    };
+                    typed_shape(arg, part)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("$debug{}({parts})", id.0)
+        }
         _ => "0".into(),
     }
 }
 
-fn debug_adt(id: usize, adt: &ir::Adt) -> String {
+fn debug_adt(id: usize, adt: &ir::Adt, checked: &Checked<'_>) -> String {
+    let source = Ty::Named(adt.item.name.clone(), vec![]);
     let mut parts = Vec::new();
     let key = match &adt.shape {
         Shape::Record(_) if adt.item.name == shiki_syntax::TUPLE => {
@@ -114,21 +146,29 @@ fn debug_adt(id: usize, adt: &ir::Adt) -> String {
             "v"
         }
         Shape::Record(fs) => {
+            let fields = checked.display_fields(&source).unwrap_or_default();
             for f in fs {
+                let ty = fields
+                    .iter()
+                    .find(|(name, _)| *name == f.item.name)
+                    .map(|(_, t)| t);
                 parts.push(format!(
                     "[{}]:{}",
                     quote_field(&f.item.name),
-                    debug_shape(&f.ty)
+                    typed_shape(&f.ty, ty)
                 ));
             }
             "f"
         }
         Shape::Enum(vs) => {
+            let variants = checked.display_variants(&source).unwrap_or_default();
             for (name, fs) in vs {
+                let types = variants.iter().find(|(key, _)| *key == name.name);
                 let tag = quote(name.name.rsplit("::").next().unwrap());
                 let args = fs
                     .iter()
-                    .map(|f| debug_shape(&f.ty))
+                    .enumerate()
+                    .map(|(i, f)| typed_shape(&f.ty, types.and_then(|(_, ts)| ts.get(i))))
                     .collect::<Vec<_>>()
                     .join(",");
                 parts.push(format!("[{tag}]:[{args}]"));
@@ -232,7 +272,7 @@ pub(super) fn emit(
         }
     }
     for (id, adt) in p.adts.iter().enumerate() {
-        m.line(SYNTHETIC, debug_adt(id, adt));
+        m.line(SYNTHETIC, debug_adt(id, adt, checked));
     }
     // Keep synchronous exports synchronous. A scoped task instead calls a
     // cooperative copy of each looping helper and its direct callers.
@@ -776,6 +816,10 @@ impl Emitter<'_> {
             }
             "display.F16" | "display.BF16" => {
                 return Ok(format!("display({a},{})", quote(&name[8..])));
+            }
+            "display.typed" => {
+                let shape = typed_shape(self.types[&args[0]], self.checked.type_at(location));
+                return Ok(format!("display({a},{shape})"));
             }
             "display" => {
                 return Ok(format!(
