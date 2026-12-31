@@ -16,53 +16,66 @@ fn shiki_command() -> Command {
 
 /// The same numerical assertions run under `shiki test` and in the emitted
 /// program. SHIKI_STAGE2_BIN selects a separate Stage 2 during bootstrap.
-#[test]
-fn numerical_standard_modules() {
+fn numerical_standard_module(module: &str, api: &str) {
     let dir = tempfile::tempdir().unwrap();
-    for (module, api) in [
-        ("special", "fermi_dirac"),
-        ("fft", "kramers_kronig"),
-        ("integrate", "lebedev_grid"),
-        ("autodiff", "sparse_jacobian"),
-    ] {
-        let source = format!(
-            "{}/../../tests/science/{module}.shiki",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let run = |args: &[&str]| {
-            let output = shiki_command()
-                .current_dir(dir.path())
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            output.stdout
-        };
-        let doc = run(&["doc", &format!("std.{module}"), "--format=json"]);
-        let doc: Value = serde_json::from_slice(&doc).unwrap();
+    let source = format!(
+        "{}/../../tests/science/{module}.shiki",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let run = |args: &[&str]| {
+        let output = shiki_command()
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
         assert!(
-            doc["functions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|f| f["name"] == api),
-            "missing std.{module}.{api}"
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        run(&["check", &source]);
-        run(&["test", &source]);
-        for target in ["interpreter", "native", "js", "wasm-gc", "wasm"] {
-            let out = run(&["run", &source, "--target", target, "--no-cache"]);
-            assert_eq!(
-                String::from_utf8(out).unwrap(),
-                format!("{module}\n"),
-                "{target}"
-            );
-        }
+        output.stdout
+    };
+    let doc = run(&["doc", &format!("std.{module}"), "--format=json"]);
+    let doc: Value = serde_json::from_slice(&doc).unwrap();
+    assert!(
+        doc["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["name"] == api),
+        "missing std.{module}.{api}"
+    );
+    run(&["check", &source]);
+    run(&["test", &source]);
+    for target in ["interpreter", "native", "js", "wasm-gc", "wasm"] {
+        let out = run(&["run", &source, "--target", target, "--no-cache"]);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{module}\n"),
+            "{target}"
+        );
     }
+}
+
+// One test for each module, so that CI can run them in different shards.
+#[test]
+fn numerical_standard_module_special() {
+    numerical_standard_module("special", "fermi_dirac");
+}
+
+#[test]
+fn numerical_standard_module_fft() {
+    numerical_standard_module("fft", "kramers_kronig");
+}
+
+#[test]
+fn numerical_standard_module_integrate() {
+    numerical_standard_module("integrate", "lebedev_grid");
+}
+
+#[test]
+fn numerical_standard_module_autodiff() {
+    numerical_standard_module("autodiff", "sparse_jacobian");
 }
 
 /// The fixtures assert intermediate values so that identical formatting

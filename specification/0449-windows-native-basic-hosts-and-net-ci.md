@@ -70,15 +70,17 @@ server from running.
 ## Verification
 
 The dedicated `windows-host-net` job runs on Windows Server 2025 outside
-the 45-minute `platform-native` matrix. Both use `platform_native` scope
+the `platform-native` matrix. Both use `platform_native` scope
 and the draft guard. Changes confined to the runtime or host provider
 sources and headers select this gate. `ci-required` checks its result.
-The bootstrap job publishes a Linux Stage 1 executable. Windows builds its
-own Stage 1 once with `stage1-builder`, then shares it via `SHIKI_TEST_STAGE1`
+The bootstrap job publishes a Linux Stage 1 executable. `windows-stage1` builds
+a Windows one with `stage1-builder` ([ADR 0461](0461-ci-scheduling.md)).
+`windows-host-net` downloads it and shares it via `SHIKI_TEST_STAGE1`
 between [basic hosts](../crates/shiki-cli/tests/windows_native_hosts.rs)
 and [selfhost_net](../crates/shiki-cli/tests/selfhost_net.rs). It downloads
-the native provider archives from `candidate-prepare-windows` and reuses the
-WASI bundle required by the compiler's `SHIKI_PROVIDERS_DIR` build.
+the native provider archives from `candidate-prepare-windows` and the WASI
+bundle to `target`, where a compiler without embedded archives reads them.
+`candidate-windows` packages and tests the compiler that embeds them.
 
 On x86_64 Windows MSVC we ran both suites with development archives and
 again with embedded archives. Each run passed all five basic-host tests.
