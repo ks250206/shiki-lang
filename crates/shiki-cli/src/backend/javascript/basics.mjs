@@ -208,7 +208,11 @@ function formatField(value, spec, args = []) {
   const before = align === "<" ? 0 : align === "^" ? Math.floor(pad / 2) : pad;
   return fill.repeat(before) + sign + s + fill.repeat(pad - before);
 }
-function formatValues([template, ...args], span) {
+function formatValues([template, ...args], span, widths = "") {
+  for (let i = 0; i < widths.length; ++i) {
+    if (widths[i] === "h" || widths[i] === "b")
+      args[i] = { narrow: args[i], dtype: widths[i] === "h" ? "F16" : "BF16" };
+  }
   const invalid = () => fail(span, "SHK-R007", "invalid format, argument count or output length");
   // `size` bounds the UTF-8 length of the result by three bytes a code
   // unit, and is exact once that bound passes the limit, so a long text

@@ -5,7 +5,7 @@
 // evaluation order. A tracked F64 is an AdTracked; a tracked tensor carries
 // the tape index of each element in `nodes` (AD_CONSTANT for a constant).
 // Only programs that differentiate load this file, and their F64 operators
-// go through the runtime (lower.rs `autodiff`). It replaces the runtime
+// go through the runtime via the Core autodiff adapters. It replaces the runtime
 // functions that meet F64 values with versions that follow tracked ones;
 // while no derivative is recorded they defer to the originals unchanged.
 const AD_CONSTANT = -1;
@@ -814,7 +814,7 @@ function differentiate(ctx, base, op, args, span) {
 }
 
 // The runtime functions as they were before this file replaced them.
-// F64 operators of a differentiating program (lower.rs `tracked`): plain
+// F64 operators of a differentiating program (tracked Core operations): plain
 // JavaScript arithmetic unless an operand is tracked.
 function adAdd(a, b, span) { return typeof a === "number" && typeof b === "number" ? canonF64(a + b) : binary(a, "+", b, 0, span); }
 function adSub(a, b, span) { return typeof a === "number" && typeof b === "number" ? canonF64(a - b) : binary(a, "-", b, 0, span); }

@@ -109,7 +109,7 @@ JavaScript を実行する場合は Node.js 24.2 以降を使います。ライ�
 
 ### JavaScript の生成経路
 
-`shiki run square.shiki --target js --pipeline core` で検証済みの Core IR から実行できます。`build` と TypeScript パッケージにも同じ指定が使えます。既定の `auto` はプログラム全体を実行前に判定し、F64 や自動微分など Core 未対応の機能があれば従来の生成器を使います。`core` はその場合、実行やファイル出力の前に `SHK-B001` で停止します。比較には `--pipeline legacy` を使います。
+JavaScript は既定の `--pipeline auto` と `--pipeline core` のどちらでも検証済みの Core IR を使います。`run`、`build`、TypeScript パッケージ、WebGPU、JavaScript ベンチマークが対象です。未対応の機能がある場合は実行やファイル出力の前に `SHK-B001` で停止します。JavaScript では `--pipeline legacy` を指定できません。
 
 生成した ES モジュールを import するだけでは `main` は動きません。明示的に `main()` を呼ぶか、通常のビルド成果物を Node.js で直接実行します。`.js.map` の列は UTF-16 単位、JSON 診断の範囲は元の UTF-8 バイト位置です。
 

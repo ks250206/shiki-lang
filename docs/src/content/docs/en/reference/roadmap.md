@@ -19,7 +19,7 @@ Following ADR 0317's transition to SemVer 0.x, the following milestones are comp
 ### Next Milestone: `0.15.0` ([ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md))
 
 1. **Stage 2 Core function budget reduction (`< 6,200`)**: Before adding JavaScript lowering to Stage 2, bring `core.functions` below **6,200** (at least 479 net removals from 6,678, retaining the 8,192 hard ceiling) by lowering simple length/variant checks before monomorphization, constructing empty maps directly and fusing `map_put`/`map_get`, sharing depth-failure generation and tree metadata projection, and factoring shared walks in `native_formats`, `codec`, and `wasmgc`.
-2. **JavaScript Core IR unification & retirement of `lower.rs`**: Once the `< 6,200` budget is met, feed one verified Core IR program to JavaScript code generation for commands, ES modules, TypeScript packages, and benchmarks — closing synchronous gaps (`EnumSet`, codecs, host services), lowering async suspension, handlers, `Task.select`, and typed CLI schemas, and explicitly retiring JS `--pipeline legacy` and `crates/shiki-cli/src/backend/javascript/lower.rs`.
+2. **JavaScript Core IR unification**. Commands, ES modules, TypeScript packages and benchmarks now use verified Core IR, including async handlers, `Task.select` and typed CLI schemas. JavaScript has retired `--pipeline legacy` and its AST emitter.
 3. **Non-blocking v0.14.0 follow-ups** (ADR 0464 §4): tuning generator fusion `MAX_COPIES` and extending compact `Repr::EnumTag` layouts. The other follow-ups are resolved.
 
 See the [Feature Readiness Table](../status/) for the live status synced with `capabilities.json` and `shiki doctor`.

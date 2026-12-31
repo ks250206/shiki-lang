@@ -1,5 +1,7 @@
 module ir
 
+import compute_std
+
 // The Core IR of the self-hosted compiler (ADR 0264, Epic #455 Phase 5.1).
 //
 // The types mirror `shiki_interpreter::ir` (ADR 0258) with every index as
@@ -382,8 +384,9 @@ pub fn group_of(p: Program, op: Int) -> Option[Int] {
 
 pub struct Program {
   // Internal verification context, preserved by optimization. Serialized
-  // Core always uses the shared (non-Wasm) structural intrinsic rules.
+  // Core always uses the shared structural intrinsic rules.
   pub wasm: Bool,
+  pub javascript: Bool,
   pub source_file_count: Int,
   pub modules: Array[Named],
   pub traits: Array[Named],
@@ -696,6 +699,18 @@ pub fn tensor_kernel(method: String, wasm: Bool) -> Bool {
 
 // Dependent signatures include dimensions, tuple layouts and callback rows.
 pub fn scientific(name: String) -> Option[Int] {
+  if name == "js.decreases" || name == "js.total_cmp" || name == "js.tuple_cmp" || name == "js.recur_cmp" || name == "js.window" {
+    return Some(2)
+  }
+  if ["js.signum", "js.magnitude", "js.fft", "js.ifft", "js.rfft", "tensor.linear_data"].contains(name) {
+    return Some(1)
+  }
+  if ["tensor.from_csv", "tensor.to_csv", "js.Json.parse_value"].contains(name) {
+    return Some(1)
+  }
+  if let Some(op) = name.strip_prefix("js.") {
+    return compute_std.arity(op)
+  }
   match name {
     "tensor.add_relu" | "tensor.add_tanh" => Some(2),
     "tensor.matmul_bias" | "tensor.matmul_bias_relu" | "tensor.matmul_bias_tanh" | "tensor.mul_add" | "tensor.mul_add_relu" => Some(3),
@@ -1779,7 +1794,7 @@ pub fn read(text: String) -> Result[Program, String] {
     Ok((n, _)) => n,
     Err(e) => return Err("line 1: " + e),
   }
-  let empty = Program { wasm: false, source_file_count: count, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
+  let empty = Program { wasm: false, javascript: false, source_file_count: count, modules: [], traits: [], operations: [], groups: [], adts: [], functions: [] }
   let mut r = Reader { program: empty, adt: None, function: None, block: None }
   for n in 1..<lines.len() - 1 {
     let result = match tokens(lines[n]) {

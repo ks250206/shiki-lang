@@ -1,9 +1,15 @@
-//! Verified Core to synchronous ESM (ADR 0271).
+//! Verified Core to ESM (ADR 0271).
 use super::*;
 use shiki_interpreter::ir::{
-    self, IrTy, Literal, Shape, Unsupported, ValueId, core::*, seq::Write,
+    self, IrTy, Literal, Shape, Unsupported, ValueId, core::*, intrinsic::Intrinsic, seq::Write,
 };
 use std::collections::HashMap;
+
+pub(super) const SYNTHETIC: Span = Span {
+    file: 0,
+    start: Span::SYNTHETIC,
+    end: Span::SYNTHETIC,
+};
 
 pub(super) fn generate(
     ast: &Program,
@@ -11,50 +17,54 @@ pub(super) fn generate(
     optimize: bool,
     package: bool,
 ) -> Result<Fallible<Module>, Unsupported> {
-    // Async entry points need the Promise and host bindings of the JS lowerer.
-    let asynchronous = ast
+    let roots = ast
         .functions
         .iter()
-        .chain(ast.impls.iter().flat_map(|i| &i.methods))
-        .find(|f| f.asynchronous)
-        .map(|f| f.name.span)
-        .or_else(|| {
-            ast.traits
-                .iter()
-                .flat_map(|t| &t.methods)
-                .find(|m| m.asynchronous)
-                .map(|m| m.name.span)
-        });
-    if let Some(span) = asynchronous {
-        return Err(Unsupported {
-            span,
-            feature: "async function",
-        });
-    }
-    let mut program = if ast
-        .functions
-        .iter()
-        .any(|f| f.name.text == ir::prelude::function("complex_one"))
-    {
-        ir::lower_checked_to_core_with(checked, ir::Extensions::PORTABLE_TESTS)?
+        .filter(|f| {
+            !bindings::generic(f)
+                && (bindings::public_name(f).is_some() || checked.is_invariant_ctor(f))
+        })
+        .map(|f| f.name.text.as_str())
+        .collect::<Vec<_>>();
+    let extensions = ir::Extensions {
+        javascript: true,
+        ..ir::Extensions::PORTABLE_TESTS
+    };
+    // ADR 0298 compares raw bodies in source order, as in core_js.shiki.
+    let mut program = if std::env::var("SHIKI_OPT_DISABLE").as_deref() == Ok("all") {
+        ir::lower_checked_to_core_with(checked, extensions)?
     } else {
-        ir::lower_checked_to_core(checked)?
+        ir::lower_reachable_with(checked, &roots, extensions)?
     };
     // Standalone min/max need the numeric runtime even without a Complex
     // record. Match the same reachable Core operations as the Shiki emitter.
     // The numeric runtime also implements the F64 operations in portable
     // SIMD kernels. Use only the private names installed by normalization.
     let numeric = program.functions.iter().any(|f| {
-        if f.signature.item.name.starts_with(shiki_interpreter::simd::KERNEL_PREFIX) {
+        if f.signature
+            .item
+            .name
+            .starts_with(shiki_interpreter::simd::KERNEL_PREFIX)
+        {
             return true;
         }
-        f.blocks.iter().any(|b| b.instructions.iter().any(|i| {
-            matches!(i.result.ty, IrTy::F32 | IrTy::Tensor(..))
-                || matches!(&i.result.ty, IrTy::Array(e) if **e == IrTy::F32)
-                || matches!(i.op, Op::Intrinsic(op, _) if matches!(op.name(), "f64.min" | "f64.max"))
-        }))
+        f.blocks.iter().any(|b| {
+            b.instructions.iter().any(|i| {
+                matches!(i.result.ty, IrTy::F32 | IrTy::Tensor(..))
+                    || matches!(&i.result.ty, IrTy::Array(e) if **e == IrTy::F32)
+                    || matches!(
+                        i.op,
+                        Op::Intrinsic(
+                            Intrinsic::Js(_) | Intrinsic::F64ToF16 | Intrinsic::F64ToBF16,
+                            _
+                        )
+                    )
+                    || matches!(i.op, Op::Intrinsic(op, _) if op.scientific()
+                    || matches!(op.name(), "f64.min" | "f64.max" | "value.text"))
+            })
+        })
     });
-    if !numeric && !program.adts.iter().any(|a| a.item.name == "@Complex") {
+    if !package && !numeric && !program.adts.iter().any(|a| a.item.name == "@Complex") {
         check_js_subset(&program)?;
     }
     let verified = if optimize {
@@ -160,6 +170,42 @@ pub(super) fn emit(
 ) -> Result<Fallible<Module>, Unsupported> {
     let p = verified.program();
     let mut m = Module::new();
+    m.prelude_iterators = p
+        .adts
+        .iter()
+        .any(|adt| adt.item.name == "std::wasmgc_prelude::WgIter");
+    let ops = p
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match i.op {
+            Op::Intrinsic(op, _) => Some(op),
+            _ => None,
+        });
+    let tracked = ops
+        .clone()
+        .any(|op| op.name().starts_with("ad.") && op.name() != "ad.stop_gradient");
+    if ops.clone().any(|op| match op {
+        Intrinsic::Js(id) => p.operations[id.0].item.name.starts_with("$js.codec."),
+        _ => false,
+    }) {
+        let mut missing = false;
+        let shapes = checked.codec_named_javascript(&mut |name| reference(p, name, &mut missing));
+        if missing {
+            return Err(Unsupported {
+                span: Span::default(),
+                feature: "named codec callback",
+            });
+        }
+        m.library
+            .push_str("function codecNamedShape(name) {\n  switch (name) {\n");
+        for (name, shape) in shapes {
+            m.library
+                .push_str(&format!("    case {}: return {shape};\n", quote(&name)));
+        }
+        m.library.push_str("  }\n}\n");
+    }
     // A single helper shared by all frames. Preserve the original stack
     // even when a cleanup subsequently calls another function.
     for line in include_str!("core_trace.mjs").lines() {
@@ -186,7 +232,35 @@ pub(super) fn emit(
         }
     }
     for (id, adt) in p.adts.iter().enumerate() {
-        m.line(adt.item.span, debug_adt(id, adt));
+        m.line(SYNTHETIC, debug_adt(id, adt));
+    }
+    // Keep synchronous exports synchronous. A scoped task instead calls a
+    // cooperative copy of each looping helper and its direct callers.
+    let mut mirrors = vec![false; p.functions.len()];
+    if p.operations
+        .iter()
+        .any(|op| op.item.name.starts_with("$js.job."))
+    {
+        for (id, f) in p.functions.iter().enumerate() {
+            mirrors[id] = f
+                .blocks
+                .iter()
+                .enumerate()
+                .any(|(i, b)| ir::seq::successors(b).iter().any(|n| n.0 <= i));
+        }
+        loop {
+            let mut changed = false;
+            for (id, f) in p.functions.iter().enumerate() {
+                if !mirrors[id] && f.blocks.iter().flat_map(|b| &b.instructions).any(|i|
+                    matches!(i.op, Op::Call { target: Callee::Direct(t), .. } if mirrors[t.0])) {
+                    mirrors[id] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
     for (id, f) in p.functions.iter().enumerate() {
         if f.declaration.is_some() {
@@ -202,14 +276,28 @@ pub(super) fn emit(
             })
             .map(|d| (d.id, &d.ty))
             .collect();
-        Emitter {
+        let mut emitter = Emitter {
+            scoped: mirrors[id],
+            mirrors: &mirrors,
+            cooperative: false,
+            checked,
+            tracked,
             p,
             f,
             types,
             arrays: ir::seq::array_writes(f),
             package,
+        };
+        let generator = ast
+            .functions
+            .iter()
+            .any(|a| a.generator && a.name.span == f.signature.item.span);
+        emitter.function(&mut m, id, generator)?;
+        if mirrors[id] && !generator && !emitter.asynchronous(&f.signature.effects) {
+            emitter.cooperative = true;
+            emitter.function(&mut m, id, false)?;
+            m.line(f.signature.item.span, format!("$f{id}.$task=$a{id};"));
         }
-        .function(&mut m, id)?;
     }
     for f in &ast.functions {
         let Some(name) = bindings::public_name(f) else {
@@ -234,10 +322,7 @@ pub(super) fn emit(
                     && g.lifted.is_none()
             })
             .ok_or_else(|| unsupported.clone())?;
-        if let Err(d) = bindings::export(&mut m, checked, f, &format!("$f{id}"), name, false) {
-            if d.code == "SHK-B001" {
-                return Err(unsupported);
-            }
+        if let Err(d) = bindings::export(&mut m, checked, f, Some(&format!("$f{id}")), name, ast) {
             return Ok(Err(d));
         }
     }
@@ -258,7 +343,25 @@ pub(super) fn emit(
     }
     Ok(Ok(m))
 }
+fn reference(p: &ir::Program<Function>, name: &str, missing: &mut bool) -> String {
+    p.functions
+        .iter()
+        .position(|f| f.signature.item.name == name)
+        .map_or_else(
+            || {
+                *missing = true;
+                String::new()
+            },
+            |i| format!("$f{i}"),
+        )
+}
+
 struct Emitter<'a> {
+    scoped: bool,
+    mirrors: &'a [bool],
+    cooperative: bool,
+    checked: &'a Checked<'a>,
+    tracked: bool,
     p: &'a ir::Program<Function>,
     f: &'a Function,
     types: HashMap<ValueId, &'a IrTy>,
@@ -302,60 +405,161 @@ fn parallel_moves(mut moves: Vec<(ValueId, Option<ValueId>, String)>) -> String 
     }
 }
 impl Emitter<'_> {
-    fn function(&self, m: &mut Module, id: usize) -> Result<(), Unsupported> {
+    fn asynchronous(&self, row: &ir::Effects) -> bool {
+        row.operations
+            .iter()
+            .any(|op| self.p.operations[op.0].item.name == "Async")
+    }
+    fn function(&self, m: &mut Module, id: usize, generator: bool) -> Result<(), Unsupported> {
         let item = &self.f.signature.item;
         let s = item.span;
         let name = quote(&shiki_interpreter::display_name(&item.name));
-        m.line(s, format!("function $f{id}(parent,...args) {{"));
+        let prefix = if self.cooperative {
+            "async function $a"
+        } else if self.asynchronous(&self.f.signature.effects) {
+            "async function $f"
+        } else {
+            "function $f"
+        };
+        m.line(s, format!("{prefix}{id}(parent,...args) {{"));
+        let mut eager = false;
+        if generator {
+            m.line(
+                SYNTHETIC,
+                "let entry=0; function* iterate(parent) { const close={};",
+            );
+        }
         m.line(
-            s,
+            SYNTHETIC,
             "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
         );
+        if generator {
+            m.line(SYNTHETIC, "pc=entry;");
+        }
         // An array may outlive this activation, so its tag must not lead to `r`.
         if self.arrays.writes.values().any(|w| *w == Write::Tracked) {
-            m.line(s, "const frame={};");
+            m.line(SYNTHETIC, "const frame={};");
         }
         if matches!(
             item.name.as_str(),
             "std::bench::black_box" | "std.bench::black_box"
         ) {
-            m.line(s, "benchSink.set(benchSink, args[0]);");
+            m.line(SYNTHETIC, "benchSink.set(benchSink, args[0]);");
         }
         let params = self.f.blocks[0].params.iter().enumerate();
         let entry: String = params
             .map(|(k, d)| format!("{}=args[{k}];", v(d.id)))
             .collect();
         if !entry.is_empty() {
-            m.line(s, entry);
+            m.line(SYNTHETIC, entry);
         }
-        m.line(s, "for (;;) { try {");
+        let internal = if self.p.modules[self.f.signature.module.0].name == ir::prelude::PATH {
+            ",true"
+        } else {
+            ""
+        };
+        m.line(SYNTHETIC, "for (;;) { try {");
         m.line(
-            s,
+            SYNTHETIC,
             format!(
-                "if (!ctx) {{ ctx=enter(parent,{}); ctx.name={name}; }}",
+                "if (!ctx) {{ ctx=enter(parent,{}{internal}); ctx.name={name}; }}",
                 site(s)
             ),
         );
-        m.line(s, "switch (pc) {");
+        m.line(SYNTHETIC, "switch (pc) {");
+        // An unused SSA register can keep a whole chain of otherwise
+        // unreachable channels alive. Clear stale owners at loop headers,
+        // retaining all values needed on either ordinary or cleanup edges.
+        let mut headers = vec![false; self.f.blocks.len()];
+        if self.asynchronous(&self.f.signature.effects)
+            && self
+                .p
+                .operations
+                .iter()
+                .any(|o| o.item.name.starts_with("$js.job.Channel."))
+        {
+            for (i, b) in self.f.blocks.iter().enumerate() {
+                for next in ir::seq::successors(b) {
+                    if next.0 <= i {
+                        headers[next.0] = true;
+                    }
+                }
+            }
+        }
+        let live = headers
+            .contains(&true)
+            .then(|| ir::seq::live_in(self.f, |_| true));
         for (n, b) in self.f.blocks.iter().enumerate() {
             let handler = b.unwind.map_or(-1, |h| h.0 as isize);
-            m.line(b.span, format!("case {n}: handler={handler};"));
+            m.line(SYNTHETIC, format!("case {n}: handler={handler};"));
+            if headers[n]
+                && let Some(live) = &live
+            {
+                let mut names = self
+                    .types
+                    .iter()
+                    .filter(|(id, ty)| {
+                        !live[n].contains(id)
+                            && !b.params.iter().any(|d| d.id == **id)
+                            && matches!(
+                                ty,
+                                IrTy::Adt(..)
+                                    | IrTy::Array(_)
+                                    | IrTy::Environment(_)
+                                    | IrTy::Function(..)
+                                    | IrTy::Dyn(..)
+                            )
+                    })
+                    .map(|(&id, _)| v(id))
+                    .collect::<Vec<_>>();
+                names.sort();
+                if !names.is_empty() {
+                    m.line(SYNTHETIC, format!("{}=undefined;", names.join("=")));
+                }
+            }
             for d in b
                 .params
                 .iter()
                 .filter(|d| self.arrays.aliases.contains(&d.id))
             {
-                m.line(b.span, format!("disown({});", v(d.id)));
+                m.line(SYNTHETIC, format!("disown({});", v(d.id)));
             }
             for i in &b.instructions {
                 let span = i.result.span;
                 match &i.op {
+                    Op::Intrinsic(Intrinsic::Js(op), _)
+                        if generator
+                            && self.p.operations[op.0].item.name == "$js.generator.start" =>
+                    {
+                        // Preconditions see the original arguments at construction.
+                        // Each traversal starts with fresh registers at the body.
+                        eager = true;
+                        m.line(
+                            SYNTHETIC,
+                            format!("return leave(parent); case -1: handler={handler};"),
+                        );
+                        continue;
+                    }
                     Op::Call { target, .. } => {
                         m.line(span, format!("ctx.call={};", site(span)));
                         // Indirect calls check depth before entering the closure.
                         if matches!(target, Callee::Closure(_)) {
-                            m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.call,'SHK-R005','call depth limit exceeded');");
+                            m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.cursorSite??ctx.call,'SHK-R005','call depth limit exceeded');");
                         }
+                    }
+                    // Runtime adapters can re-enter a Core frame through a callback.
+                    Op::Intrinsic(Intrinsic::Js(op), args)
+                        if self.p.operations[op.0].item.name == "$js.await"
+                            || args
+                                .iter()
+                                .any(|x| matches!(self.types[x], IrTy::Function(..))) =>
+                    {
+                        m.line(span, format!("ctx.call={};", site(span)));
+                    }
+                    Op::Intrinsic(op, _)
+                        if op.name().starts_with("ad.") && op.name() != "ad.stop_gradient" =>
+                    {
+                        m.line(span, format!("ctx.call={};", site(span)));
                     }
                     Op::Handle(..) | Op::HandleGroup(..) => {
                         m.line(span, format!("ctx.call={};", site(span)));
@@ -379,7 +583,15 @@ impl Emitter<'_> {
                 m.line(s, format!("disown({});", v(*x)));
             }
             match &t.kind {
-                Exit::Return(x) => m.line(s, format!("return leave(parent,{});", v(*x))),
+                Exit::Return(x) => {
+                    if matches!(
+                        item.name.strip_prefix(ir::prelude::PATH),
+                        Some("::map_keys" | "::map_values")
+                    ) {
+                        m.line(s, format!("{}[depth]=args[0][depth];", v(*x)));
+                    }
+                    m.line(s, format!("return leave(parent,{});", v(*x)));
+                }
                 Exit::Jump(e) => self.edge(m, s, e, None),
                 Exit::Branch {
                     condition,
@@ -438,17 +650,34 @@ impl Emitter<'_> {
                 }
             }
         }
-        m.line(s, "} } catch (e) {");
+        m.line(SYNTHETIC, "} } catch (e) {");
+        if generator {
+            // Generator.return() normally skips catch. A suspended yield
+            // converts it to a private unwind, replaced by any real trap.
+            m.line(SYNTHETIC, "if(e===close) { if(!(handler>=0)) return leave(parent); pending=e; pc=handler; continue; }");
+        }
         m.line(
-            s,
+            SYNTHETIC,
             format!("if (!trapped) {{ pending=$trap(e,parent,{name}); trapped=true; }}"),
         );
         m.line(
-            s,
+            SYNTHETIC,
             "if (!(handler>=0)) { if (ctx) leave(parent); throw pending; }",
         );
-        m.line(s, "pc=handler;");
-        m.line(s, "} } }");
+        if self.mirrors[id] || self.asynchronous(&self.f.signature.effects) {
+            m.line(SYNTHETIC, "if (e?.code==='SHK-R009') ctx=cleaning(ctx);");
+        }
+        m.line(SYNTHETIC, "pc=handler;");
+        m.line(SYNTHETIC, "} } }");
+        if generator {
+            if eager {
+                m.line(SYNTHETIC, "iterate(parent).next(); entry=-1;");
+            }
+            m.line(
+                SYNTHETIC,
+                format!("return aggregate({{iterate}},args,{}); }}", site(s)),
+            );
+        }
         Ok(())
     }
     /// The first parameters take the fields of the enum `payload`.
@@ -468,6 +697,26 @@ impl Emitter<'_> {
         }
     }
     fn edge(&self, m: &mut Module, s: Span, e: &Edge, payload: Option<ValueId>) {
+        if self.cooperative || self.asynchronous(&self.f.signature.effects) {
+            m.line(
+                s,
+                format!(
+                    "if (ctx.scope && {1}<=pc && loopTick(ctx,{0})) await pause(ctx,{0});",
+                    site(s),
+                    e.target.0
+                ),
+            );
+        } else if self.scoped {
+            // A synchronous callback can run inside a scoped task.
+            m.line(
+                s,
+                format!(
+                    "if (ctx.scope && {}<=pc) tick(ctx,{});",
+                    e.target.0,
+                    site(s)
+                ),
+            );
+        }
         self.copy(m, s, e.target.0, payload, &e.args);
         m.line(s, format!("pc={}; continue;", e.target.0));
     }
@@ -489,6 +738,358 @@ impl Emitter<'_> {
         };
         quote_field(&fields[id.0].item.name)
     }
+    fn adapter(
+        &self,
+        name: &str,
+        location: Span,
+        args: &[ValueId],
+        span: Span,
+    ) -> Result<String, Unsupported> {
+        let s = site(span);
+        let a = list(args);
+        let unsupported = || Unsupported {
+            span,
+            feature: match name.strip_prefix("job.").unwrap_or(name) {
+                "Tcp.exchange" => "Tcp.exchange",
+                "Fs.create_temp_dir" => "Fs.create_temp_dir",
+                "Eis.impedance" => "Eis.impedance",
+                "Cnn.batch" => "Cnn.batch",
+                _ => "JS runtime adapter",
+            },
+        };
+        match name {
+            "format" => {
+                let (widths, args) = args.split_first().ok_or_else(unsupported)?;
+                let values = args
+                    .iter()
+                    .map(|&x| {
+                        let shape = debug_shape(self.types[&x]);
+                        if shape == "0" {
+                            v(x)
+                        } else {
+                            format!("{{shaped:{},shape:{shape}}}", v(x))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return Ok(format!("formatValues([{values}],{s},{})", v(*widths)));
+            }
+            "display.F16" | "display.BF16" => {
+                return Ok(format!("display({a},{})", quote(&name[8..])));
+            }
+            "display" => {
+                return Ok(format!(
+                    "display({a},{})",
+                    debug_shape(self.types[&args[0]])
+                ));
+            }
+            "hash" => return Ok(format!("hashValue({a})")),
+            "eq" => return Ok(format!("equal({a})")),
+            "ne" => return Ok(format!("!equal({a})")),
+            "window" | "window32" => {
+                let width = if name == "window32" {
+                    "'F32'"
+                } else {
+                    "undefined"
+                };
+                return Ok(format!(
+                    "coreSpectrum({},'window',{},{width},{s})",
+                    v(args[0]),
+                    v(args[1])
+                ));
+            }
+            "fft" | "ifft" | "rfft" => {
+                return Ok(format!(
+                    "coreSpectrum({a},{},undefined,undefined,{s})",
+                    quote(name)
+                ));
+            }
+            "coordinates" => return Ok(format!("coreCoordinates({a},{s})")),
+            "Array.filled" => return Ok(format!("arrayFilled({a},{s})")),
+            "generator.end" => return Ok("undefined".into()),
+            "generator.yield" => return Ok(format!("yield* coreYield({a},close)")),
+            "cursor.open" => {
+                return Ok(format!(
+                    "iterable({a},{{...ctx,cursorSite:{s}}},{s})[Symbol.iterator]()"
+                ));
+            }
+            "cursor.pull" => return Ok(format!("corePull({a},{s})")),
+            "cursor.drop" => return Ok(format!("void {a}.return?.()")),
+            _ => {}
+        }
+        if let Some(tag) = name.strip_prefix("constructor.") {
+            return Ok(format!("((_,...xs)=>variant({},xs,{s}))", quote(tag)));
+        }
+        if let Some(method) = name.strip_prefix("sized.") {
+            let bits = if matches!(self.types[&args[0]], IrTy::Array(x) if **x==IrTy::Int) {
+                -64
+            } else {
+                0
+            };
+            return Ok(format!(
+                "sizedMethod({},{},[{}],{bits},{s})",
+                v(args[0]),
+                quote(method),
+                list(&args[1..])
+            ));
+        }
+        if name == "await" {
+            return Ok(format!("await runJob(ctx,{a},{s})"));
+        }
+        if name == "console" {
+            return Ok(format!("withConsole(ctx,{s},{a})"));
+        }
+        if let Some(op) = name.strip_prefix("job.") {
+            let s = site(location);
+            let first = || v(args[0]);
+            let rest = || list(&args[1..]);
+            let job = match op {
+                "call" => format!("[{},[{}]]", first(), rest()),
+                "effect" => format!("[coreHandle,[Number({}),{s},{}]]", first(), rest()),
+                "Console.capture" | "Console.handle" => format!("[withConsoleAsync,[{s},{a}]]"),
+                "Task.join" | "Task.select" => {
+                    format!("[join,[[{a}],{s},{}]]", op == "Task.select")
+                }
+                "Task.zip" => format!("[zip,[[{a}],{s}]]"),
+                "Task.timeout" => format!("[timeout,[{a},{s}]]"),
+                "Task.workers" => format!("[coreWorkers,[{a},{s}]]"),
+                "Task.all" => format!(
+                    "[taskAll,[{},{},((f)=>x=>[f,[x]])({}),{s}]]",
+                    first(),
+                    v(args[1]),
+                    v(args[2])
+                ),
+                "Semaphore.with" | "Mutex.with"
+                    if matches!(self.types[&args[1]], IrTy::Function(..)) =>
+                {
+                    format!("[updateCell,[{a},0,{s}]]")
+                }
+                "Semaphore.with" | "Mutex.with" => format!("[guarded,[{a},{s}]]"),
+                op if let Some(ops) = shiki_interpreter::host_operations(op) => {
+                    let pairs = ops
+                        .iter()
+                        .zip(&args[1..])
+                        .map(|(op, arg)| format!("[{},{}]", quote(op), v(*arg)))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("[handleHost,[{s},{},[{pairs}]]]", first())
+                }
+                op if op.starts_with("Channel.")
+                    || op.starts_with("Watch.")
+                    || op.starts_with("Broadcast.")
+                    || op.starts_with("Mutex.")
+                    || op.starts_with("Atomic.")
+                    || op == "Semaphore.new" =>
+                {
+                    let helper = if op.starts_with("Channel.")
+                        || op.starts_with("Watch.")
+                        || op.starts_with("Broadcast.")
+                    {
+                        "channelTask"
+                    } else {
+                        "lockTask"
+                    };
+                    let item = match op {
+                        "Channel.send" | "Channel.try_send" | "Watch.send" | "Broadcast.send" => {
+                            args.get(1)
+                        }
+                        "Mutex.new" | "Watch.new" => args.first(),
+                        _ => None,
+                    };
+                    let shape = item.map_or_else(|| "0".into(), |x| debug_shape(self.types[x]));
+                    format!("[{helper}.bind(null,{},{s},{shape}),[{a}]]", quote(op))
+                }
+                "Db.query" | "Db.query_in" | "Db.execute" | "Db.execute_in" | "Db.begin"
+                | "Db.commit" | "Db.rollback" => {
+                    let shape = self
+                        .checked
+                        .codec_javascript(location, &mut |_| "undefined".into())
+                        .unwrap_or_else(|| "null".into());
+                    format!("[dbTask.bind(null,{},{shape},{s}),[{a}]]", quote(op))
+                }
+                "Fs.read_text"
+                | "Fs.read_bytes"
+                | "Fs.exists"
+                | "Fs.list"
+                | "Fs.create_dir"
+                | "Fs.write_text"
+                | "Fs.write_bytes"
+                | "Fs.replace_text"
+                | "Fs.replace_bytes"
+                | "Http.get"
+                | "Http.request"
+                | "Random.bytes"
+                | "Uuid.v4"
+                | "Env.get"
+                | "Env.list"
+                | "Clock.now_millis"
+                | "Clock.monotonic_nanos"
+                | "Task.sleep"
+                | "Cli.args"
+                | "Cli.read_line"
+                | "Cli.stderr"
+                | "Cli.is_terminal"
+                | "Cli.exit" => format!("[hostTask.bind(null,{},{s}),[{a}]]", quote(op)),
+                _ => return Err(unsupported()),
+            };
+            return Ok(job);
+        }
+        if let Some(names) = name.strip_prefix("update.") {
+            let (base, values) = args.split_last().ok_or_else(unsupported)?;
+            let fields = names
+                .split('.')
+                .zip(values)
+                .map(|(field, x)| format!("[{}]:{}", quote_field(field), v(*x)))
+                .collect::<Vec<_>>()
+                .join(",");
+            let base = v(*base);
+            return Ok(format!(
+                "record({base}.name,{{...{base}.fields,{fields}}},{s})"
+            ));
+        }
+        if let Some(op) = name
+            .strip_prefix("exact.")
+            .or_else(|| name.strip_prefix("tuple."))
+            && let [x, y] = args
+        {
+            return Ok(format!("binary({},{},{},0,{s})", v(*x), quote(op), v(*y)));
+        }
+        if let Some(ty) = name.strip_prefix("parse.") {
+            return Ok(format!("staticCall(ctx,{s},{},'@parse',{a})", quote(ty)));
+        }
+        if let Some((suffix, op)) = name.strip_prefix("fixed.").and_then(|x| x.split_once('.')) {
+            let bits = match suffix {
+                "u8" => 8,
+                "u16" => 16,
+                "u32" => 32,
+                "i8" => -8,
+                "i16" => -16,
+                "i32" => -32,
+                "i64" => -64,
+                _ => return Err(unsupported()),
+            };
+            return Ok(match args {
+                [x, y] if op.starts_with("checked_") => {
+                    format!("method(ctx,{},{},[{}],{bits},{s})", v(*x), quote(op), v(*y))
+                }
+                [x] if op == "neg" => format!("negate({},{bits},{s})", v(*x)),
+                [x, y] => format!("binary({},{},{},{bits},{s})", v(*x), quote(op), v(*y)),
+                _ => return Err(unsupported()),
+            });
+        }
+        if let Some(op) = name.strip_prefix("method.") {
+            return Ok(format!(
+                "method(ctx,{},{},[{}],0,{s})",
+                v(args[0]),
+                quote(op),
+                list(&args[1..])
+            ));
+        }
+        if let Some(field) = name.strip_prefix("column.") {
+            return Ok(format!("soaColumn({a},{})", quote_field(field)));
+        }
+        if name == "index" {
+            return Ok(format!("at({a},{s})"));
+        }
+        if name.starts_with("Soa.") {
+            return Ok(format!("soaConstruct({},[{a}][0],{s})", quote(name)));
+        }
+        if let Some((owner, variants)) = self.checked.enum_layout(location) {
+            let layout = format!(
+                "{},[{}]",
+                quote(owner),
+                variants
+                    .iter()
+                    .map(|x| quote(x))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            return Ok(match name {
+                "EnumSet.empty" => format!("enumSet({layout},0n,{s})"),
+                "EnumSet.all" => format!("enumSetAll({layout},{s})"),
+                "EnumSet.single" => format!("enumSetSingle({layout},{a},{s})"),
+                "EnumSet.from_array" => format!("enumSetFromArray({layout},{a},{s})"),
+                "EnumMap.filled" => format!("enumMapFilled({layout},{a},{s})"),
+                "EnumMap.from_fn" => format!("enumMapFromFn(ctx,{layout},{a},{s})"),
+                "EnumMap" => {
+                    let mut ordered = args.to_vec();
+                    for (&slot, arg) in self
+                        .checked
+                        .enum_map_slots(location)
+                        .ok_or_else(unsupported)?
+                        .iter()
+                        .zip(args)
+                    {
+                        ordered[slot] = *arg;
+                    }
+                    format!("enumMap({layout},[{}],{s})", list(&ordered))
+                }
+                _ => return Err(unsupported()),
+            });
+        }
+        if let Some(op) = name.strip_prefix("codec.") {
+            let mut missing = false;
+            let shape = self
+                .checked
+                .codec_javascript(location, &mut |name| reference(self.p, name, &mut missing))
+                .ok_or_else(unsupported)?;
+            if missing || shape.contains("{trait:") {
+                return Err(unsupported());
+            }
+            return Ok(format!("dataCodec(ctx,{shape},{},[{a}],{s})", quote(op)));
+        }
+        let helper = match name.split_once('.').ok_or_else(unsupported)? {
+            ("Ai", "quantize_i8" | "logits" | "logits_i8") => "localInference",
+            ("Random", _) => "randomOp",
+            ("Regex", _) => "regexOp",
+            ("Calendar", _) => "calendarOp",
+            ("Digest" | "Hash" | "Uuid", _) => "digestOp",
+            ("Crypto", _) => "cryptoOp",
+            ("Compress", op) if !op.starts_with("zstd") => "compressOp",
+            ("Linear", op) if op.starts_with("sparse_") || op == "mean_zero_direct" => "sparseOp",
+            ("Linear", _) => "linearOp",
+            ("BigInt" | "BigFloat" | "Rational" | "Decimal" | "Interval", _) => "exactOp",
+            ("Json", "parse_value") => return Ok(format!("serdeParseJson({a},{s})")),
+            ("Bytes", "normalize" | "is_normalized") => "normalizeText",
+            ("SciFormat", "parquet_decode" | "parquet_encode") => "parquetOp",
+            (owner @ ("Compress" | "Raster" | "Safetensors" | "SciFormat"), op) => {
+                let helper = match (owner, op) {
+                    ("Compress", _) => "zstdOp",
+                    ("Raster", "decode" | "png" | "jpeg") => "rasterOp",
+                    ("Raster", _) => "pixelOp",
+                    ("Safetensors", _) => "safetensorsOp",
+                    (_, op) if op.starts_with("hdf5_") => "hdf5Op",
+                    _ => "scienceOp",
+                };
+                let result = if helper == "pixelOp" {
+                    "(iiy)"
+                } else {
+                    include_str!("../wasmgc/compute.mjs")
+                        .lines()
+                        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+                        .and_then(|types| types.split_once(' '))
+                        .ok_or_else(unsupported)?
+                        .1
+                };
+                return Ok(format!(
+                    "sharedOp({helper},{},{},[{a}],{s})",
+                    quote(name),
+                    quote(result)
+                ));
+            }
+            ("Bytes", op) => {
+                let fun = if op.starts_with("f32_") || op.starts_with("f64_") {
+                    "floatBytes"
+                } else {
+                    "byteMethod"
+                };
+                return Ok(format!("{fun}({},{a},{s})", quote(name)));
+            }
+            _ => return Err(unsupported()),
+        };
+        Ok(format!("{helper}({},[{a}],{s})", quote(name)))
+    }
+
     fn expr(&self, i: &Instruction) -> Result<String, Unsupported> {
         let span = i.result.span;
         let s = site(span);
@@ -509,6 +1110,50 @@ impl Emitter<'_> {
             }
         };
         Ok(match &i.op {
+            Op::Intrinsic(Intrinsic::Js(id), args) => {
+                let item = &self.p.operations[id.0].item;
+                let name = &item.name[4..];
+                if let Some(op) = name.strip_prefix("complex_quantity.") {
+                    let unit = match t {
+                        IrTy::Adt(_, parts) if parts.len() == 1 => {
+                            quote(&self.adt(&parts[0]).item.name)
+                        }
+                        IrTy::Adt(..) => quote(&self.adt(t).item.name),
+                        _ => "undefined".into(),
+                    };
+                    format!(
+                        "coreComplexQuantity({},[{a}],{unit},{s})",
+                        quote(op),
+                        a = list(args)
+                    )
+                } else if let Some(op @ ("sum" | "product")) = name.strip_prefix("method.") {
+                    let bits = if *t == IrTy::Int { -64 } else { 0 };
+                    let dtype = if *t == IrTy::F32 { "F32" } else { "F64" };
+                    format!(
+                        "reduceNumbers(ctx,{},'{op}',{bits},'{dtype}',{s})",
+                        v(args[0])
+                    )
+                } else {
+                    self.adapter(name, item.span, args, span)?
+                }
+            }
+            Op::Intrinsic(op, args) if op.name() == "ad.stop_gradient" => {
+                format!("method(ctx,{},'stop_gradient',[],0,{s})", v(args[0]))
+            }
+            Op::Intrinsic(op, args) if let Some(name) = op.name().strip_prefix("ad.") => format!(
+                "differentiate(ctx,{},{},[{}],{s})",
+                v(args[0]),
+                quote(name),
+                list(&args[1..])
+            ),
+            Op::Intrinsic(op, args) if self.tracked && op.name().starts_with("f64.") => {
+                format!("numericOp(ctx,{},[{}],{s})", quote(op.name()), list(args))
+            }
+            Op::Intrinsic(op, args)
+                if op.name().starts_with("Random.") || op.name().starts_with("Ai.") =>
+            {
+                self.adapter(op.name(), span, args, span)?
+            }
             Op::Literal(Literal::Char(c)) => format!("String.fromCodePoint({})", u32::from(*c)),
             Op::Intrinsic(op, args)
                 if matches!(
@@ -524,6 +1169,9 @@ impl Emitter<'_> {
                     _ => "%",
                 };
                 format!("canonF64({}{symbol}{})", v(args[0]), v(args[1]))
+            }
+            Op::Intrinsic(op, args) if self.package && op.name() == "f64.sqrt" => {
+                format!("canonF64(Math.sqrt({}))", v(args[0]))
             }
             Op::Intrinsic(op, args) if op.name() == "str.byte" => {
                 format!("BigInt(strByte({}))", list(args))
@@ -633,7 +1281,11 @@ impl Emitter<'_> {
                 *b,
             ),
             Op::Not(a) => format!("!{}", v(*a)),
-            Op::Call { target, args, .. } => {
+            Op::Call {
+                target,
+                args,
+                effects,
+            } => {
                 // Read the typed lanes directly, without reconstructing one
                 // complex object per scalar in the portable FFT prelude.
                 if let Callee::Direct(f) = target
@@ -661,6 +1313,14 @@ impl Emitter<'_> {
                     }
                 }
                 let call = match target {
+                    Callee::Direct(f)
+                        if self.mirrors[f.0]
+                            && (self.cooperative
+                                || self.asynchronous(&self.f.signature.effects))
+                            && !self.asynchronous(effects) =>
+                    {
+                        format!("await ($f{0}.$task??$f{0})(ctx", f.0)
+                    }
                     Callee::Direct(f) => format!("$f{}(ctx", f.0),
                     Callee::Closure(x) => format!("{}(ctx", v(*x)),
                     Callee::Dyn { receiver, method } => {
@@ -672,7 +1332,12 @@ impl Emitter<'_> {
                         )
                     }
                 };
-                format!("{call},{})", list(args))
+                let wait = if self.asynchronous(effects) {
+                    "await "
+                } else {
+                    ""
+                };
+                format!("{wait}{call},{})", list(args))
             }
             Op::Perform(id, args) if self.p.operations[id.0].item.name == "$dbg" => {
                 let shape = args
@@ -829,6 +1494,21 @@ impl Emitter<'_> {
             // The environment is internal: count exactly one value layer.
             Op::Closure(f, x) => match self.p.functions[f.0].item_target() {
                 Some(target) => format!("aggregate($f{},[],{s})", target.0),
+                None if matches!(
+                    self.f.signature.item.name.strip_prefix(ir::prelude::PATH),
+                    Some("::iter_from" | "::range_walk" | "::iter_empty")
+                ) =>
+                {
+                    format!("coreSource($f{},{},{s})", f.0, v(*x))
+                }
+                None if matches!(
+                    self.f.signature.item.name.strip_prefix(ir::prelude::PATH),
+                    Some("::iter_chain" | "::flat_from" | "::zip_from")
+                ) =>
+                {
+                    format!("coreBranch($f{},{},{s})", f.0, v(*x))
+                }
+                None if self.mirrors[f.0] => format!("coreClosure($f{},{},{s})", f.0, v(*x)),
                 None => format!(
                     "((e)=>aggregate((c,...a)=>$f{}(c,e,...a),e,{s}))({})",
                     f.0,

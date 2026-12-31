@@ -11,6 +11,9 @@
 //! compilation cannot lower, as `core` does, and only explicit `legacy`
 //! bundles the evaluator (emitting deprecation warning `SHK-B007`).
 //!
+//! JavaScript run, build, TypeScript packages and benchmarks accept only
+//! `auto` and `core`. Both require verified Core before emission (ADR 0464).
+//!
 //! `shiki run --target interpreter` is wired (ADR 0263, #463): [`interpreter`]
 //! lowers, verifies and compiles the program for the Phase 0 VM before it
 //! runs anything. `core` and `auto` then run it there and only there; a
@@ -241,6 +244,65 @@ pub fn prepare<T>(
     }
 }
 
+/// The host publishes bindings and times benchmarks. Record the frontend
+/// that actually produced the verified Core module for each request.
+#[cfg(not(target_family = "wasm"))]
+pub fn javascript<T>(
+    command: &str,
+    stage2: bool,
+    generate: impl FnOnce() -> Result<Result<T, Diagnostic>, shiki_interpreter::Unsupported>,
+) -> Result<T, Diagnostic> {
+    if requested() == Requested::Legacy {
+        return Err(reject_legacy(command, "js"));
+    }
+    let result = generate()
+        .map_err(|u| u.diagnostic(|reason| format!("unsupported on the js target: {reason}")))
+        .flatten();
+    let stage = stage2.then(|| {
+        if std::env::var_os("SHIKI_STAGE2_BIN").is_some() {
+            "external"
+        } else {
+            "embedded"
+        }
+    });
+    let (actual, reason) = match &result {
+        Ok(_) => ("core", None),
+        Err(d) => {
+            reject(d.code, &d.message, d.span);
+            ("unsupported", Some(CORE_UNSUPPORTED))
+        }
+    };
+    route::finish(stage, command, "js", requested().name(), actual, reason);
+    result
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn refuse_js_handoff(command: &str) -> Diagnostic {
+    let message =
+        "Stage 2 requested host compilation for JavaScript. Use a matching Core JS compiler.";
+    if route::rejection().is_none() {
+        route::note(
+            "stage2_rejected",
+            route::By::Stage2,
+            json!({"phase": "generate", "code": "SHK-B001", "feature": message}),
+        );
+    }
+    let stage = if std::env::var_os("SHIKI_STAGE2_BIN").is_some() {
+        "external"
+    } else {
+        "embedded"
+    };
+    route::finish(
+        Some(stage),
+        command,
+        "js",
+        requested().name(),
+        "unsupported",
+        Some(CORE_UNSUPPORTED),
+    );
+    Diagnostic::new("SHK-B001", Span::default(), message)
+}
+
 /// The JIT target's reason for refusing a program: lowering, verification,
 /// ABI planning or code generation rejected it before execution.
 #[cfg(not(target_family = "wasm"))]
@@ -251,6 +313,7 @@ pub const LEGACY_UNSUPPORTED: &str = "legacy_pipeline_unsupported";
 /// Whether only Core can generate this command's output.
 pub fn core_only(command: &str, target: &str) -> bool {
     match target {
+        "js" => matches!(command, "run" | "build" | "bench"),
         "gpu" => matches!(command, "science" | "build"),
         "wit" | "component" | "browser" => command == "build",
         _ => false,

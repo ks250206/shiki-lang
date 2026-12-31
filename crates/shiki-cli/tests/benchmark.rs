@@ -49,7 +49,7 @@ fn bench(dir: &Path, args: &[&str]) -> Value {
 fn calibrates_and_compares_matching_medians() {
     let d = fixture();
     let dir = d.path();
-    let mut base = bench(dir, &[]);
+    let mut base = bench(dir, &["--target", "interpreter"]);
     assert_eq!(base["target"], "interpreter");
     let row = &mut base["benchmarks"][0];
     assert_eq!(row["warmup"], 3);
@@ -84,6 +84,8 @@ fn calibrates_and_compares_matching_medians() {
             "main.shiki",
             "--filter",
             "add",
+            "--target",
+            "interpreter",
             "--baseline",
             "base.json",
         ])
@@ -132,7 +134,7 @@ fn compiled_targets_run_selected_code() {
 }
 
 #[test]
-fn legacy_js_sinks_user_argument() {
+fn core_js_sinks_user_argument() {
     let d = tempfile::tempdir().unwrap();
     fs::write(
         d.path().join("main.shiki"),
@@ -146,7 +148,10 @@ fn legacy_js_sinks_user_argument() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let js = fs::read_to_string(d.path().join("bench.mjs")).unwrap();
-    assert!(js.contains("benchSink.set(benchSink, arguments[1]);"));
+    assert!(
+        js.contains("benchSink.set(benchSink, args[0]);")
+            || js.contains("benchSink.set(benchSink, $r0);")
+    );
 }
 
 #[test]
@@ -192,7 +197,17 @@ fn imported_benchmark_runs_on_all_targets() {
 fn tiny_baseline_and_explicit_text_formats() {
     let d = fixture();
     fs::write(d.path().join("tiny.json"), r#"{"schemaVersion":1,"benchmarks":[{"target":"interpreter","name":"add","medianNs":1e-320}]}"#).unwrap();
-    let report = bench(d.path(), &["--baseline", "tiny.json", "--iterations", "1"]);
+    let report = bench(
+        d.path(),
+        &[
+            "--target",
+            "interpreter",
+            "--baseline",
+            "tiny.json",
+            "--iterations",
+            "1",
+        ],
+    );
     let row = &report["benchmarks"][0];
     assert_eq!(row.get("deltaPercent"), Some(&Value::Null));
     assert_eq!(row["regression"], true);
@@ -283,4 +298,117 @@ fn js_async_host_entry_points_load_policy_helpers() {
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["benchmarks"][0]["samples"], 10);
     }
+}
+
+#[test]
+fn javascript_benchmark_requires_core() {
+    let d = fixture();
+    let trace = d.path().join("trace.jsonl");
+    for pipeline in ["auto", "core", "legacy"] {
+        let _ = fs::remove_file(&trace);
+        let out = Command::new(env!("CARGO_BIN_EXE_shiki"))
+            .current_dir(d.path())
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .args([
+                "bench",
+                "main.shiki",
+                "--filter",
+                "add",
+                "--iterations",
+                "1",
+                "--target",
+                "js",
+                "--format=json",
+                "--pipeline",
+                pipeline,
+            ])
+            .output()
+            .unwrap();
+        let row: Value = serde_json::from_slice(&fs::read(&trace).unwrap_or_default())
+            .unwrap_or_else(|_| panic!("{pipeline} {out:?}"));
+        assert_eq!(row["target"], "js");
+        assert_eq!(row["requestedPipeline"], pipeline);
+        assert!(
+            !row["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["event"] == "handoff")
+        );
+        if pipeline == "legacy" {
+            assert!(!out.status.success());
+            let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(d["code"], "SHK-B001");
+            assert_eq!(row["actualRoute"], "unsupported");
+        } else {
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(row["actualRoute"], "core");
+            let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(report["benchmarks"][0]["name"], "add");
+        }
+    }
+}
+
+#[test]
+fn javascript_benchmarks_use_stage2_for_recursion_and_numeric_operations() {
+    if !cfg!(shiki_embedded_stage2)
+        && std::env::var_os("SHIKI_STAGE2_BIN").is_none()
+        && std::env::var_os("SHIKI_TEST_STAGE2").is_none()
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("main.shiki"),
+        r#"fn main() { assert false }
+fn down(n: Int) -> Int decreases n { if n == 0 { 0 } else { down(n - 1) } }
+@bench fn add() {
+  assert down(4) == 0
+  assert -8 >> 1 == -4
+  assert Tensor[F64, 1, 2].from_csv("1,2").is_ok()
+  assert 0.1f16 + 0.2f16 == 0.2998046875f16
+  assert 0.2bf16 == 0.2.to_bf16()
+  assert (255u8).wrapping_add(1u8) == 0u8
+  assert (255u8).saturating_add(1u8) == 255u8
+  assert (3i32).pow(3) == 27i32
+  assert (6u8).clamp(1u8, 4u8) == 4u8
+  assert (1u8).max(2u8) == 2u8
+  assert (-6i32).signum() == -1i32
+  assert (15u8).count_ones() == 4
+  assert (255u8).checked_add(1u8).is_none()
+  assert (18446744073709551615u64).count_ones() == 64
+  assert 18446744073709551615i128 > 0i128
+}
+"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shiki"));
+    if !cfg!(shiki_embedded_stage2)
+        && let Some(binary) = std::env::var_os("SHIKI_TEST_STAGE2")
+    {
+        cmd.env("SHIKI_STAGE2_BIN", fs::canonicalize(binary).unwrap());
+    }
+    let trace = dir.path().join("trace.jsonl");
+    let out = cmd
+        .current_dir(dir.path())
+        .env("SHIKI_PIPELINE_TRACE", &trace)
+        .args([
+            "bench",
+            "main.shiki",
+            "--target",
+            "js",
+            "--pipeline",
+            "core",
+            "--iterations",
+            "1",
+            "--format=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["benchmarks"][0]["samples"], 10);
+    let row: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    assert_eq!(row["frontend"], "stage2", "{row}");
+    assert_eq!(row["actualRoute"], "core", "{row}");
 }

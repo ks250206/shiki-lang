@@ -509,8 +509,11 @@ opcode can reach emission.
 
 ### JavaScript
 
-[core_js.generate_checked](../compiler/core_js.shiki) currently rejects
-async functions. The [JS task emitter](../crates/shiki-cli/src/backend/javascript/lower.rs)
+[ADR 0464](0464-v015-js-core-unification-and-core-budget.md) supersedes the
+original routing instructions below. The [Core JS emitter](../compiler/core_js.shiki)
+now handles async functions and typed CLI schemas directly.
+
+At the base revision the Core emitter rejected async functions. The JS task emitter
 and [host](../crates/shiki-cli/src/backend/javascript/host.mjs) at the
 base revision admit `Cli.args`, with no complete stderr/exit/env path.
 Do not depend on the deferred JS Core migration.

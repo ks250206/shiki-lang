@@ -24,17 +24,34 @@ function reportFailure(e, sources, shifted = []) {
   // A moved copy of source text (ADR 0161) reports where the text is.
   const moved = shifted.find(([f, lo, hi]) => f === file && lo <= start && start <= hi);
   if (moved) start = start - moved[1] + moved[3];
+  // The direct Stage 2 runner reports the trap here. Match the driver's
+  // MAX_BACKTRACE_FRAMES and key order, including the count it elides.
+  const mode = globalThis.process?.env?.SHIKI_BACKTRACE;
+  const trace = {};
+  if (e.frames && ["1", "always", "full"].includes(mode)) {
+    const frames = e.frames.filter(([, [f]]) => sources[f]);
+    if (frames.length) trace.backtrace = frames.slice(0, 32).map(([name, [f, byte]]) => {
+      const [line, column] = locate(sources, f, byte, "").split(":").slice(-2).map(Number);
+      return {column, file: sources[f][0], function: name, line};
+    });
+    if (frames.length > 32) trace.backtraceOmitted = frames.length - 32;
+  }
   if (globalThis.process?.env?.SHIKI_DIAGNOSTIC_FORMAT === "json" && sources[file]) {
     const end = start + Number(e.span.split(":")[2]) - Number(e.span.split(":")[1]);
     const position = byte => locate(sources, file, byte, "").split(":").slice(-2).map(Number);
     const [line, column] = position(start);
     const [endLine, endColumn] = position(end);
     const message = e.message.slice((e.span + ": error[" + e.code + "]: ").length);
-    writeError(JSON.stringify({code: e.code, column, endColumn, endLine, line, message,
+    writeError(JSON.stringify({...trace, code: e.code, column, endColumn, endLine, line, message,
       schemaVersion: 1, severity: "error", span: {endByte: end, file: sources[file][0], startByte: start},
       suggestedFixes: []}) + "\n");
   } else {
     writeError(locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n");
+    if (trace.backtrace && (mode === "full" || trace.backtrace.length > 1)) {
+      writeError("stack backtrace:\n");
+      trace.backtrace.forEach((f, i) => writeError("  " + i + ": " + f.function + " at " + f.file + ":" + f.line + ":" + f.column + "\n"));
+      if (trace.backtraceOmitted) writeError("  ... " + trace.backtraceOmitted + " more frame(s) omitted\n");
+    }
   }
   if (globalThis.process) globalThis.process.exitCode = 1;
 }
@@ -109,11 +126,15 @@ function locate(sources, file, byte, fallback) {
 const CALL_LIMIT = 10000;
 const VALUE_LIMIT = 100000;
 let entered = "0:0:0";
-function enter(parent, span) {
-  if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
+function enter(parent, span, internal = false) {
+  if (!internal && parent.depth >= CALL_LIMIT) fail(parent.cursorSite ?? span, "SHK-R005", "call depth limit exceeded");
   entered = span;
   if (parent.scope !== undefined) tick(parent, span);
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, task: parent.task ?? (parent.task = newTask(null)), span };
+  // Core implements builtins with ordinary frames. A lazy callback still
+  // belongs to the authored consumer, including across nested adapters.
+  return { parent, builtin: internal, depth: parent.depth + (internal ? 0 : 1),
+    cursorSite: internal ? parent.cursorSite ?? parent.call : undefined,
+    cursorDepth: internal ? parent.cursorDepth : undefined, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, task: parent.task ?? (parent.task = newTask(null)), span };
 }
 function leave(parent, result) {
   entered = parent.span ?? "0:0:0";
@@ -136,7 +157,15 @@ function debugTrace(label, value, shape) {
   return value;
 }
 function echo(ctx, value, newline, span, error = false, shape = undefined) {
-  try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value, shape) + (newline ? "\n" : ""), ctx, span); }
+  const emit = error ? (ctx.error ?? writeError) : ctx.emit;
+  try {
+    // A small DAG may render exponentially. Bound rendering itself before
+    // constructing the complete string. The sink counts exact UTF-8 bytes.
+    if (emit.capture) {
+      showValue({ push(...parts) { emit(parts.join(""), ctx, span); } }, value, shape);
+      if (newline) emit("\n", ctx, span);
+    } else emit(display(value, shape) + (newline ? "\n" : ""), ctx, span);
+  }
   catch (e) {
     e = overflow(e, span);
     if (e.code?.startsWith?.("SHK-")) throw e;
@@ -152,6 +181,7 @@ function withConsole(ctx, span, body, handler) {
         if (bytes > 65536) fail(site, "SHK-R006", "Console.capture exceeds 64 KiB");
         output += text;
       };
+  emit.capture = !handler;
   const result = invoke({ ...ctx, emit, error: emit }, body, span);
   return handler ? result : variant("@tuple", [result, output], span);
 }
@@ -164,6 +194,7 @@ async function withConsoleAsync(ctx, span, job, handler) {
         if (bytes > 65536) fail(site, "SHK-R006", "Console.capture exceeds 64 KiB");
         output += text;
       };
+  emit.capture = !handler;
   const result = await runJob({ ...ctx, emit, error: emit }, job, span);
   return handler ? result : variant("@tuple", [result, output], span);
 }
@@ -202,7 +233,9 @@ let writeOutput = text => {
   else console.log(text.replace(/\n$/, ""));
 };
 let nextTask = 1;
-function newTask(parent) { return { id: nextTask++, parent, iterations: 0 }; }
+function newTask(parent) {
+  return { id: nextTask++, parent, iterations: 0, $handlers: parent?.$handlers };
+}
 function root(host) { return { host, depth: 0, workers: 1, emit: writeOutput, task: newTask(null) }; }
 // Cancellation (ADR 0172). A task inside `Task.timeout`, `Task.select` or
 // `Task.join` runs in a scope: `{ parent, end, waiters }` for a deadline
@@ -334,7 +367,7 @@ function stop(scope) {
 // waits for the others, each on a worker.
 const threads = { workers: 0, joining: 0, progress() {}, reconsider() {} };
 // A prepared task: a function with its evaluated arguments, or a group,
-// `Task.timeout` or `Task.all` (see `job` in lower.rs).
+// `Task.timeout` or `Task.all` (Core job adapters).
 async function runJob(ctx, [fn, args], span) {
   check(ctx, span);
   return resumed(ctx, await fn(ctx, ...args), span);
@@ -487,6 +520,150 @@ async function taskAll(ctx, items, limit, worker, span) {
   return array(values, span);
 }
 
+// A worker expression constructs a job in its parent's context. Evaluate
+// the entire batch left-to-right before starting any of its tasks.
+async function coreWorkers(ctx, items, limit, worker, span) {
+  const width = Number(limit);
+  if (!(width >= 1 && width <= 32)) fail(span, "SHK-R005", "Task.all limit must be 1..32");
+  const values = [];
+  for (let start = 0; start < items.length; start += width) {
+    check(ctx, span);
+    const jobs = [];
+    for (const item of items.slice(start, start + width)) jobs.push(await worker(ctx, item));
+    values.push(...await join(ctx, jobs, span));
+  }
+  return array(values, span);
+}
+
+function* coreYield(value, close) {
+  let resumed = false;
+  try { yield value; resumed = true; }
+  finally { if (!resumed) throw close; }
+}
+
+function corePull(cursor, span) {
+  const next = cursor.next();
+  return next.done ? variant("None", [], span)
+    : variant("Some", [variant("@tuple", [next.value, cursor], span)], span);
+}
+
+// Exported Core iterators carry the prelude's persistent run/state pair.
+// A JS traversal has its own task and closes all suspended frames in LIFO order.
+function* coreTraversal(it, ctx, span) {
+  const key = coreIter(ctx, "iter.open", span);
+  let { run, state } = it.fields;
+  try {
+    for (;;) {
+      coreIter(ctx, "iter.enter", span, key);
+      const step = run(ctx, 0n, state);
+      coreIter(ctx, "iter.leave", span, key);
+      if (step.tag.endsWith("::WgSame")) state = step.fields[1];
+      else if (step.tag.endsWith("::WgNew")) ({run, state} = step.fields[1].fields);
+      else return;
+      yield step.fields[0];
+    }
+  } finally {
+    let id, error;
+    while ((id = coreIter(ctx, "iter.last", span, key))) {
+      try { coreIter(ctx, "iter.drop", span, id); }
+      catch (e) { error ??= e; }
+    }
+    if (error) throw error;
+  }
+}
+
+// Preserve the synchronous ABI for ordinary callers and provide a
+// cooperative entry when a scoped mutex update runs under a deadline.
+function coreClosure(fn, env, span) {
+  const f = aggregate((ctx, ...args) => fn(ctx, env, ...args), env, span);
+  if (fn.$task) f.$task = (ctx, ...args) => fn.$task(ctx, env, ...args);
+  return f;
+}
+
+// The source array already includes the iterator's one value layer.
+// Empty iterators and ranges have no array, but still count as one value.
+function coreSource(fn, env, span) {
+  const run = aggregate((ctx, ...args) => fn(ctx, env, ...args), env, span, 0);
+  run[depth] ||= 1;
+  return run;
+}
+// A chain, zip or flat_map opens a child only when pulled. The rest of
+// the stages on that input reuse its cursor (ADR 0177).
+function coreBranch(fn, env, span) {
+  return aggregate((ctx, what, state) =>
+    fn(what === 0n ? childCursor(ctx, ctx.call ?? span) : ctx, env, what, state), env, span);
+}
+
+// A Core traversal owns the suspended generators it pulled (ADR 0367).
+// Handles cross Int registers, including scalar-promoted loop parameters.
+// The frame itself stays in the pull closure until resume or early drop.
+function coreIter(ctx, op, span, id, pull) {
+  const cursors = ctx.task.cursors ??= { next: 1n, nodes: new Map() };
+  const { nodes } = cursors;
+  const node = nodes.get(id);
+  switch (op) {
+    case "iter.open": {
+      const key = cursors.next++;
+      nodes.set(key, { stack: [] });
+      return key;
+    }
+    case "iter.enter":
+      node.outer = cursors.current;
+      cursors.current = node;
+      return;
+    case "iter.leave":
+    case "iter.last":
+      if (cursors.current === node) {
+        cursors.current = node.outer;
+        node.outer = undefined;
+      }
+      if (op === "iter.leave") return;
+      while (node.stack.length) {
+        const key = node.stack.pop();
+        if (nodes.get(key)?.pull) return key;
+        nodes.delete(key);
+      }
+      nodes.delete(id);
+      return 0n;
+    case "iter.begin": {
+      if (!cursors.current) return 0n;
+      const key = cursors.next++;
+      cursors.current.stack.push(key);
+      nodes.set(key, {});
+      return key;
+    }
+    case "iter.suspend":
+      if (id) node.pull = pull;
+      return;
+    case "iter.resume":
+      if (!id) return 0n;
+      if (!node?.pull) return 1n;
+      node.pull = undefined;
+      if (node.closing) { nodes.delete(id); return -1n; }
+      return 0n;
+    case "iter.drop":
+      node.closing = true;
+      try { node.pull({ ...ctx, call: span }); }
+      finally { nodes.delete(id); }
+      return;
+  }
+}
+
+// Task.run drives one frame for main or an indirect async call. Unlike a
+// group it neither charges a worker nor buffers output.
+async function coreRun(ctx, span) {
+  const task = ctx.task;
+  const [job] = task.jobs;
+  task.jobs = [];
+  task.results = [await runJob({ ...ctx, task: newTask(task) }, job, span)];
+  return 0n;
+}
+async function coreHandle(ctx, op, span, job, handler) {
+  const task = newTask(ctx.task);
+  task.$handlers = { op, active: true, handler, next: task.$handlers ?? null };
+  return runJob({ ...ctx, task }, job, span);
+}
+
 // Core coroutines return a frame, never a Promise. A blocking operation
 // returns -2 once and consumes its answer on the retry edge (ADR 0351).
 // Keep that answer on the task, shared by nested awaits, private to a job.
@@ -558,21 +735,11 @@ function coreTask(ctx, span, op, a, b, count, limit) {
     task.answer = undefined;
     return status;
   }
-  if (op === "Task.sleep") {
-    const max = Math.max(10000, ctx.host?.timeout_ms ?? 10000);
-    if (a < 0n || a > BigInt(max)) {
-      const duration = max % 1000 === 0 ? max / 1000 + " seconds" : max + " ms";
-      task.error = a < 0n ? "negative duration" : "duration exceeds " + duration + "; raise timeout_ms in the policy";
-      return -1n;
-    }
-    task.pending = wait(ctx, clock() + Number(a)).then(() => 0n);
-  } else {
-    if (a === 3n) {
-      if (b < 1n || b > 32n) fail(span, "SHK-R005", "Task.all limit must be 1..32");
-      if ((task.jobs?.length ?? 0) < Number(b)) return 0n;
-    }
-    task.pending = coreGroup(ctx, span, a, b);
+  if (a === 3n) {
+    if (b < 1n || b > 32n) fail(span, "SHK-R005", "Task.all limit must be 1..32");
+    if ((task.jobs?.length ?? 0) < Number(b)) return 0n;
   }
+  task.pending = coreGroup(ctx, span, a, b);
   return -2n;
 }
 
@@ -644,6 +811,14 @@ function numericOp(ctx, name, args, span) {
     case "char.code": return BigInt(a.codePointAt(0));
     case "char.from": return String.fromCodePoint(Number(a));
     case "char.is_whitespace": return /\p{White_Space}/u.test(a);
+    case "int.popcnt": return BigInt(BigInt.asUintN(64, a).toString(2).replaceAll("0", "").length);
+    case "int.wrapping_add": return BigInt.asIntN(64, a + b);
+    case "int.wrapping_sub": return BigInt.asIntN(64, a - b);
+    case "int.wrapping_mul": return BigInt.asIntN(64, a * b);
+    case "int.ushr": return BigInt.asIntN(64, BigInt.asUintN(64, a) >> b);
+    case "int.umulhi": return BigInt.asIntN(64, (BigInt.asUintN(64, a) * BigInt.asUintN(64, b)) >> 64n);
+    case "int.udiv": return BigInt.asIntN(64, BigInt.asUintN(64, a) / BigInt.asUintN(64, b));
+    case "int.urem": return BigInt.asIntN(64, BigInt.asUintN(64, a) % BigInt.asUintN(64, b));
     case "int.to_f64": return Number(a);
     case "int.unsigned_text": return BigInt.asUintN(64, a).toString();
     case "f64.parses": return method(ctx, a, "to_f64", [], 0, span).tag === "Some";
@@ -1042,6 +1217,8 @@ function ownedPlaceMethod(ctx, value, path, op, args, span) {
   return fresh;
 }
 function record(name, fields, span) {
+  if (name === "<prelude>::WgIter" || name === "std::wasmgc_prelude::WgIter")
+    return claim({ name, fields, [depth]: fields.run[depth] }, [fields.run, fields.state]);
   if (name === "<prelude>::WgEnumMap")
     return claim({ name, fields, [depth]: fields.items[depth] }, [fields.keys, fields.items]);
   const parts = Object.values(fields);
@@ -1051,6 +1228,10 @@ function fieldOrder(value) {
   return value.names.map((_, i) => i).sort((a, b) => compare(value.names[a], value.names[b]));
 }
 function variant(tag, fields, span, names, ordinal) {
+  // Tree shape and the prelude's fallible return wrapper are private.
+  // Only the enclosing Map, Set or heap adds a layer to its payloads.
+  if (/^(?:<prelude>|std::wasmgc_prelude)::Wg(?:Node|Empty|Ok)$/.test(tag))
+    return claim(aggregate({ tag, fields, ordinal }, fields, span, 0), fields);
   // Braun branches cache payload depth. Only the deque adds a level.
   if (tag === "<prelude>::WgBranch" || tag === "std::wasmgc_prelude::WgBranch" ||
       tag === "<prelude>::WgTip" || tag === "std::wasmgc_prelude::WgTip") {
@@ -1236,7 +1417,10 @@ function coreHex(input, span) {
 
 function corePush(a, value, span, owned) {
   // The first element selects ordinary storage or typed numeric lanes.
-  if (!a.length || !plainArray(a)) return array([...a, value], span);
+  // A later element may carry a derivative even when the first was
+  // constant. As in coreUpdate, leave packed storage before coercion.
+  if (!a.length || !plainArray(a) || (typeof value !== "number" && laneStorage.get(a)?.width === 1))
+    return array([...a, value], span);
   if (!owned) a = coreBuffer(a);
   deepen(a, value, span);
   const counts = depthCounts.get(a);
@@ -1249,6 +1433,9 @@ function corePush(a, value, span, owned) {
 }
 function coreUpdate(a, index, value, span, owned) {
   const data = laneStorage.get(a);
+  // A tracked scalar needs ordinary storage, even if the initial matrix
+  // contained only zeros. A typed array write would discard its derivative.
+  if (data?.width === 1 && typeof value !== "number") return replace(Array.from(a), index, value, span);
   if (!data && !plainArray(a)) return replace(a, index, value, span);
   const i = checkedSlot(data ? data.target : a, index, span);
   if (!owned) a = coreBuffer(a);
@@ -1410,6 +1597,7 @@ function denseBytes(op, [a, b, c], span) {
 }
 
 function compare(a, b, ctx = hookRoot, span = "0:0:0") {
+  // @with ~exact::
   if (a?.name !== undefined && isBigintRecord(a)) return bigintOrder(a, b);
   // Standard Ord (ADR 0104): a source `cmp` orders nominal values.
   if (nominal(a)) return Number(callHook(ctx, a, "@cmp", [b], span));
@@ -1542,7 +1730,6 @@ function permutationOf(a, b) {
 const HOOKS = new Map();
 function registerHooks(entries) { for (const [key, fn] of entries) HOOKS.set(key, fn); }
 const hookRoot = { depth: 0, workers: 1, emit: text => writeOutput(text), task: newTask(null) };
-const EXACT_KINDS = ["std::exact::BigInt", "std::exact::Rational", "std::exact::Decimal", "std::exact::BigFloat"];
 function shortName(name) { return name.split("::").at(-1); }
 // A variant that several enums of its module declare is tagged `Enum@Tag`
 // and shows only its tag (shiki_syntax::variant_name, #183).
@@ -1550,7 +1737,7 @@ function variantName(tag) { const local = shortName(tag), i = local.indexOf("@")
 function nominal(v) {
   if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
   if (v.tag !== undefined) return !["@tuple", "Some", "None", "Ok", "Err"].includes(v.tag) && !isReverse(v.tag);
-  return v.name !== undefined && v.fields !== undefined && !EXACT_KINDS.includes(v.name);
+  return v.name !== undefined && v.fields !== undefined && !exactKind(v);
 }
 let hookDepth = 0;
 // The dispatch key of a value for source-trait methods (ADR 0174):
@@ -1637,6 +1824,7 @@ function structural(a, b) {
     return 0;
   }
   if (a !== null && typeof a === "object" && a.fields !== undefined) {
+    // @with ~exact::
     if (isBigintRecord(a) && isBigintRecord(b)) return bigintOrder(a, b);
     const keys = Object.keys(a.fields).sort(compare), others = Object.keys(b.fields).sort(compare);
     const c = compare(shortName(a.name), shortName(b.name));
@@ -1938,7 +2126,7 @@ const dynValue = Symbol("dyn");
 // Core programs keep collections in the types of ir/prelude.shiki. A tree
 // node holds its height, size, key, value and two subtrees.
 const CORE_COLLECTIONS = new Map(["<prelude>", "std::wasmgc_prelude"].flatMap(m =>
-  ["Map", "Set", "Deque", "EnumSet", "KeyHeap"].map(kind => [m + "::Wg" + kind, kind])));
+  ["Map", "Set", "Deque", "EnumSet", "Heap", "KeyHeap"].map(kind => [m + "::Wg" + kind, kind])));
 function* treeNodes(tree) {
   const parents = [];
   while (parents.length || tree.fields.length) {
@@ -1948,13 +2136,16 @@ function* treeNodes(tree) {
     tree = tree.fields[5];
   }
 }
-function showCoreCollection(out, kind, { root }, shape) {
-  // JS keeps WgKeyHeap on the AVL path. In-order traversal already has
-  // priority and FIFO order, without another call to the key function.
-  if (kind === "KeyHeap") {
+function showCoreCollection(out, kind, { root, items, direction }, shape) {
+  if (kind === "Heap" || kind === "KeyHeap") {
     const item = shape?.f?.root?.v?.WgNode?.[3];
     out.push("BinaryHeap[");
-    showItems(out, treeNodes(root), node => showNested(out, node[3], item));
+    // A keyed tree is already in priority order. The Int fast path
+    // stores a binary heap in an array, which must remain unmodified.
+    if (direction) {
+      const ordered = [...items].sort((a, b) => a === b ? 0 : (a < b) === (direction > 0n) ? -1 : 1);
+      showItems(out, ordered, x => showNested(out, x, item));
+    } else showItems(out, treeNodes(root), node => showNested(out, node[3], item));
     return out.push("]");
   }
   out.push(kind);
@@ -1997,6 +2188,10 @@ function showItems(out, items, each) {
     each(item, i++);
   }
 }
+function coreCoordinates(xs, span) {
+  const unit = xs[0]?.name.split(":")[1] ?? "";
+  return variant("@tuple", [unit, array(xs.map(x => x.fields.value), span)], span);
+}
 function showQuantity(out, value) {
   const coreQuantityF32 = value.name?.startsWith("@quantity_f32:");
   const coreQuantity = coreQuantityF32 || value.name?.startsWith("@quantity:");
@@ -2006,6 +2201,13 @@ function showQuantity(out, value) {
   const exponential = x !== 0 && Number.isFinite(x) && (Math.abs(x) < 1e-6 || Math.abs(x) >= 1e9);
   // A ratio of like quantities (unit One) is a plain number.
   return out.push((exponential ? x.toExponential().replace("e+", "e") : numberText(x)) + (unit === "One" ? "" : " " + unit));
+}
+// Core represents wide values with signed limbs biased for ordered comparisons.
+function coreInteger(value) {
+  const bias = 1n << 63n;
+  const { biased, high, low } = value.fields;
+  if (biased !== undefined) return biased + bias;
+  return ((high + (value.name.endsWith("U128") ? bias : 0n)) << 64n) + low + bias;
 }
 function showValue(out, value, shape) {
   if (value instanceof Uint8Array) { out.push("[", value.join(", "), "]"); return; }
@@ -2101,7 +2303,9 @@ function showValue(out, value, shape) {
       });
       return out.push(" }");
     }
-    if (value.fields.length === 1 && !value.fields[0]?.name?.startsWith("@quantity:") && !value.fields[0]?.name?.startsWith("@quantity_f32:") && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], fields?.[0]);
+    // Only E@V is a hidden named payload. A leading @ marks a Core type.
+    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).indexOf("@") > 0)
+      return showValue(out, value.fields[0], fields?.[0]);
     out.push(name);
     if (!value.fields.length) return;
     out.push("(");
@@ -2109,7 +2313,7 @@ function showValue(out, value, shape) {
     return out.push(")");
   }
   // An iterator of the Core prelude shows no state (#656).
-  // @with ~::WgIter
+  // @with ~::WgIter "coreIterator"
   if (value.name === "<prelude>::WgIter" || value.name === "std::wasmgc_prelude::WgIter") return out.push("<iterator>");
   // Its Map and Set are balanced trees: height, size, key, value, left, right.
   // @with ~::WgMap ~::WgSet
@@ -2136,10 +2340,13 @@ function showValue(out, value, shape) {
   }
   if (value.name) {
     // @with ~::Wg
+    if (["<prelude>::WgU64", "<prelude>::WgI128", "<prelude>::WgU128"].includes(value.name))
+      return out.push(coreInteger(value).toString());
+    // @with ~::Wg
     if (CORE_COLLECTIONS.has(value.name)) return showCoreCollection(out, CORE_COLLECTIONS.get(value.name), value.fields, shape);
     // Exact numbers print as numbers: 12345, 3/4, 12.34.
     // @with ~exact::
-    if (exactKind(value) || value.name === "std.exact::BigInt") return out.push(value.fields.canonical);
+    if (exactKind(value)) return out.push(value.fields.canonical);
     const name = value.name.split("::").at(-1).split("@").at(-1), keys = Object.keys(value.fields);
     // The getter of a shape builds its parts anew: read it once.
     const parts = shape?.f;
@@ -2374,8 +2581,9 @@ function strideItems(v) {
   return items;
 }
 // The kind of a std.exact record (ADR 0173), whose operators are exact.
+// The self-hosted emitter qualifies the module as std.exact, Rust as std::exact.
 function exactKind(value) {
-  return typeof value?.name === "string" ? /^(?:#\d+::)?std::exact::(BigInt|Rational|Decimal|BigFloat)$/u.exec(value.name)?.[1] : undefined;
+  return typeof value?.name === "string" ? /^(?:#\d+::)?std(?:\.|::)exact::(BigInt|Rational|Decimal|BigFloat)$/u.exec(value.name)?.[1] : undefined;
 }
 function negate(value, bits, span) {
   if (Array.isArray(value)) return array(value.map(x => negate(x, bits, span)), span);
@@ -2402,6 +2610,7 @@ function partialCompare(a, b) {
     }
     return 0;
   }
+  if (a?.name?.startsWith("@quantity")) return partialCompare(a.fields.value, b.fields.value);
   if (a?.unit !== undefined) return partialCompare(a.value, b.value);
   if (Number.isNaN(a) || Number.isNaN(b)) return NaN;
   return compare(a, b);
@@ -2602,6 +2811,8 @@ function iterable(value, ctx = hookRoot, span = "0:0:0") {
   if (value.queue === "Deque") return queueItems(value, ctx, span);
   // @with soaValue
   if (value.soa) return soaRows(value);
+  // @with ~::WgIter "coreIterator"
+  if (value.name === "<prelude>::WgIter" || value.name === "std::wasmgc_prelude::WgIter") return coreTraversal(value, ctx, span);
   if (value.iterate) return value.iterate(ctx);
   if (value instanceof Set || value instanceof Map) {
     const cache = sortedKeys(value);
@@ -3814,6 +4025,20 @@ function toOpaque(type, value) {
   }
   return handle;
 }
+// The Core prelude uses a persistent tree with cached height and size.
+// Build it in order from the canonical, duplicate-free set of keys.
+function coreCollection(kind, items, prefix = "std::wasmgc_prelude::Wg") {
+  const keys = sortedKeys(items);
+  function tree(lo, hi) {
+    if (lo === hi) return variant(prefix + "Empty", [], "argument");
+    const mid = (lo + hi) >>> 1, key = keys.keys[mid];
+    const left = tree(lo, mid), right = tree(mid + 1, hi);
+    const a = left.fields[0] ?? 0n, b = right.fields[0] ?? 0n;
+    return variant(prefix + "Node", [(a > b ? a : b) + 1n, BigInt(hi - lo), key,
+      kind === "Map" ? items.get(key) : true, left, right], "argument");
+  }
+  return record(prefix + kind, {root:tree(keys.start, keys.keys.length)}, "argument");
+}
 function fromJS(type, value) {
   if (typeof type === "number") {
     if (typeof value === "number") {
@@ -3826,6 +4051,13 @@ function fromJS(type, value) {
   }
   const kind = Array.isArray(type) ? type[0] : type;
   switch (kind) {
+    case "wide": {
+      const x = fromJS(type[1], value), bias = 1n << 63n;
+      if (type[1] === 64) return record("<prelude>::WgU64", {biased:x-bias}, "argument");
+      const signed = type[1] < 0;
+      return record(signed ? "<prelude>::WgI128" : "<prelude>::WgU128",
+        {high:(x >> 64n) - (signed ? 0n : bias), low:BigInt.asUintN(64, x) - bias}, "argument");
+    }
     case "Unit": if (value === undefined) return; break;
     case "Bool": if (typeof value === "boolean") return value; break;
     case "F64": case "F32": case "F16": case "BF16":
@@ -3835,15 +4067,15 @@ function fromJS(type, value) {
       if (typeof value === "string" && !/[\uD800-\uDFFF]/u.test(value) &&
           (kind === "String" || Array.from(value).length === 1)) return value;
       break;
-    case "quantity":
-      if (value?.unit === type[1]) return { unit: type[1], value: fromJS("F64", value.value) };
+    case "coreQuantity":
+      if (value?.unit === type[1]) return record("@quantity:" + type[1], {value:fromJS("F64", value.value)}, "argument");
       break;
     case "complex":
-      if (type[1] === null) {
-        if (value && typeof value === "object")
-          return makeComplex(fromJS("F64", value.re), fromJS("F64", value.im), undefined);
-      } else if (value?.unit === type[1]) {
-        return makeComplex(fromJS("F64", value.re), fromJS("F64", value.im), type[1]);
+      if (value && typeof value === "object" && (type[1] === null || value.unit === type[1])) {
+        if (type[1] === null) return makeComplex(fromJS("F64", value.re), fromJS("F64", value.im), undefined);
+        const component = x => record("@quantity:" + type[1], {value:fromJS("F64", x)}, "argument");
+        return record("@ComplexQuantity",
+          {0:component(value.re), 1:component(value.im)}, "argument");
       }
       break;
     case "tensor": {
@@ -3855,13 +4087,29 @@ function fromJS(type, value) {
     }
     case "named": return fromNamed(type[1], value);
     case "opaque": return fromOpaque(type[1], value);
-    case "map": {
+    case "coreMap": case "map": {
       const pairs = Array.from(Map.prototype.entries.call(value), ([k, v]) =>
         ({ fields: [fromJS(type[1], k), fromJS(type[2], v)] }));
-      return mapFromPairs(pairs, "argument");
+      return coreCollection("Map", mapFromPairs(pairs, "argument"), kind === "coreMap" ? "<prelude>::Wg" : undefined);
     }
-    case "set":
-      return setFromItems(Array.from(Set.prototype.values.call(value), k => fromJS(type[1], k)), "argument");
+    case "coreSet": case "set":
+      return coreCollection("Set", setFromItems(Array.from(Set.prototype.values.call(value), k => fromJS(type[1], k)), "argument"), kind === "coreSet" ? "<prelude>::Wg" : undefined);
+    case "coreIterator": {
+      if (!Array.isArray(value)) break;
+      const prefix = type[2] ?? "<prelude>::";
+      const items = fromJS(["array", type[1]], value);
+      const at = n => variant(prefix + "WgAt", [n], "argument");
+      const end = BigInt(items.length);
+      const run = (ctx, what, state) => {
+        const n = state.fields[0];
+        if (what !== 0n)
+          return variant(prefix + "WgView", [view(state, end - n)], "argument");
+        return n === end ? variant(prefix + "WgDone", [], "argument")
+          : variant(prefix + "WgSame", [items[Number(n)], at(n + 1n)], "argument");
+      };
+      const view = (state, bound) => record(prefix + "WgIter", {run, state, bound, back:0n}, "argument");
+      return view(at(0n), end);
+    }
     case "iterator":
       if (Array.isArray(value)) return method(undefined, fromJS(["array", type[1]], value), "iter", [], 0, "argument");
       break;
@@ -3893,19 +4141,21 @@ function fromJS(type, value) {
 function toJS(type, value) {
   if (!Array.isArray(type)) return value;
   switch (type[0]) {
-    case "quantity": return { unit: value.unit, value: value.value };
+    case "coreQuantity": return {unit:type[1], value:value.fields.value};
+    case "wide": return coreInteger(value);
     case "complex":
-      return value.unit !== undefined
-        ? { unit: value.unit, re: value.re, im: value.im }
-        : { re: value.re, im: value.im };
+      return type[1] === null
+        ? { re: value.re, im: value.im }
+        : { unit: type[1], re: value.fields[0].fields.value, im: value.fields[1].fields.value };
     case "tensor": return { dtype: value.dtype, shape: value.shape.slice(), data: Array.from(value.data) };
-    case "iterator": return { *[Symbol.iterator]() {
+    case "coreIterator": case "iterator": return { *[Symbol.iterator]() {
       for (const item of iterable(value, root())) yield toJS(type[1], item);
     }};
     case "named": return toNamed(type[1], value);
     case "opaque": return toOpaque(type[1], value);
-    case "map": return new Map(Array.from(value, ([k, v]) => [toJS(type[1], k), toJS(type[2], v)]));
-    case "set": return new Set(Array.from(value, k => toJS(type[1], k)));
+    case "coreMap": case "map": return new Map(Array.from(treeNodes(value.fields.root),
+      ([, , k, v]) => [toJS(type[1], k), toJS(type[2], v)]));
+    case "coreSet": case "set": return new Set(Array.from(treeNodes(value.fields.root), node => toJS(type[1], node[2])));
     case "array": return value.map(x => toJS(type[1], x));
     case "tuple": return type[1].map((t,i) => toJS(t, value.fields[i]));
     case "option": case "result":

@@ -53,7 +53,7 @@ DEFAULT_FAILURE_ARTIFACTS = ROOT / "target" / "conformance" / "fallback-repro"
 
 
 class RouteLedger:
-    """Per-target route counts. Only a registered Core case that ran on "core" and matched its
+    """Per-target route counts. Only a case explicitly run on "core" that matched its
     expectation is coreSucceeded; "unsupported" and "legacy_fallback" never are (#455)."""
 
     BUCKETS = ["coreSucceeded", "autoCore", "unsupported", "legacySucceeded", "legacyFallback"]
@@ -108,23 +108,28 @@ def run_traced(cli, command, source, target, *extra, pipeline=None, status=None,
         require(record["schemaVersion"] == 1 and record["target"] == target and record["command"] == command
                 and record["requestedPipeline"] == (pipeline or "auto") and record["actualRoute"] in ROUTES,
                 f"{args}: malformed route record {record}")
+        if target == "js":
+            require(not any(event.get("event") == "handoff" for event in record.get("events", [])),
+                    f"{args}: unexpected JS compiler handoff {record}")
     return result, record
 
 
 def run_accounted(ledger, cli, command, source, target, *extra, pipeline="auto", status=0, trace_dir,
                   route_required=None):
-    """A differential run on `auto` or `legacy`: the route must be one that pipeline allows (and be
+    """A differential run: the route must be one that pipeline allows (and be
     `route_required` when given)."""
     result, record = run_traced(cli, command, source, target, *extra, pipeline=pipeline, status=status,
                                 trace_dir=trace_dir)
     require(record is not None, f"{command} {source} on {target}: no route trace recorded")
     route = record["actualRoute"]
+    if target == "js":
+        require(route == "core", f"{command} {source}: unexpected JS route {record}")
     require(route in ALLOWED_ROUTES[pipeline], f"{command} on {target} --pipeline {pipeline}: route {record}")
     require(route_required in (None, route),
             f"{command} {source} on {target} --pipeline {pipeline}: route {record}, expected {route_required!r}")
     if route == "legacy_fallback":
         require(record["reason"], f"{command} on {target}: legacy_fallback without a reason {record}")
-    bucket = {"core": "autoCore", "legacy": "legacySucceeded", "legacy_fallback": "legacyFallback"}[route]
+    bucket = {"core": "coreSucceeded" if pipeline == "core" else "autoCore", "legacy": "legacySucceeded", "legacy_fallback": "legacyFallback"}[route]
     ledger.add(target, bucket, record["reason"])
     return result
 
@@ -333,7 +338,7 @@ def core_ir_dump(cli, source, work):
 
 def check_core_cases(cli, work, artifacts, ledger, cases=None):
     """Every registered case on every registered target: strictly on "core"; again on `auto`, which
-    must take the Core path once and match; on `legacy`, which must match byte for byte; and its
+    must take the Core path once and match; on targets retaining `legacy`, which must match byte for byte; and its
     Core IR dump, saved beside the failure artifacts so a CI failure can be reproduced."""
     cases = CORE_CONFORMANCE_CASES if cases is None else cases
     report = []
@@ -341,7 +346,7 @@ def check_core_cases(cli, work, artifacts, ledger, cases=None):
         dump = None
         for target in case.targets:
             source, core = verify_core_case(cli, case, target, work, artifacts, ledger)
-            for pipeline in ["auto", "legacy"]:
+            for pipeline in (["auto"] if target == "js" else ["auto", "legacy"]):
                 other = run_accounted(ledger, cli, "run", source, target, "--format=json",
                                       pipeline=pipeline, status=case.status, trace_dir=work / "traces",
                                       route_required="core" if pipeline == "auto" else "legacy")
@@ -362,13 +367,14 @@ def check_core_unsupported(cli, work, ledger):
     """Every target must refuse an unwired program under --pipeline core: exit 1, no side effect,
     SHK-B001, and an "unsupported" route with its reason."""
     source = work / "core-unsupported-probe.shiki"
-    source.write_bytes(CORE_UNSUPPORTED_PROBE.encode("utf-8"))
     for target in ALL_TARGETS:
+        probe = "async fn main() effects { Async, Network, Console } { println(1)\n let _ = await Tcp.exchange(\"127.0.0.1:9\", \"\") }\n" if target == "js" else CORE_UNSUPPORTED_PROBE
+        source.write_bytes(probe.encode("utf-8"))
         result, record = run_traced(cli, "run", source, target, "--format=json", pipeline="core", status=1,
                                     trace_dir=work / "traces")
         d = json.loads(result.stderr)
         require(not result.stdout, f"core probe on {target} ran side effects: {result.stdout!r}")
-        require(d["schemaVersion"] == 1 and d["code"] == "SHK-B001" and "--pipeline core" in d["message"],
+        require(d["schemaVersion"] == 1 and d["code"] == "SHK-B001" and ("Tcp.exchange" if target == "js" else "--pipeline core") in d["message"],
                 f"core probe on {target}: {d}")
         require(record is not None and record["actualRoute"] == "unsupported" and record["reason"],
                 f"core probe on {target}: route {record}")
@@ -380,7 +386,9 @@ def fallback_detection_self_test(cli, work):
     fails it as a fallback and leaves the minimal input on disk, on every target."""
     artifacts = work / "self-test-repro"
     detected = []
-    for target in ALL_TARGETS:
+    # A forced legacy route must have no effect on a Core-only target.
+    verify_core_case(cli, FALLBACK_SELF_TEST_CASE, "js", work, artifacts, env={FORCE_LEGACY_ENV: "1"})
+    for target in TARGETS:
         try:
             verify_core_case(cli, FALLBACK_SELF_TEST_CASE, target, work, artifacts,
                              env={FORCE_LEGACY_ENV: "1"})
@@ -393,7 +401,7 @@ def fallback_detection_self_test(cli, work):
             detected.append(target)
             continue
         raise RuntimeError(f"self-test on {target}: forced legacy fallback was not detected")
-    return {"forcedRuns": len(ALL_TARGETS), "detected": len(detected), "targets": detected,
+    return {"forcedRuns": len(TARGETS), "detected": len(detected), "targets": detected,
             "hook": FORCE_LEGACY_ENV}
 
 
@@ -553,8 +561,8 @@ def check_backends(cli, work, artifacts=DEFAULT_FAILURE_ARTIFACTS):
     source.write_bytes(program)
     results = {}
     for target in ALL_TARGETS:
-        # The default (auto) and the explicit legacy pipeline must both reproduce the oracle.
-        for pipeline in ["auto", "legacy"]:
+        # Retired JS routes have no legacy oracle.
+        for pipeline in ["auto", "core" if target == "js" else "legacy"]:
             out = run_accounted(ledger, cli, "run", source, target, pipeline=pipeline, trace_dir=traces)
             require(out.stdout == expected and not out.stderr, f"oracle mismatch on {target} ({pipeline})")
         results[target] = digest(out.stdout)
@@ -829,7 +837,8 @@ def check_backends(cli, work, artifacts=DEFAULT_FAILURE_ARTIFACTS):
         "fallbackDetection": self_test,
     }
     require(pipeline_accounting["totals"]["coreSucceeded"]
-            == sum(len(c["targets"]) for c in core_cases), "coreSucceeded must equal registered Core runs")
+            == 1 + sum(len(c["targets"]) for c in core_cases),
+            "coreSucceeded must equal registered Core runs plus the JS oracle")
 
     trapping_cases = sum(1 for c in diff_cases if c["status"] != 0)
     passing_cases = len(diff_cases) - trapping_cases

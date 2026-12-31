@@ -1617,7 +1617,8 @@ fn native_scalars_preserve_checks_spans_order_and_array_copies() {
 fn unsupported_host_task_preserves_the_operation_span() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("main.shiki");
-    // WASI reads standard input since ADR 0358, but delivers no signals.
+    // The seed has no native stdin task. Stage 2 and WASI read stdin
+    // (ADR 0358), while WASI still delivers no signals.
     for (target, effect, op) in [
         ("native", "Console", "Cli.read_line"),
         ("wasm", "Process", "Signal.next"),
@@ -1626,15 +1627,27 @@ fn unsupported_host_task_preserves_the_operation_span() {
             "async fn main() effects {{ Async, {effect} }} {{\n  let value = await {op}()\n}}"
         );
         fs::write(&path, &src).unwrap();
-        let out = cli(&[
+        let args = [
             "run",
             path.to_str().unwrap(),
             "--target",
             target,
             "--format",
             "json",
-        ]);
-        assert!(!out.status.success());
+        ];
+        let mut command = shiki_command();
+        if target == "native" {
+            if cfg!(shiki_embedded_stage2)
+                || std::env::var_os("SHIKI_TEST_CLI").is_some()
+                || std::env::var_os("SHIKI_STAGE2_BIN").is_some()
+            {
+                let supported = cli(&args);
+                assert!(supported.status.success(), "{supported:?}");
+            }
+            command.env("SHIKI_FRONTEND", "stage0");
+        }
+        let out = command.args(args).output().unwrap();
+        assert!(!out.status.success(), "{target}: {out:?}");
         let d: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(d["code"], "SHK-B001");
         assert_eq!(d["span"]["startByte"], src.find(op).unwrap());

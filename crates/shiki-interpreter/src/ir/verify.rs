@@ -817,6 +817,21 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
         result: ValueId,
     ) {
         let r = Some(result);
+        if let super::intrinsic::Intrinsic::Js(id) = i {
+            if let Some((params, output)) = self
+                .program
+                .operations
+                .get(id.0)
+                .filter(|op| op.item.name.starts_with("$js."))
+                .and_then(|op| op.signature.as_ref())
+            {
+                self.args_against(b, position, args, params, r);
+                self.same(r, output, ty);
+            } else {
+                self.shape(r, "checked JS import", ty);
+            }
+            return;
+        }
         if i.scientific() {
             let types: Vec<_> = args
                 .iter()

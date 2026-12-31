@@ -206,7 +206,7 @@ pub fn needs_prelude(d: resolve.Problem) -> Bool {
   // again with the prelude, which then either lowers or explains the reason.
   let prefixes = ["dyn Display", "prelude ", "<prelude>.", "BinaryHeap", "Deque", "Map", "Set", "Iterator[", "EnumMap[", "call EnumMap.", "EnumSet[", "call EnumSet.", "method ", "call Array.", "call Map", "call Set", "call SortedMap", "call SortedSet", "call Deque", "call BinaryHeap", "call Int.", "**", "fixed ", "format specifier", "Complex["]
   d.code == "SHK-B001" && match d.message.strip_prefix("unsupported Core ") {
-    Some(reason) => prefixes.iter().any(fn(p: String) { reason.starts_with(p) }),
+    Some(reason) => prefixes.iter().any(fn(p: String) { reason.starts_with(p) }) || reason.starts_with("call ") && ["@parse", "@try_from", "@from", "@default"].iter().any(fn(s: String) { reason.ends_with(s) }),
     None => false,
   }
 }
@@ -366,6 +366,49 @@ fn with_linear(c: infer.Checked, wasm: Bool) -> Result[infer.Checked, resolve.Pr
   Ok(c)
 }
 
+// A generic trait method needs one concrete vtable entry per checked
+// dynamic use. Unused generic methods have no callable declaration.
+fn js_slots(g: resolve.Globals, table: shapes.Table, types_at: Map[Int, types.Ty], tr: Int, slots: Array[shapes.Slot]) -> Result[Array[shapes.Slot], resolve.Problem] {
+  let mut out: Array[shapes.Slot] = []
+  for slot in slots {
+    let names = resolve.generic_names(slot.method.generics)
+    if names.is_empty() {
+      out = out.push(slot)
+      continue
+    }
+    let open = shapes.Slot { specialized: names.iter().map(fn(x: String) { types.Ty.TyParam(x) }).collect(), ..slot }
+    for m in g.modules {
+      let arena = m.program.arena
+      for e in arena {
+        let ast.Syntax.Expr(ast.ExprKind.Method(n)) = e.kind else { continue }
+        if n.text != slot.method.name.text || e.children.len() != slot.method.params.len() { continue }
+        let receiver = types_at.get(symbol_id(m.file, arena[e.children[0]].span).value)
+        let Some(types.Ty.TyDyn(owner)) = receiver else { continue }
+        if table.traits.get(owner.name) != Some(tr) { continue }
+        let mut env: Map[String, types.Ty] = Map.new()
+        for i in 1..<e.children.len() {
+          if let Some(a) = slot.method.params[i].annotation {
+            let pattern = shapes.slot_type(g, open, receiver.unwrap(), a)?
+            if let Some(actual) = types_at.get(symbol_id(m.file, arena[e.children[i]].span).value) {
+              if let Some((next, _)) = types.matched(pattern, names, actual, env) { env = next }
+            }
+          }
+        }
+        if let Some(a) = slot.method.result {
+          let pattern = shapes.slot_type(g, open, receiver.unwrap(), a)?
+          if let Some(actual) = types_at.get(symbol_id(m.file, e.span).value) {
+            if let Some((next, _)) = types.matched(pattern, names, actual, env) { env = next }
+          }
+        }
+        if env.len() != names.len() { continue }
+        let item = shapes.Slot { specialized: names.iter().map(fn(x: String) { env.get(x).unwrap() }).collect(), ..slot }
+        if !out.contains(item) { out = out.push(item) }
+      }
+    }
+  }
+  Ok(out)
+}
+
 fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool, wasm: Bool, chosen: features.Features) -> Result[Package, resolve.Problem] {
   let c = infer.shared(with_linear(c, wasm || wasi)?)?
   // A target can leave the member calls of ordinary programs to its other
@@ -516,6 +559,13 @@ fn configured_with(c: infer.Checked, bootstrap: Bool, wasi: Bool, library: Bool,
     let (home, tr) = resolve.traits(c.g, r.name)[0]
     traits = traits.push(ir.Named { name: types.show_instance(shapes.qualified(c.g, home, tr.name.text), r.args), span: span(c.g.modules[home].file, tr.name.span) })
     slots = slots.push(shapes.slots(c.g, order, r.name, r.args, types.Ty.TyDyn(r)))
+  }
+  if chosen.host.javascript {
+    for tr in 0..<slots.len() {
+      if slots[tr].iter().any(fn(s: shapes.Slot) { !s.method.generics.is_empty() }) {
+        slots[tr] = js_slots(c.g, table, ts, tr, slots[tr])?
+      }
+    }
   }
   let ops = ops_for(table, c.g, order)
   let host_bigint = wasm && !wasi && !library && canonical_bigints(c.g, ts)

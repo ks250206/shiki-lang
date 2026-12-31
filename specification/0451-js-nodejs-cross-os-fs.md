@@ -120,7 +120,7 @@ stat、読み書き、短縮はできる。子の open、列挙、名前の変�
 
 ## 実装と診断
 
-1. [lower.rs](../crates/shiki-cli/src/backend/javascript/lower.rs) の `hostTask` の列挙に
+1. [shapes.shiki](../compiler/shapes.shiki) の `JS_HOST` の列挙に
    `Fs.exists` を加える。ファイル処理は `host.mjs` にあり、独立した `fs.mjs` はない。
    `fileOp` で読み取り権限に分類し、作成処理に進む前に真偽値を返す。
    [ADR 0065](0065-host-files-process.md) と [インタプリタ](../crates/shiki-interpreter/src/host/files.rs)

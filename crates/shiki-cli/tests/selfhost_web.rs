@@ -163,7 +163,7 @@ const SELECT: &str = "async fn main() -> Result[Unit,String] effects { Async, Co
   (await Channel.send(q,11))?
   (await Channel.send(q,22))?
   println(await Task.select(Channel.recv(q),Channel.recv(q)))
-  println(await Task.timeout(1,Channel.recv(q)))
+  println(await Task.timeout(1000,Channel.recv(q)))
   println(await Task.timeout(1,Channel.recv(q)))
   Ok(())
 }
@@ -421,7 +421,10 @@ fn shiki() -> Command {
 // reference independent of the frontend used to run the Shiki drivers.
 fn rust_backend() -> Command {
     let mut command = shiki();
-    command.env("SHIKI_FRONTEND", "stage0");
+    // The two describe entry points emit unoptimized bodies.
+    command
+        .env("SHIKI_FRONTEND", "stage0")
+        .env("SHIKI_OPT_DISABLE", "all");
     command
 }
 
@@ -490,20 +493,52 @@ fn check_shared_tree(bytes: &[u8]) {
     assert_eq!(roots, [nodes[0]; 2], "Map and Set roots");
 }
 
-// Supply the full prelude just as the standalone compiler does. Stage 2
-// fuses tree operations that still have wrapper functions in Stage 0.
+// Use the bootstrap job's compiler directly when available. Otherwise
+// interpret the same describe entry points in the local compiler sources.
+fn stage(dir: &Path, entry: &str, args: &[&str]) -> Option<String> {
+    let compiler = std::env::var_os("SHIKI_TEST_STAGE2")?;
+    let out = Command::new(fs::canonicalize(compiler).unwrap())
+        .current_dir(dir)
+        .args(args)
+        .stdin(fs::File::open(dir.join(entry)).unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    Some(text(&out.stdout))
+}
+
+const PRELUDE: &str = include_str!("../../shiki-interpreter/src/ir/prelude.shiki");
+
+// Supply the full prelude just as the standalone compiler does. Map[Int, Bool]
+// and Set[Int] share one WgTree specialization, even across different printers.
 #[test]
 fn persistent_tree_wasm_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
+    use sha2::{Digest, Sha256};
+
     let runner = runner(dir);
     let runner = runner.to_str().unwrap();
-    fs::write(
-        dir.join("prelude.shiki"),
-        include_str!("../../shiki-interpreter/src/ir/prelude.shiki"),
-    )
-    .unwrap();
-    for name in ["tree_shared", "tree_keys", "tree_map_values"] {
+    fs::write(dir.join("prelude.shiki"), PRELUDE).unwrap();
+    // Since 8a00ecfb Shiki lowers map wrappers before specialization.
+    // Pin both byte streams independently and compare their behavior.
+    for (name, shiki_digest, rust_digest) in [
+        (
+            "tree_shared",
+            "828c2fa3e1f4f0fd0ece648bdbb9a90ad0ff7d8b7e253dbb365951fe66a61e00",
+            "5b806679a012b2ad799d48b5c0651d6d219206769ee71438112e63268958d6c1",
+        ),
+        (
+            "tree_keys",
+            "3aa9ef9bc5995db16dc0fd0c71101afc3cf148f7eeb1350d0a90929a1c53a6dd",
+            "4afad17b07438bcd97a1832f6b57eb0b1a7f4743df51981a78bfb390ef903d6f",
+        ),
+        (
+            "tree_map_values",
+            "f1e2fe7db92b5ef303a31a88feba71ba426161c665244d54cf910b245f4cf15c",
+            "45cb1b86ccbd47d970e386df54619dd591ca331d1c80e3ab23051b8c34d54e74",
+        ),
+    ] {
         let entry =
             Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/wasmgc/{name}.shiki"));
         let compile = || {
@@ -523,7 +558,6 @@ fn persistent_tree_wasm_bytes() {
         if name == "tree_shared" {
             check_shared_tree(&bytes);
         }
-        fs::write(dir.join("stage2.wasm"), bytes).unwrap();
         let wasm = dir.join("out.wasm");
         let rust = rust_backend()
             .arg("build")
@@ -534,6 +568,18 @@ fn persistent_tree_wasm_bytes() {
             .output()
             .unwrap();
         assert!(rust.status.success(), "{name}: {rust:?}");
+        let original = fs::read(wasm).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            shiki_digest,
+            "{name}"
+        );
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&original)),
+            rust_digest,
+            "{name}"
+        );
+        fs::write(dir.join("stage2.wasm"), bytes).unwrap();
         let reference = run_node(dir, &[runner, "out.wasm"]);
         let actual = run_node(dir, &[runner, "stage2.wasm"]);
         assert!(reference.status.success(), "{name}: {reference:?}");
@@ -555,6 +601,34 @@ fn persistent_tree_wasm_bytes() {
 /// The `compiler/*.shiki` modules (without the `main` driver) beside a
 /// driver that prints the self-hosted JS (code, NUL line, map) and WasmGC hex.
 fn self_hosted(dir: &Path, runtime_lines: usize) -> Vec<(String, String)> {
+    if std::env::var_os("SHIKI_TEST_STAGE2").is_some() {
+        fs::write(dir.join("prelude.shiki"), PRELUDE).unwrap();
+        return CASES
+            .iter()
+            .map(|case| {
+                let entry = case.files[0].0;
+                let mut modules = Vec::new();
+                for (path, source) in case.files {
+                    fs::write(dir.join(path), source).unwrap();
+                    if *path != entry {
+                        modules.push(format!("{}={path}", module_name(path)));
+                    }
+                }
+                let lines = runtime_lines.to_string();
+                let mut js = vec!["emit-js", entry, "out.mjs", &lines];
+                let mut wasm = vec!["emit-wasmgc"];
+                js.extend(modules.iter().map(String::as_str));
+                wasm.extend(modules.iter().map(String::as_str));
+                if matches!(case.name, "assertion" | "invariant_assert") {
+                    js.push("<prelude>=prelude.shiki");
+                }
+                (
+                    stage(dir, entry, &js).unwrap(),
+                    stage(dir, entry, &wasm).unwrap(),
+                )
+            })
+            .collect();
+    }
     copy_compiler(dir);
     let mut driver = String::from(
         "module driver\nimport core_js\nimport wasmgc\nfn main() effects { Console } {\n",
@@ -576,8 +650,13 @@ fn self_hosted(dir: &Path, runtime_lines: usize) -> Vec<(String, String)> {
             .map(|(path, src)| format!("({path:?}, {src:?})"))
             .collect::<Vec<_>>()
             .join(", ");
+        let js_sources = if matches!(case.name, "assertion" | "invariant_assert") {
+            format!("{sources}, (\"<prelude>\", {PRELUDE:?})")
+        } else {
+            sources.clone()
+        };
         driver.push_str(&format!(
-            "  print(core_js.describe([{sources}], [{files}], \"out.mjs\", {runtime_lines}))\n  print({SEPARATOR:?})\n  print(wasmgc.describe([{sources}]))\n  print({SEPARATOR:?})\n"
+            "  print(core_js.describe([{js_sources}], [{files}], \"out.mjs\", {runtime_lines}))\n  print({SEPARATOR:?})\n  print(wasmgc.describe([{sources}]))\n  print({SEPARATOR:?})\n"
         ));
     }
     driver.push_str("}\n");
@@ -682,31 +761,9 @@ fn expected(case: &Case, out: &Output, report: &str, target: &str) {
     }
 }
 
-fn vlq(text: &str) -> Vec<Vec<i64>> {
-    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut segments = vec![];
-    for segment in text.split([',', ';']).filter(|s| !s.is_empty()) {
-        let mut values = vec![];
-        let (mut value, mut shift) = (0i64, 0);
-        for c in segment.chars() {
-            let d = digits.find(c).unwrap() as i64;
-            value += (d & 31) << shift;
-            if d & 32 == 0 {
-                values.push(if value & 1 == 1 {
-                    -(value >> 1)
-                } else {
-                    value >> 1
-                });
-                value = 0;
-                shift = 0;
-            } else {
-                shift += 5;
-            }
-        }
-        segments.push(values);
-    }
-    segments
-}
+#[path = "selfhost/js_map.rs"]
+mod js_map;
+use js_map::vlq;
 
 /// Every mapped position must be inside its source, with columns in UTF-16
 /// code units and lines split at LF, CRLF and lone CR.
@@ -714,8 +771,14 @@ fn positions_in_bounds(case: &Case, map: &str) {
     let map: serde_json::Value = serde_json::from_str(map).unwrap();
     assert_eq!(map["version"], 3);
     assert_eq!(map["file"], "out.mjs");
-    assert_eq!(map["sources"].as_array().unwrap().len(), case.files.len());
-    for (i, (path, text)) in case.files.iter().enumerate() {
+    let mut files = case.files.to_vec();
+    if matches!(case.name, "assertion" | "invariant_assert")
+        && map["sources"].as_array().unwrap().len() > files.len()
+    {
+        files.push(("prelude.shiki", PRELUDE));
+    }
+    assert_eq!(map["sources"].as_array().unwrap().len(), files.len());
+    for (i, (path, text)) in files.iter().enumerate() {
         assert_eq!(map["sources"][i], format!("shiki/{i}/{path}"));
         assert_eq!(map["sourcesContent"][i], *text);
     }
@@ -729,7 +792,7 @@ fn positions_in_bounds(case: &Case, map: &str) {
         source += s[1];
         row += s[2];
         column += s[3];
-        let text = case.files[source as usize]
+        let text = files[source as usize]
             .1
             .replace("\r\n", "\n")
             .replace('\r', "\n");
@@ -764,44 +827,15 @@ fn js(case: &Case, dir: &Path, ours: &str, prefix: &str) -> &'static str {
             .unwrap()
     };
     let built = build("core");
-    // Stage 2 Core supports Task.sleep. Stage 0 still needs the legacy
-    // emitter to supply an independent executable and source map.
-    let built = if case.name == "sleep_loop" {
-        assert!(!built.status.success(), "{built:?}");
-        assert!(text(&built.stderr).contains("core_unsupported: async function"));
-        build("legacy")
-    } else {
-        built
-    };
-    // Stage 2 lowers basic F64 arithmetic and async functions. It reaches
-    // the first unsupported intrinsic or channel operation later than Stage 0.
-    let later = match case.name {
-        "floats" => Some(("107:123", "bootstrap numeric intrinsic")),
-        "join" => Some(("212:232", "non-Console operation")),
-        "revoked" => Some(("146:167", "non-Console operation")),
-        "select" => Some(("78:105", "non-Console operation")),
-        "handoff" => Some(("131:152", "non-Console operation")),
-        _ => None,
-    };
-    if let Some((span, feature)) = later {
+    if case.name == "floats" {
+        // The raw Shiki emitter gets as far as sqrt(). The seed emitter
+        // rejects the first arithmetic intrinsic, before emitting a module.
         assert_eq!(
             ours.trim_end(),
-            format!("! SHK-B001 0:{span} unsupported on the js target: {feature}"),
-            "{}",
-            case.name
+            "! SHK-B001 0:107:123 unsupported on the js target: bootstrap numeric intrinsic"
         );
-        let (pos, reason) = if case.name == "floats" {
-            ("3:11", "bootstrap numeric intrinsic")
-        } else {
-            ("1:10", "async function")
-        };
-        let error = text(&built.stderr);
-        assert!(
-            !built.status.success()
-                && error.starts_with(&format!("{entry}:{pos}: error[SHK-B001]"))
-                && error.contains(&format!("core_unsupported: {reason}")),
-            "{error}"
-        );
+        assert!(!built.status.success());
+        assert!(text(&built.stderr).starts_with("floats.shiki:3:11: error[SHK-B001]: unsupported on the js target: bootstrap numeric intrinsic"));
         return "rejected";
     }
     if ours.starts_with('!') {
@@ -815,14 +849,35 @@ fn js(case: &Case, dir: &Path, ours: &str, prefix: &str) -> &'static str {
     positions_in_bounds(case, &fs::read_to_string(rust.join("out.mjs.map")).unwrap());
     positions_in_bounds(case, map);
     let shiki_dir = dir.join("shiki");
-    fs::write(shiki_dir.join("out.mjs"), format!("{prefix}{code}")).unwrap();
+    // Async functions also need the host, clock and channel declarations.
+    // Use the same reachable runtime and adjust the prefix in the map.
+    use shiki_compiler::compiler_host::js_output;
+    let assembled = js_output::assemble(prefix, code, false);
+    let map = js_output::remap(map, assembled.runtime_lines()).unwrap();
+    positions_in_bounds(case, &map);
+    fs::write(
+        shiki_dir.join("out.mjs"),
+        assembled.runtime + &assembled.program,
+    )
+    .unwrap();
     fs::write(shiki_dir.join("out.mjs.map"), map).unwrap();
     let a = run_node(&rust, &["out.mjs"]);
     let b = run_node(&shiki_dir, &["out.mjs"]);
     assert_eq!(a.status.code(), b.status.code(), "{}/js", case.name);
     assert_eq!(text(&a.stdout), text(&b.stdout), "{}/js", case.name);
     assert_eq!(text(&a.stderr), text(&b.stderr), "{}/js", case.name);
-    expected(case, &b, &text(&b.stderr), "js");
+    if case.name == "handoff" {
+        // ADR 0462 leaves communication after the first wait to the
+        // executor. Both JS schedulers enqueue the second send before
+        // cancellation. Wasm cancels the sender while it is suspended.
+        assert!(b.status.success() && b.stderr.is_empty());
+        assert_eq!(
+            text(&b.stdout),
+            "Ok(Some(\"one\"))\n10\nOk(())\nOk(())\n20\n(0, 1)\nOk(Some(\"two\"))\n"
+        );
+    } else {
+        expected(case, &b, &text(&b.stderr), "js");
+    }
     "identical"
 }
 
@@ -1040,6 +1095,9 @@ fn driver_stages() {
     fs::write(root.join("policy.json"), r#"{"read_root": "."}"#).unwrap();
     let driver = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compiler/main.shiki");
     let stage = |args: &[&str]| {
+        if let Some(result) = stage(root, "main.shiki", args) {
+            return result;
+        }
         let out = shiki()
             .arg("run")
             .arg(&driver)

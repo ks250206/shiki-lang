@@ -62,25 +62,29 @@ function checkBackendOracle(report) {
   assert.equal(report.oracle.differentialChecks.passingCases, 3)
   assert.equal(report.oracle.differentialChecks.trappingCases, 11)
   assert.equal(report.oracle.differentialChecks.totalRuns, 56)
-  // ADR 0262: every run's actual route is accounted per target, and only registered Core cases
+  // ADR 0262: every run's actual route is accounted per target, and only explicit Core cases
   // that ran on "core" count as coreSucceeded: never "unsupported" or "legacy_fallback".
   const routes = report.oracle.pipelineAccounting
   const buckets = ['coreSucceeded', 'autoCore', 'unsupported', 'legacySucceeded', 'legacyFallback']
   assert.deepEqual(Object.keys(routes.targets).sort(), ['interpreter', 'js', 'native', 'wasm'])
   // ADR 0263: each registered Core case runs on "core" under --pipeline core and auto, and once
-  // more on --pipeline legacy for the byte-for-byte comparison.
+  // more on --pipeline legacy where available.
   const coreRuns = target => routes.coreCases.filter(c => c.targets.includes(target)).length
   for (const [target, row] of Object.entries(routes.targets)) {
     assert.equal(buckets.reduce((sum, b) => sum + row[b], 0), row.runs, target)
     assert.equal(row.unsupported, 1, target)
-    assert.equal(row.coreSucceeded, coreRuns(target), target)
+    assert.equal(row.coreSucceeded, coreRuns(target) + Number(target === 'js'), target)
     // Ordinary oracle runs and builds can also select Core automatically.
-    const otherAutoCore = { interpreter: 10, native: 10, wasm: 13, js: 11 }
+    // The seed native driver delegates five differential cases to its
+    // evaluator. Stage 2 covers all fifteen on Core.
+    if (target === 'native') assert.ok([0, 5].includes(row.legacyFallback))
+    if (target === 'js') assert.equal(row.legacyFallback, 0)
+    const otherAutoCore = { interpreter: 10, native: 15 - row.legacyFallback, wasm: 13, js: 17 }
     assert.equal(row.autoCore, coreRuns(target) + otherAutoCore[target], target)
     // ADR 0367 §non-preemption: on wasm, the 2 preemptive-spin cancellation
     // differential checks run on --pipeline legacy in addition to the oracle.
-    const otherLegacy = { interpreter: 1, native: 1, wasm: 3, js: 1 }
-    assert.equal(row.legacySucceeded, otherLegacy[target] + coreRuns(target), target)
+    const otherLegacy = { interpreter: 1, native: 1, wasm: 3, js: 0 }
+    assert.equal(row.legacySucceeded, target === 'js' ? 0 : otherLegacy[target] + coreRuns(target), target)
   }
   assert.deepEqual(routes.coreCases.map(c => c.name),
     ['phase1b-branch-guarded-add', 'phase1b-branch-selected-overflow',
@@ -94,10 +98,10 @@ function checkBackendOracle(report) {
   for (const b of [...buckets, 'runs']) {
     assert.equal(routes.totals[b], Object.values(routes.targets).reduce((sum, row) => sum + row[b], 0), b)
   }
-  assert.equal(routes.totals.coreSucceeded, routes.coreCases.reduce((sum, c) => sum + c.targets.length, 0))
+  assert.equal(routes.totals.coreSucceeded, routes.coreCases.reduce((sum, c) => sum + c.targets.length, 1))
   assert.equal(routes.unsupportedProbes, 4)
-  assert.equal(routes.fallbackDetection.forcedRuns, 4)
-  assert.equal(routes.fallbackDetection.detected, 4)
+  assert.equal(routes.fallbackDetection.forcedRuns, 3)
+  assert.equal(routes.fallbackDetection.detected, 3)
   for (const target of ['interpreter', 'native', 'wasm', 'js']) {
     assert.equal(report.oracle.observedSha256[target], report.oracle.expectedSha256)
   }

@@ -41,7 +41,16 @@ pub fn roots(p: &Program<hir::Function>, traits: &hir::Traits) -> Vec<FnId> {
 /// `names`, in that order (e.g. `["main"]`). Functions and instances that
 /// they do not reach are omitted. An unknown name is unsupported.
 pub fn lower_reachable(checked: &Checked<'_>, names: &[&str]) -> Result<Program<core::Function>> {
-    let (hir, traits, deferred) = super::lower::lower_hir(checked, true, Default::default())?;
+    lower_reachable_with(checked, names, Default::default())
+}
+
+/// Lower only selected exports with target-specific checked extensions.
+pub fn lower_reachable_with(
+    checked: &Checked<'_>,
+    names: &[&str],
+    extensions: super::Extensions,
+) -> Result<Program<core::Function>> {
+    let (hir, traits, deferred) = super::lower::lower_hir(checked, true, extensions)?;
     let candidates = roots(&hir, &traits);
     let roots = names
         .iter()
@@ -79,6 +88,19 @@ pub(super) fn specialize(
     roots: &[FnId],
     deferred: &super::lower::Deferred,
 ) -> Result<Program<core::Function>> {
+    // JS imports can mention a wrapper's type parameters (e.g. Channel.send).
+    // Only a concrete signature belongs in the verified Core operation table.
+    let mut operations = p.operations.clone();
+    let mut generic_imports = false;
+    for op in &mut operations {
+        if op.item.name.starts_with("$js.")
+            && let Some((args, ret)) = &op.signature
+            && (!closed(ret) || !args.iter().all(closed))
+        {
+            op.signature = None;
+            generic_imports = true;
+        }
+    }
     let mut m = Mono {
         hir: p,
         traits,
@@ -105,6 +127,24 @@ pub(super) fn specialize(
         let name = m.name(source, &types);
         let mut lowered = lower_function(f, &p.adts, id, &types, name, &mut m)?;
         if !types.is_empty() {
+            if generic_imports {
+                for i in lowered.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+                    if let core::Op::Intrinsic(super::intrinsic::Intrinsic::Js(op), _) = &mut i.op
+                        && operations[op.0].signature.is_none()
+                    {
+                        let mut instance = p.operations[op.0].clone();
+                        let (params, ret) = instance
+                            .signature
+                            .as_mut()
+                            .ok_or(unsupported(i.result.span, "JS import signature"))?;
+                        for t in params.iter_mut().chain([ret]) {
+                            *t = subst(t, &types);
+                        }
+                        op.0 = operations.len();
+                        operations.push(instance);
+                    }
+                }
+            }
             lowered.instance = Some(core::Instance { source, types });
         }
         m.out[id.0] = Some(lowered);
@@ -113,7 +153,7 @@ pub(super) fn specialize(
         source_file_count: p.source_file_count,
         modules: p.modules.clone(),
         traits: p.traits.clone(),
-        operations: p.operations.clone(),
+        operations,
         adts: p.adts.clone(),
         functions: m
             .out
@@ -164,7 +204,7 @@ pub(crate) fn measure(t: &IrTy) -> (usize, usize) {
     ((depth + 1).min(MAX_TYPE_DEPTH + 1), size)
 }
 
-fn closed(t: &IrTy) -> bool {
+pub(super) fn closed(t: &IrTy) -> bool {
     match t {
         IrTy::Param(_) => false,
         IrTy::Adt(_, ts) | IrTy::Dyn(_, ts) => ts.iter().all(closed),

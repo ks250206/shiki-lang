@@ -1,4 +1,4 @@
-//! Build with Stage 2 directly except in the explicit JS handoff tests.
+//! Build with Stage 2 directly and verify JS commands reach it without a handoff.
 #![cfg(not(target_family = "wasm"))]
 #[path = "selfhost/wasm.rs"]
 mod wasm;
@@ -297,8 +297,8 @@ fn literal_diagnostics() {
     }
 }
 
-// Exercise the CLI boundary so unsupported JS features can use the host backend.
-fn js_with_handoff(source: &str, success: bool) {
+// A run may record no artifact event. A handoff always records an event.
+fn js_without_handoff(source: &str, success: bool) {
     let dir = wasm::project(source);
     let expected = wasm::interpret(dir.path());
     assert_eq!(expected.success, success, "{expected:?}");
@@ -309,17 +309,34 @@ fn js_with_handoff(source: &str, success: bool) {
         .env("SHIKI_PIPELINE_TRACE", &trace)
         .env_remove("SHIKI_FRONTEND")
         .env_remove("SHIKI_PIPELINE")
-        .args(["run", "main.shiki", "--target", "js", "--no-cache"])
+        .args([
+            "run",
+            "main.shiki",
+            "--target",
+            "js",
+            "--no-cache",
+            "--pipeline",
+            "core",
+        ])
         .output()
         .unwrap();
     assert_eq!(wasm::outcome(&output), expected);
     let route: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
     assert_eq!(route["frontend"], "stage2");
+    assert_eq!(route["actualRoute"], "core", "{route}");
+    assert!(
+        route["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["event"] == "output" && event["by"] == "stage2"),
+        "{route}"
+    );
 }
 
 #[test]
 fn js_enum_set_alone_and_inside_enum_map() {
-    js_with_handoff(
+    js_without_handoff(
         r#"enum K { Z, A, M }
 struct R { s: EnumSet[K] }
 fn main() -> Result[Unit, R] effects { Console } {
@@ -331,7 +348,7 @@ fn main() -> Result[Unit, R] effects { Console } {
 }"#,
         false,
     );
-    js_with_handoff(
+    js_without_handoff(
         r#"enum K { Z, A, M }
 fn main() effects { Console } {
   let m: EnumMap[K, EnumSet[K]] = EnumMap.filled(EnumSet.from_array([K.M, K.Z]))
@@ -344,7 +361,7 @@ fn main() effects { Console } {
 
 #[test]
 fn js_struct_variant_codec() {
-    js_with_handoff(
+    js_without_handoff(
         r#"enum K { Z, M }
 enum J { Q { m: EnumMap[K, Int] }, N }
 fn main() effects { Console } {

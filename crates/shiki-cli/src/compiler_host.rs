@@ -1328,6 +1328,20 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Fs.read_text" if arg(0)? == "\0exe-ext" => vec![std::env::consts::EXE_SUFFIX.into()],
         "Fs.read_text" if arg(0)? == "\0version" => vec![env!("CARGO_PKG_VERSION").into()],
+        // The cursor pass produces Shiki source, never executable JS. The
+        // compiler checks and lowers the resulting frame through Core.
+        "Fs.read_text" if arg(0)?.starts_with("\0js-stream:") => {
+            let input = arg(0)?.strip_prefix("\0js-stream:").unwrap();
+            let (mut source, first) = crate::host_source::stream_source(input);
+            let answer = match crate::streams::lower(&mut source, false) {
+                Ok(pass) => format!("ok\0{}\0{source}", pass.after(&first).encode()),
+                Err(d) => {
+                    let s = first.span(&source, input, d.span);
+                    format!("{}\0{}\0{}\0{}", d.code, s.start, s.end, d.message)
+                }
+            };
+            vec![answer]
+        }
         "Fs.read_text" if arg(0)? == "\0js-lines" => vec![js_runtime().lines().count().to_string()],
         "Fs.read_text"
             if arg(0)?.starts_with("\0provider:") || arg(0)?.starts_with("\0native:") =>
@@ -1388,11 +1402,19 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         }
         "Process.spawn" if arg(0)? == "\0policy" => {
             let (target, path, json) = (arg(2)?, arg(3)?, arg(4)?);
-            let check = validate_policy_for_target(target, path);
+            // JS reports policy load errors at the program's default span.
+            let js_entry = args.get(5).filter(|_| target == "js" && json != "true");
+            let check = if js_entry.is_some() {
+                crate::library_sql::load(path).map(drop)
+            } else {
+                validate_policy_for_target(target, path)
+            };
             let mut result = status(check.is_ok());
             if let Err(e) = check {
                 result[2] = if json == "true" {
                     diagnostic("SHK-I005", &e, path, "", 0, 0)
+                } else if let Some(entry) = js_entry {
+                    format!("{entry}:1:1: error[SHK-I005]: {e}")
                 } else {
                     format!("SHK-I005 {e}")
                 } + "\n";
@@ -2717,14 +2739,18 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     "\nreturn packet => {\nconst reply = computePacket(\"science\", packet);\nreturn reply.bytes.subarray(0, reply.at);\n};\n}\n",
                 );
             }
-            let module = js_output::assemble(&js_output::RUNTIME, &program, js_minify());
+            let module =
+                js_output::assemble_with_helpers(&js_output::RUNTIME, data, &program, js_minify());
             // Stage 2 counted the lines of the whole runtime (`\0js-lines`).
             let map = js_output::remap(map, module.runtime_lines())?;
             let runtime = module.runtime + &module.program;
             let map_path = output.with_added_extension("map");
-            check_output(&map_path)?;
-            publish(&output, runtime.as_bytes())?;
-            publish(&map_path, map.as_bytes())?;
+            // Validate both names before publishing either file. The package
+            // driver preserves the backend diagnostic prefix across the ABI.
+            check_output(&map_path)
+                .and_then(|()| publish(&output, runtime.as_bytes()))
+                .and_then(|()| publish(&map_path, map.as_bytes()))
+                .map_err(|err| io::Error::other(format!("SHK-B002 {err}")))?;
             published(runtime.len());
             command.arg(&output);
             if !policy.is_empty() {
@@ -2885,6 +2911,8 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
 pub mod compute;
 #[path = "backend/wasmgc/portable.rs"]
 mod portable;
+#[path = "backend/javascript/tzdata.rs"]
+mod tzdata;
 pub use portable::portable_host;
 #[path = "backend/wasmgc/sites.rs"]
 pub mod sites;

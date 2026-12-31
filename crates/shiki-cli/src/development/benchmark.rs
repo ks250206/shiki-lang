@@ -221,7 +221,15 @@ fn compiled(
     } else {
         None
     };
-    backend::benchmark(&program, &checked, &sources, target, warmup, fixed, module)
+    backend::benchmark(
+        &program,
+        &checked,
+        &sources,
+        target,
+        (warmup, fixed),
+        case.map_or("", |c| c.name.as_str()),
+        module,
+    )
 }
 
 // Run the compiler in a fresh process for each case. Embedded Stage 2

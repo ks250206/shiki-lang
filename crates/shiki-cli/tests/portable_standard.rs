@@ -1474,18 +1474,29 @@ fn streams_and_udp_report_a_clear_error_outside_the_interpreter() {
         ] {
             // Native Stage 2 runs file, buffer and UDP operations (ADR 0183,
             // ADR 0349); WASI runs every stream but a socket (ADR 0358).
-            let stage2 =
-                cfg!(shiki_embedded_stage2) || std::env::var_os("SHIKI_STAGE2_BIN").is_some();
-            if args[3] == "native" && (stage2 || op == "Fs.create_writer")
-                || op != "Udp.bind" && args[3] == "wasm"
-            {
+            if op != "Udp.bind" && args[3] == "wasm" {
                 continue;
             }
-            let output = shiki_command()
-                .current_dir(dir.path())
-                .args(args)
-                .output()
-                .unwrap();
+            let mut command = shiki_command();
+            command.current_dir(dir.path()).args(args);
+            if args[3] == "native" {
+                if stage2_available() || op == "Fs.create_writer" {
+                    let output = command.output().unwrap();
+                    assert!(output.status.success(), "{op}: {output:?}");
+                    let expected = if op == "Io.buffer" {
+                        "Ok(<ByteBuffer>)".to_owned()
+                    } else {
+                        format!("Err(\"permission denied: {op}\")")
+                    };
+                    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+                }
+                if op == "Fs.create_writer" {
+                    continue;
+                }
+                // Keep testing the seed's unsupported operation diagnostic.
+                command.env("SHIKI_FRONTEND", "stage0");
+            }
+            let output = command.output().unwrap();
             assert!(!output.status.success(), "{op} {args:?}");
             let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
             assert_eq!(diagnostic["code"], "SHK-B001", "{args:?}: {diagnostic}");

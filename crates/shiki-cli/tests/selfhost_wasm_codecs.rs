@@ -197,9 +197,10 @@ fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
     });
 }
 
-const PURE: [&str; 14] = [
+const PURE: [&str; 15] = [
     "codecs",
     "json-codec",
+    "json_writer",
     "csv",
     "csv-text-stream",
     "csv_reader",
@@ -311,6 +312,7 @@ fn static_codecs_match_the_interpreter_on_native() {
     let cases = [
         "edges",
         "escapes",
+        "json_writer",
         "units",
         "block_scalar",
         "document_limits",
@@ -321,6 +323,49 @@ fn static_codecs_match_the_interpreter_on_native() {
 #[test]
 fn static_codecs_match_the_interpreter_on_wasm() {
     suites("wasm");
+}
+
+#[test]
+fn dynamic_json_writes_within_linear_fuel_budget() {
+    if !runs("wasm") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("rows.shiki"),
+        r#"import std.serde
+fn main() effects { Console } {
+  let row = serde.Object([("x", serde.Int(123)), ("y", serde.Text("abc"))])
+  let data = serde.List(Array.filled(2500, row))
+  println(serde.stringify_json(data).byte_len())
+  println(serde.pretty_json(data, 2).unwrap().byte_len())
+}"#,
+    )
+    .unwrap();
+    let built = shiki(
+        compiler(),
+        dir,
+        &["build", "rows.shiki", "--target", "wasm", "-o", "rows.wasm"],
+    );
+    assert!(built.status.success(), "{built:?}");
+    // Wasmtime charges fuel for bulk copies. Both writes fit comfortably
+    // within this budget. Copying the prefix on each append costs over
+    // a billion units for the compact document alone.
+    let out = Command::new("wasmtime")
+        .current_dir(dir)
+        .args([
+            "run",
+            "-W",
+            "gc=y,function-references=y,exceptions=y,fuel=150000000",
+            "rows.wasm",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        seen(&out),
+        (Some(0), "50001\n95002\n".into(), String::new())
+    );
 }
 
 #[test]

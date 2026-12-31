@@ -1,0 +1,22 @@
+import std.bytes
+import std.compress
+import std.crypto
+import std.exact
+import std.hash
+import std.random
+import std.regex
+import std.time
+
+fn main() effects { Console } {
+  let data = bytes.utf8("abc").unwrap()
+  println(hash.digest_hex(hash.Sha256, data))
+  let packed = compress.gzip_compress(data).unwrap()
+  println(compress.gzip_decompress(packed))
+  println(crypto.hmac_sha256([1], data).unwrap().len())
+  println(random.uniform(42, 3).unwrap().len())
+  println(regex.is_match("^a", "abc"))
+  println(time.date("2000-02-29").is_ok())
+  let x = exact.bigint("123456789012345678901234567890").unwrap()
+  println(x.mul(x))
+  println((exact.rational("6/4"), exact.decimal("-1.20")))
+}

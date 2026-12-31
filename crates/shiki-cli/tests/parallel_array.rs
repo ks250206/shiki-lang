@@ -230,7 +230,7 @@ const CAPTURED_ARRAYS: &str = r#"fn main() effects { Console } {
 #[test]
 #[ignore = "requires Node and the WASI and native toolchains"]
 fn cross_target() {
-    verify(&["run", "--target", "js", "--pipeline", "legacy"]);
+    verify(&["run", "--target", "js", "--pipeline", "core"]);
     for name in ["interpreter", "native", "jit", "js", "wasm", "wasm-gc"] {
         let args = ["run", "--target", name];
         verify(&args);

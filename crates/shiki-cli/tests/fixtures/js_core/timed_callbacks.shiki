@@ -1,0 +1,15 @@
+effect Ask() -> Int
+async fn body() -> Int effects { Async, Ask } { Ask() }
+async fn apply(f: fn() -> Int) -> Int effects { Async } { f() }
+async fn main() effects { Async, Console } {
+  println(await Task.timeout(30, Ask.handle(body(), fn() -> Int {
+    let mut n = 0
+    while n < 100000000 { n += 1 }
+    panic("loop completed without cancellation")
+  })))
+  println(await Task.timeout(30, apply(fn() -> Int {
+    let mut n = 0
+    while n < 100000000 { n += 1 }
+    panic("loop completed without cancellation")
+  })))
+}

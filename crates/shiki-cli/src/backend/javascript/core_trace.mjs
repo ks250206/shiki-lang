@@ -3,7 +3,7 @@ function $trap(error, parent, name) {
   if (e?.span && !e?.frames) {
     e.frames = [[name, e.span.split(":").map(Number)]];
     for (let c = parent; c.depth; c = c.parent)
-      e.frames.push([c.name, c.call.split(":").map(Number)]);
+      if (c.call != null) e.frames.push([c.name, c.call.split(":").map(Number)]);
   }
   return e;
 }

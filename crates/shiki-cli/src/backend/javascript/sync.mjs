@@ -55,6 +55,15 @@ function transferItem(value, shape) {
     else if (Array.isArray(v) && !v.soa && v.enumMap === undefined) {
       if (v.length <= SYNC_LIMIT) push(v, s?.i);
       bytes += v.length;
+    } else if (/^(?:<prelude>|std::wasmgc_prelude)::Wg(?:Map|Set)$/.test(v.name)) {
+      // ADR 0172 charges entries, not the balancing tree. Only map
+      // values carry ownership edges, one level below the collection.
+      const map = v.name.endsWith("WgMap"), parts = s?.f?.root?.v?.WgNode;
+      for (const [, , key, item] of treeNodes(v.fields.root)) {
+        bytes += 1 + (typeof key === "string" && parts?.[2] !== "c" ? utf8Length(key, 0, key.length) : 8);
+        if (bytes > SYNC_LIMIT) syncError("message exceeds 64 KiB");
+        if (map) pending.push([item, depth + 1, parts?.[3]]);
+      }
     } else if (v instanceof Map) {
       if (v.size > SYNC_LIMIT) syncError("message exceeds 64 KiB");
       push(v.values(), s?.i);
@@ -73,7 +82,7 @@ function transferItem(value, shape) {
       const keys = Object.keys(v.fields).sort(codeOrderText);
       for (const k of keys) pending.push([v.fields[k], depth + 1, { i: s?.i?.f?.[k] }]);
       bytes += Math.max(keys.length, 1) * 8;
-    } else if (v.unit !== undefined) bytes += 8;
+    } else if (v.unit !== undefined || /^@quantity(?:_f32)?:/.test(v.name)) bytes += 8;
     // A tensor: eight bytes per element, as storage.rs charges `Data`.
     else if (v.dtype !== undefined && v.data !== undefined) bytes += v.data.length * 8;
     else if (v.tag !== undefined) {
@@ -692,7 +701,10 @@ async function updateCell(ctx, cell, update, shape, span) {
     throw e;
   }
   try {
-    const [next, result] = invoke(ctx, update, span, cell.state.value).fields;
+    const pair = ctx.scope && update.$task
+      ? await update.$task(ctx, cell.state.value)
+      : invoke(ctx, update, span, cell.state.value);
+    const [next, result] = pair.fields;
     const item = transferItem(share(next), shape);
     if (ctx.scope !== undefined && clock() >= limitOf(ctx.scope)) syncError("task cancelled");
     await linkItem(cell, item);

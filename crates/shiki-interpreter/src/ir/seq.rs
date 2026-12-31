@@ -418,17 +418,14 @@ pub(crate) fn exit_uses(kind: &Exit) -> Vec<ValueId> {
 
 /// Ordinary successors in exit order, then the cleanup handler.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn successors(block: &core::BasicBlock) -> Vec<super::BlockId> {
+pub fn successors(block: &core::BasicBlock) -> Vec<super::BlockId> {
     super::verify::successors(block)
 }
 
 /// Free logical IDs on entry, excluding explicit block parameters (ADR 0348).
 /// Restrict the domain to owners for native RC planning, or track every ID
 /// for a suspension boundary. Never reuse this across Core rewrites.
-pub(crate) fn live_in(
-    f: &core::Function,
-    track: impl Fn(ValueId) -> bool,
-) -> Vec<BTreeSet<ValueId>> {
+pub fn live_in(f: &core::Function, track: impl Fn(ValueId) -> bool) -> Vec<BTreeSet<ValueId>> {
     let n = f.blocks.len();
     let mut live = vec![BTreeSet::new(); n];
     let mut defs = vec![BTreeSet::new(); n];

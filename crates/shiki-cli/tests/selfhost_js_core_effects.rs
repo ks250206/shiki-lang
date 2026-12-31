@@ -958,63 +958,6 @@ fn main() effects { Console } {
         let dir = tmp.path();
         fs::write(dir.join("main.shiki"), source).unwrap();
 
-        // Stage 0 async and host handlers still require the legacy backend.
-        let core_out = dir.join("refused.mjs");
-        let core_trace = dir.join("core.jsonl");
-        let core_build = shiki_cmd(dir, stage.as_deref())
-            .env("SHIKI_PIPELINE_TRACE", &core_trace)
-            .args([
-                "build",
-                "main.shiki",
-                "--target",
-                "js",
-                "--pipeline",
-                "core",
-                "-o",
-            ])
-            .arg(&core_out)
-            .output()
-            .unwrap();
-        assert_eq!(core_build.status.code(), Some(1), "{name}: core must fail");
-        assert!(
-            String::from_utf8_lossy(&core_build.stderr).contains("SHK-B001"),
-            "{name}: {}",
-            String::from_utf8_lossy(&core_build.stderr)
-        );
-        assert!(!core_out.exists(), "{name}: refused build wrote output");
-        let row: Value =
-            serde_json::from_str(fs::read_to_string(&core_trace).unwrap().trim()).unwrap();
-        assert_eq!(row["actualRoute"], "unsupported", "{name}: {row}");
-
-        // `--pipeline auto` must fall back cleanly and match interpreter output.
-        let auto_out = dir.join("auto.mjs");
-        let auto_trace = dir.join("auto.jsonl");
-        let auto_build = shiki_cmd(dir, stage.as_deref())
-            .env("SHIKI_PIPELINE_TRACE", &auto_trace)
-            .args([
-                "build",
-                "main.shiki",
-                "--target",
-                "js",
-                "--pipeline",
-                "auto",
-                "-o",
-            ])
-            .arg(&auto_out)
-            .output()
-            .unwrap();
-        assert!(
-            auto_build.status.success(),
-            "{name}: auto build failed: {}",
-            String::from_utf8_lossy(&auto_build.stderr)
-        );
-        let auto_row: Value =
-            serde_json::from_str(fs::read_to_string(&auto_trace).unwrap().trim()).unwrap();
-        assert_eq!(
-            auto_row["actualRoute"], "legacy_fallback",
-            "{name}: {auto_row}"
-        );
-
         let interp = observed(
             &shiki_cmd(dir, stage.as_deref())
                 .args([
@@ -1028,8 +971,11 @@ fn main() effects { Console } {
                 .unwrap(),
             &format!("{name} interpreter"),
         );
-        let js = run_node_module(dir, &auto_out, &format!("{name} auto js"));
-        assert_eq!(js, interp, "{name}: fallback output mismatch");
+        for pipeline in ["core", "auto"] {
+            let out = build_js_core(dir, stage.as_deref(), pipeline, &format!("{pipeline}.mjs"));
+            let js = run_node_module(dir, &out, &format!("{name} {pipeline} js"));
+            assert_eq!(js, interp, "{name}: {pipeline} output mismatch");
+        }
     }
 }
 

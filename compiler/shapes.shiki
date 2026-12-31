@@ -189,14 +189,17 @@ fn open_object(t: Ty) -> Bool {
 
 // The slots of a trait with those that its supertraits give it, nearest first:
 // each method with the instance that declares it.
-pub struct Slot { pub method: ast.Prototype, pub name: String, pub home: Int, pub arguments: Array[Ty] }
+pub struct Slot { pub specialized: Array[Ty], pub method: ast.Prototype, pub name: String, pub home: Int, pub arguments: Array[Ty] }
 
 pub fn slots(g: resolve.Globals, order: Array[Int], name: String, args: Array[Ty], receiver: Ty) -> Array[Slot] {
   let mut out: Array[Slot] = []
   for (owner, arguments) in resolve.ancestry(g, name, args, receiver) {
-    for (home, tr) in resolve.traits(g, owner) {
+    // Display is built in, so an inherited Display needs the same
+    // prelude slot that represents a standalone dyn Display.
+    let interface = if owner == "Display" && resolve.traits(g, owner).is_empty() { QUANTITY_DISPLAY } else { owner }
+    for (home, tr) in resolve.traits(g, interface) {
       if !order.contains(home) { continue }
-      for method in tr.methods { out = out.push(Slot { method, name: owner, home, arguments }) }
+      for method in tr.methods { out = out.push(Slot { specialized: [], method, name: interface, home, arguments }) }
     }
   }
   out
@@ -205,7 +208,7 @@ pub fn slots(g: resolve.Globals, order: Array[Int], name: String, args: Array[Ty
 // A type in the signature of a slot, with the type arguments of its trait.
 pub fn slot_type(g: resolve.Globals, slot: Slot, receiver: Ty, t: ast.TypeExpr) -> Result[Ty, resolve.Problem] {
   let names = slot_names(g, slot)
-  Ok(types.substitute(resolve.lower(g, slot.home, names, t)?, names, [receiver].concat(slot.arguments)))
+  Ok(types.substitute(resolve.lower(g, slot.home, names, t)?, names, [receiver].concat(slot.arguments).concat(slot.specialized).concat(slot.specialized)))
 }
 
 // The effects of a slot, with the type arguments of its trait.
@@ -215,7 +218,8 @@ pub fn slot_row(g: resolve.Globals, slot: Slot, receiver: Ty) -> Result[types.Ro
 }
 
 fn slot_names(g: resolve.Globals, slot: Slot) -> Array[String] {
-  ["Self"].concat(match resolve.traits(g, slot.name).get(0) { Some((_, tr)) => resolve.generic_names(tr.generics), None => [] })
+  let outer = ["Self"].concat(match resolve.traits(g, slot.name).get(0) { Some((_, tr)) => resolve.generic_names(tr.generics), None => [] })
+  if slot.specialized.is_empty() { outer } else { outer.concat(resolve.generic_names(slot.method.generics)) }
 }
 
 fn reserve_slots(table: Table, g: resolve.Globals, order: Array[Int], r: types.TraitRef) -> Result[Table, resolve.Problem] {
@@ -426,7 +430,7 @@ pub fn signature(name: String) -> Option[(Array[ir.Ty], ir.Ty)] {
 }
 
 // Whether a module calls `Console.capture` or `Console.handle`.
-fn redirects(g: resolve.Globals) -> Bool {
+pub fn redirects(g: resolve.Globals) -> Bool {
   for m in g.modules {
     for e in m.program.arena {
       if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
@@ -439,6 +443,17 @@ fn redirects(g: resolve.Globals) -> Bool {
   false
 }
 
+// Operations that return one answer to the current JS invocation. The
+// scheduler and scoped replacements are separate from these adapters.
+pub const JS_HOST: Array[String] = [
+  "Cli.args", "Cli.read_line", "Cli.is_terminal", "Cli.stderr", "Cli.exit", "Http.get", "Http.request",
+  "Db.begin", "Db.query_in", "Db.execute_in", "Db.commit", "Db.rollback",
+  "Fs.read_text", "Fs.read_bytes", "Fs.exists", "Fs.list", "Fs.create_dir",
+  "Fs.write_text", "Fs.write_bytes", "Fs.replace_text", "Fs.replace_bytes",
+  "Env.get", "Env.list", "Clock.now_millis", "Clock.monotonic_nanos",
+  "Random.bytes", "Uuid.v4", "Db.execute", "Db.query",
+]
+
 // The operations that the features of `table` register, in the order of
 // `user_operations`. Native registers all of them.
 pub fn provided(table: Table) -> Array[(String, String)] {
@@ -446,6 +461,9 @@ pub fn provided(table: Table) -> Array[(String, String)] {
     return []
   }
   let selected = fn(op: (String, String)) {
+    if table.host.javascript && JS_HOST.contains(op.1) {
+      return true
+    }
     match op.0 {
       "State" => table.language.cells,
       "$console" => table.language.console_handlers,
@@ -458,6 +476,11 @@ pub fn provided(table: Table) -> Array[(String, String)] {
     }
   }
   let mut out = user_operations().iter().filter(selected).collect()
+  if table.host.javascript {
+    for name in ["effect", "Console.handle", "Console.capture", "Clock.handle", "Random.handle", "Fs.handle_read", "Fs.handle_read_bytes", "Http.handle", "Http.handle_request", "Db.handle", "Mutex.with", "Semaphore.with", "update"] {
+      out = out.push(("Async", "$scope." + name))
+    }
+  }
   if table.host.routes {
     for name in CONSOLE_ROUTES { out = out.push(("Console", name)) }
   }

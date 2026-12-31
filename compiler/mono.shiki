@@ -32,7 +32,7 @@ pub struct Queue {
   pub lifted: Map[String, Int],
   // ADR 0402: the instance being lowered, which instance requested each first,
   // and, when the package has const parameters, every request.
-  current: Int,
+  pub current: Int,
   parents: Array[Int],
   nats: Bool,
   links: Array[Link],

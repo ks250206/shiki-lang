@@ -55,6 +55,7 @@ pub mod runtime_cache;
 #[allow(dead_code)]
 pub mod stage2_detect;
 pub mod stage2_query;
+mod streams;
 mod user_c;
 
 // ADR 0309. Compile the same graph and SMT engines into the trusted host.

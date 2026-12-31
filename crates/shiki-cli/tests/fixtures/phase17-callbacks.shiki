@@ -55,7 +55,8 @@ fn main() effects { Console } {
   let many = tok(0)
   let mut total = 0
   for i in 0..<20000 {
-    total += { use x < -bare;
+    total += {
+      use x <- bare
       peek(many, x + i)
     }.len()
   }

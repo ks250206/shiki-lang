@@ -1453,7 +1453,9 @@ pub fn expr(st: St, id: Int) -> Out {
           },
           _ => (),
         }
-        return Ok((st, t))
+        // Core specializes the function item at its use, including a
+        // local whose concrete arguments are determined by a later call.
+        return Ok((note(st, loc(st, e.span), t), t))
       },
       _ => (),
     },
@@ -1717,7 +1719,7 @@ fn var(st: St, e: Expr, n: Name, hint: Option[Ty]) -> Out {
   }
   // `U8.MAX`: the limits of a fixed-width integer type.
   match n.text.split_once(".") {
-    Some((owner, limit)) => if types.is_fixed(owner) && (limit == "MAX" || limit == "MIN") {
+    Some((owner, limit)) => if types.is_fixed(owner) && !st.g.variants.contains_key(q) && (limit == "MAX" || limit == "MIN") {
       return Ok((st, Ty.TyFixed(owner)))
     },
     None => (),
@@ -3155,6 +3157,7 @@ fn best_builtin(st: St, receiver: Ty, name: String) -> Option[(resolve.Builtin, 
 // `types::Ty::ordered`: a type whose values sort.
 fn ordered(t: Ty) -> Bool {
   match t {
+    Ty.TyNamed(_, _) if units.dim(t) != "" => true,
     Ty.TyNamed(name, args) => (name == types.TUPLE || name == "std.order.Reverse") && !args.is_empty() && args.iter().all(fn(a: Ty) { ordered(a) }),
     Ty.TyArray(item) => ordered(item),
     Ty.TyOption(item) => ordered(item),
@@ -4567,7 +4570,7 @@ pub fn eager_signature(t: Ty, member: String, signature: Ty) -> Ty {
     Ty.TyIter(_) => ["all", "any", "find", "position", "rfind", "rposition", "find_map", "fold", "try_fold", "try_for_each", "reduce", "for_each", "min_by_key", "max_by_key", "min_by", "max_by", "partition", "group_by", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
     Ty.TyArray(_) => ["sort_by", "retain", "dedup_by_key", "unique_by_key", "sort_by_key", "binary_search_by_key", "partition", "group_by", "group_by_key", "top_k_by_key", "bottom_k_by_key"].contains(member),
     Ty.TyMap(_, _) => ["update", "update_or", "upsert", "filter", "map_values"].contains(member),
-    Ty.TyOption(_) | Ty.TyResult(_, _) => ["map", "and_then", "filter", "or_else", "unwrap_or_else", "map_err"].contains(member),
+    Ty.TyOption(_) | Ty.TyResult(_, _) => ["map", "and_then", "filter", "or_else", "unwrap_or_else", "map_err", "map_or_else"].contains(member),
     _ => false,
   }
   if !eager {
@@ -4861,6 +4864,24 @@ fn method_on(st: St, e: Expr, n: Name, base_span: Span, t: Ty, args: Array[Int],
       return Err(fail(st, n.span, "SHK-T007", types.show(t) + " does not implement Ord"))
     }
     return apply(st, n, types.function([t], Ty.TyInt), args, true)
+  }
+  // None and Err leave the nested container of transpose unconstrained.
+  // Give it the required shape before looking up the built-in signature.
+  if n.text == "transpose" && args.is_empty() && explicit == None {
+    match t {
+      Ty.TyOption(Ty.TyVar(_)) => {
+        let (st, item) = fresh(st)
+        let (st, err) = fresh(st)
+        let st = unify_at(st, t, Ty.TyOption(Ty.TyResult(item, err)), base_span)?
+        return Ok((st, Ty.TyResult(Ty.TyOption(item), err)))
+      },
+      Ty.TyResult(Ty.TyVar(_), err) => {
+        let (st, item) = fresh(st)
+        let st = unify_at(st, t, Ty.TyResult(Ty.TyOption(item), err), base_span)?
+        return Ok((st, Ty.TyOption(Ty.TyResult(item, err))))
+      },
+      _ => (),
+    }
   }
   // A target constrains the item itself, including the error type.
   // An unannotated collect still builds an array of wrapped values.
@@ -5343,6 +5364,19 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
 }
 
 // The calls that run the task in their first argument with other operations.
+pub fn host_handlers(name: String) -> Array[String] {
+  match name {
+    "Db.handle" => ["Db"],
+    "Clock.handle" => ["Clock.now_millis", "Clock.monotonic_nanos", "Task.sleep"],
+    "Random.handle" => ["Uuid.v4", "Random.bytes"],
+    "Fs.handle_read" => ["Fs.read_text"],
+    "Fs.handle_read_bytes" => ["Fs.read_bytes"],
+    "Http.handle" => ["Http.get"],
+    "Http.handle_request" => ["Http.request"],
+    _ => [],
+  }
+}
+
 pub const WRAPPERS: Array[String] = ["Db.handle", "Clock.handle", "Random.handle", "Fs.handle_read", "Fs.handle_read_bytes", "Http.handle", "Http.handle_request", "Console.handle", "Console.capture"]
 
 // A child of a task group runs on any thread, so the arguments and the result
@@ -5617,16 +5651,7 @@ fn task(st: St, v: Int) -> Out {
         let next = if shared { St { messages: next.messages.push((n.span, payload, "Send")), ..next } } else { next }
         return Ok((next, result))
       }
-      let handlers = match n.text {
-        "Db.handle" => ["Db"],
-        "Clock.handle" => ["Clock.now_millis", "Clock.monotonic_nanos", "Task.sleep"],
-        "Random.handle" => ["Uuid.v4", "Random.bytes"],
-        "Fs.handle_read" => ["Fs.read_text"],
-        "Fs.handle_read_bytes" => ["Fs.read_bytes"],
-        "Http.handle" => ["Http.get"],
-        "Http.handle_request" => ["Http.request"],
-        _ => [],
-      }
+      let handlers = host_handlers(n.text)
       if !handlers.is_empty() {
         arity(st, n, handlers.len() + 1, args.len())?
         let mut st = st
@@ -5983,9 +6008,9 @@ fn equatable(st: St, t: Ty) -> Bool {
   true
 }
 
-fn comparable(t: Ty) -> Bool {
+fn comparable(st: St, t: Ty) -> Bool {
   if let Ty.TyNamed("@tuple", _) = t {
-    return ordered(t)
+    return ordered(t) || ordered_key(st, t)
   }
   if units.dim(t) != "" {
     return true
@@ -6330,7 +6355,7 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
     return Ok((witness(st, t, st.arena[right].span.end), result))
   }
   let mut st = st
-  if ["<", "<=", ">", ">="].contains(op) && !comparable(t) && provides(st, t, "Ord") {
+  if ["<", "<=", ">", ">="].contains(op) && !comparable(st, t) && provides(st, t, "Ord") {
     for c in applicable(st, t, "Ord") { st = owed(st, st.arena[left].span, c, t) }
   }
   let result = match op {
@@ -6338,16 +6363,16 @@ fn binary(st: St, op: String, left: Int, right: Int, hint: Option[Ty]) -> Out {
       st.comparisons = st.comparisons.push((st.arena[left].span, t))
       Ty.TyBool
     },
-    "<" => if comparable(t) || provides(st, t, "Ord") { Ty.TyBool } else {
+    "<" => if comparable(st, t) || provides(st, t, "Ord") { Ty.TyBool } else {
       return Err(invalid(st, st.arena[left].span, op, t))
     },
-    "<=" => if comparable(t) || provides(st, t, "Ord") { Ty.TyBool } else {
+    "<=" => if comparable(st, t) || provides(st, t, "Ord") { Ty.TyBool } else {
       return Err(invalid(st, st.arena[left].span, op, t))
     },
-    ">" => if comparable(t) || provides(st, t, "Ord") { Ty.TyBool } else {
+    ">" => if comparable(st, t) || provides(st, t, "Ord") { Ty.TyBool } else {
       return Err(invalid(st, st.arena[left].span, op, t))
     },
-    ">=" => if comparable(t) || provides(st, t, "Ord") { Ty.TyBool } else {
+    ">=" => if comparable(st, t) || provides(st, t, "Ord") { Ty.TyBool } else {
       return Err(invalid(st, st.arena[left].span, op, t))
     },
     "..<" => if integer || t == Ty.TyChar { Ty.TyIter(t) } else {
@@ -7094,7 +7119,8 @@ fn pattern(st: St, id: Int, t: Ty, names: Set[String]) -> Result[(St, Set[String
       if n.text != "_" && names.contains(n.text) {
         return Err(fail(st, n.span, "SHK-N002", "duplicate name '" + n.text + "'"))
       }
-      Ok((bind(st, n, t, false), names.insert(n.text)))
+      let mutable = excerpt(st, e.span.start, n.span.start, "").trim() == "mut"
+      Ok((bind(st, n, t, mutable), names.insert(n.text)))
     },
     Pattern.At(n) => {
       let st = bind(st, n, t, false)
@@ -9246,7 +9272,13 @@ fn function(st: St, sig: FnSig) -> Result[St, Problem] {
     st = next
   }
   st = leave(st, base)
-  st.contract = st.erased_body || st.caller.ends_with("@try_from")
+  // A generated refinement constructor shares its declaration with
+  // the record. A user-defined try_from has an ordinary effectful body.
+  let refinement = match sig.name.strip_suffix("@try_from") {
+    Some(q) => st.g.records.get(q).is_some_and(fn(r: resolve.Record) { r.source.name.span == f.signature.name.span }),
+    None => false,
+  }
+  st.contract = st.erased_body || refinement
   // A generator body yields its items and finishes with Unit.
   if f.attributes.iter().any(fn(a: ast.Attribute) { a.name.text == "generator" }) {
     let item = match sig.result {

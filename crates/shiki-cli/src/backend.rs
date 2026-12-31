@@ -654,13 +654,6 @@ pub fn emit_snapshot(mut command: Command, input: &str) -> Fallible<String> {
 fn emitter_error(stderr: &str) -> Option<Diagnostic> {
     let (position, rest) = stderr.split_once(": error[")?;
     let (code, message) = rest.split_once("]: ")?;
-    let (kind, number) = code.strip_prefix("SHK-")?.split_at_checked(1)?;
-    if !kind.starts_with(|c: char| c.is_ascii_uppercase())
-        || number.len() != 3
-        || !number.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
     let mut fields = position.split(':').map(|n| n.parse().ok());
     let span = Span {
         file: fields.next()??,
@@ -670,9 +663,23 @@ fn emitter_error(stderr: &str) -> Option<Diagnostic> {
     if fields.next().is_some() {
         return None;
     }
+    Some(Diagnostic::new(
+        emitter_code(code)?,
+        span,
+        message.trim_end(),
+    ))
+}
+
+fn emitter_code(code: &str) -> Option<&'static str> {
+    let (kind, number) = code.strip_prefix("SHK-")?.split_at_checked(1)?;
+    if !kind.starts_with(|c: char| c.is_ascii_uppercase())
+        || number.len() != 3
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     // The process stops after this error, so the code is leaked once.
-    let code = Box::leak(code.to_owned().into_boxed_str());
-    Some(Diagnostic::new(code, span, message.trim_end()))
+    Some(Box::leak(code.to_owned().into_boxed_str()))
 }
 
 /// The place of `d` in `sources`, for an error in a `wasi_snapshot`. A module
@@ -1079,15 +1086,15 @@ pub fn benchmark(
     checked: &Checked,
     sources: &[(String, String)],
     target: &str,
-    warmup: usize,
-    fixed: usize,
+    (warmup, fixed): (usize, usize),
+    name: &str,
     gc_module: Option<Vec<u8>>,
 ) -> Fallible<(usize, Vec<u64>)> {
     let dir = tempfile::tempdir().map_err(io)?;
     let root = dir.path();
     let mut runner = if matches!(target, "js" | "wasm-gc") {
         let setup = if target == "js" {
-            javascript::benchmark(program, checked)?
+            javascript::benchmark(program, checked, sources, name)?
         } else {
             let bytes = match gc_module {
                 Some(bytes) => bytes,

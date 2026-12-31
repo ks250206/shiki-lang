@@ -83,7 +83,32 @@ impl Builder<'_, '_> {
             .checked
             .type_at(span)
             .ok_or(unsupported(span, "closure type"))?;
-        let IrTy::Function(inputs, result, effects) = self.ty(t, span)? else {
+        self.lift_typed(span, source, self.ty(t, span)?, false, vec![])
+    }
+
+    pub(super) fn lift_worker(&mut self, span: Span, c: &ast::Closure, ty: IrTy) -> Result<H> {
+        self.lift_typed(span, Source::Lambda(c), ty, true, vec![])
+    }
+
+    pub(super) fn lift_job(
+        &mut self,
+        span: Span,
+        id: FnId,
+        ty: IrTy,
+        types: Vec<IrTy>,
+    ) -> Result<H> {
+        self.lift_typed(span, Source::Item(id), ty, false, types)
+    }
+
+    fn lift_typed(
+        &mut self,
+        span: Span,
+        source: Source<'_>,
+        ty: IrTy,
+        worker: bool,
+        types: Vec<IrTy>,
+    ) -> Result<H> {
+        let IrTy::Function(inputs, result, effects) = ty else {
             return Err(unsupported(span, "closure signature"));
         };
         // A generic function value would need its own type arguments.
@@ -93,12 +118,13 @@ impl Builder<'_, '_> {
             return Err(e.clone());
         }
         if let Source::Item(target) = source
-            && !self.headers[target.0].type_params.is_empty()
+            && self.headers[target.0].type_params.len() != types.len()
         {
             return Err(unsupported(span, "generic function item"));
         }
         // Reserve before descent: top-level IDs stay fixed, lifted IDs are preorder.
         if let Source::Item(target) = source
+            && types.is_empty()
             && let Some(&id) = self.allocation.thunks.get(&target)
         {
             return Ok(H::Closure(id, vec![]));
@@ -110,14 +136,16 @@ impl Builder<'_, '_> {
             Source::Lambda(_) => core::LiftedKind::Lambda,
             Source::Operation(_) => core::LiftedKind::FunctionItem,
             Source::Item(target) => {
-                self.allocation.thunks.insert(target, id);
+                if types.is_empty() {
+                    self.allocation.thunks.insert(target, id);
+                }
                 core::LiftedKind::FunctionItem
             }
         };
         // A lambda shares the enclosing type parameters and bounds, so it is
         // specialized with its enclosing instance (ADR 0265, ADR 0267). A
-        // function item forwards to a closed function and has neither.
-        let generic = matches!(source, Source::Lambda(_));
+        // job for a generic callee can also refer to the enclosing parameters.
+        let generic = matches!(source, Source::Lambda(_)) || !types.is_empty();
         let header = Header {
             name: "<closure>".into(),
             type_params: if generic {
@@ -195,6 +223,20 @@ impl Builder<'_, '_> {
             });
         }
         let body = match source {
+            Source::Lambda(c) if worker => {
+                let (bindings, task) =
+                    crate::worker_body(c).ok_or(unsupported(span, "Task.all worker"))?;
+                let statements = bindings
+                    .iter()
+                    .map(|s| child.statement(s, ScopeId(0)))
+                    .collect::<Result<Vec<_>>>()?;
+                let job = child.js_job(task, ScopeId(0))?;
+                Expr::new(
+                    span,
+                    job.ty.clone(),
+                    H::Block(ScopeId(0), statements, Box::new(job)),
+                )
+            }
             Source::Lambda(c) => coerce(child.expr(&c.body, ScopeId(0))?, &result),
             Source::Item(_) | Source::Operation(_) => {
                 let args = params
@@ -207,7 +249,7 @@ impl Builder<'_, '_> {
                     Source::Operation(id) => H::Perform(id, args),
                     Source::Item(f) => H::Call {
                         target: hir::Dispatch::Direct(f),
-                        types: vec![],
+                        types,
                         effects: effects.clone(),
                         args,
                     },

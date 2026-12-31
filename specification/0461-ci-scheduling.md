@@ -14,6 +14,16 @@ Jobs that use Stage 2 start as soon as this job finishes. `ci-required`
 and Pages wait for the fixed point. A tagged release still builds and
 verifies all stages in one job before it packages anything.
 
+**Keep JavaScript on Core.** The development and release shards use the
+standalone Stage 2 and its matching compiler bridge as soon as bootstrap
+finishes. The selfhost shards reuse that pair too. `SHIKI_TEST_JS_STAGE2`
+selects the external compiler for JS requests only, so mixed suites still
+exercise the seed on other targets. Interop uses the standalone compiler
+directly. When draft or Rust-only scope skips bootstrap, `wasi-artifacts`
+also produces one Stage 1 from the same compiler sources. This keeps
+the complete nextest lists and time-based partitions in both profiles.
+A failed bootstrap never selects Stage 1.
+
 **Build both sides of the fixed point on one VM** (#1193). Two
 `ubuntu-latest` runners can have different versions of `ld` during an
 image rollout. [`selfhost-fixed-point`](../scripts/selfhost_bootstrap.py)

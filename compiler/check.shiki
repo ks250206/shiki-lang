@@ -198,11 +198,21 @@ pub fn describe(result: Result[infer.Checked, Problem]) -> Array[String] {
     Ok(c) => {
       let mut lines: Array[String] = []
       let real = fn(l: Loc) { l.start < 2147483648 && l.end < 2147483648 }
+      // Witness arguments require a concrete function item type for Core.
+      // The source checker reports only its definition at these references.
+      let mut witnesses: Set[Int] = Set.new()
+      for (_, sig) in c.g.functions.iter() {
+        if sig.function.signature.params.iter().any(fn(p: ast.Param) { p.name.text.starts_with("@") }) {
+          witnesses = witnesses.insert(resolve.packed(sig.decl))
+        }
+      }
+      let mut items: Set[Int] = Set.new()
       for (site, target) in c.defs.sort_by_key(fn(d: (Loc, Loc)) { order(d.0) }) {
+        if site != target && witnesses.contains(resolve.packed(target)) { items = items.insert(resolve.packed(site)) }
         if real(site) && real(target) { lines = lines.push("def " + span(site) + " " + span(target)) }
       }
       for (site, t) in c.types.sort_by_key(fn(d: (Loc, types.Ty)) { order(d.0) }) {
-        if real(site) { lines = lines.push("type " + span(site) + " " + types.show(t)) }
+        if real(site) && !items.contains(resolve.packed(site)) { lines = lines.push("type " + span(site) + " " + types.show(t)) }
       }
       lines
     },

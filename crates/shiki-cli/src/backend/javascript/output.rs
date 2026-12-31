@@ -1,6 +1,7 @@
 //! The parts of an emitted JavaScript module and how they become its text
 //! (ADR 0483): the reachable runtime first, then the program. The Rust driver
 //! and the host of the self-hosted compiler share it.
+mod dependencies;
 mod lex;
 mod minify;
 mod shake;
@@ -27,7 +28,24 @@ impl Output {
 /// `program` is the code that uses them. Minifying keeps one line of
 /// `program` for each of its lines, for the source map.
 pub fn assemble(library: &str, program: &str, minified: bool) -> Output {
-    let runtime = shake::runtime(library, program);
+    assemble_with_helpers(library, program, program, minified)
+}
+
+/// Private packet factories carry their own adapters. Only calls in the
+/// emitted body select adapter modules, while the full program (including
+/// factories) can reference shared declarations such as fmHypot.
+pub(super) fn assemble_with_helpers(
+    library: &str,
+    body: &str,
+    program: &str,
+    minified: bool,
+) -> Output {
+    let (library, tracked) = dependencies::library(library, body);
+    let runtime = if tracked.is_empty() {
+        shake::runtime(&library, program)
+    } else {
+        shake::runtime(&library, &format!("{tracked}\n{program}")) + tracked
+    };
     if minified {
         Output {
             runtime: minify::compact(&runtime),

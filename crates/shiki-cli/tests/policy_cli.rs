@@ -1996,3 +1996,26 @@ async fn main() -> Result[Unit,String] effects { Async, Network, Clock, Process 
         );
     }
 }
+
+#[test]
+fn js_run_policy_error_points_to_the_program_in_text_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("app.shiki"), "fn main() {}\n").unwrap();
+    fs::write(dir.join("invalid.json"), "{").unwrap();
+    let args = [
+        "run",
+        "app.shiki",
+        "--target",
+        "js",
+        "--policy",
+        "invalid.json",
+    ];
+    let core = run_stage0(dir, &[&args[..], &["--pipeline", "core"]].concat());
+    assert!(!core.status.success());
+    assert!(
+        text(&core.stderr).starts_with("app.shiki:1:1: error[SHK-I005]: "),
+        "{core:?}"
+    );
+    assert_eq!(run_with_stage2_if_configured(dir, &args), core);
+}

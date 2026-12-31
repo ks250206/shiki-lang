@@ -1,0 +1,52 @@
+import std.serde
+
+struct Row {
+  @serde(rename = "z\t\n\\u0009") label: String,
+  data: Map[String, (Option[F64], Bool)],
+  values: Array[Option[Int]],
+}
+
+@serde(tag = "type", content = "data")
+enum Message { Empty, Point(Int, Int), Rows(Array[Row]) }
+
+@serde(tag = "kind")
+enum Tagged { Tags(Map[String, String]) }
+
+struct Extra {
+  z: Int,
+  @serde(flatten) tags: Map[String, String],
+  @serde(skip_if_none) a: Option[Bool],
+}
+
+enum Tree { Leaf(String), Children(Array[Tree]) }
+
+fn main() effects { Console } {
+  let text = "\"\\\u{8}\u{c}\n\r\t\u{0}\u{1f}雪🙂"
+  let empty = Row { label: "", data: Map.new(), values: [] }
+  let data = empty.data.insert("🙂", (Some(-0.0), true)).insert("\u{e000}", (None, false))
+  let row = Row { label: text, data, values: [None, Some(Int.MIN), Some(Int.MAX)] }
+  let messages = [Message.Empty, Message.Point(1, 2), Message.Rows([empty, row])]
+  println(Json.encode(messages))
+  println(Json.encode_declared(messages))
+  println(Json.encode_pretty(messages))
+  let tags = Map.new().insert("🙂", "雪").insert("b", text)
+  let extra = Extra { z: 1, tags, a: Some(true) }
+  println(Json.encode([extra, Extra { a: None, ..extra }]))
+  println(Json.encode_declared(extra))
+  println(Json.encode(Tagged.Tags(tags)))
+  println(Json.encode(Tagged.Tags(tags.insert("kind", ""))))
+  println(Json.encode(Extra { tags: tags.insert("z", ""), ..extra }))
+  for bad in [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0] {
+    let invalid = Row { data: data.insert("last", (Some(bad), false)), ..row }
+    println(Json.encode([row, invalid]))
+    println(Json.encode_pretty([row, invalid]))
+  }
+  let mut tree = Tree.Leaf(text)
+  for _ in 0..<127 { tree = Tree.Children([tree]) }
+  println(Json.encode(tree).is_ok())
+  println(Json.encode(Tree.Children([tree])))
+  let doc = serde.parse_json("{\"a\":[null,{},[],true,\"🙂\"]}").unwrap()
+  println(serde.stringify_json(doc))
+  println(serde.pretty_json(doc, 3))
+  println(serde.stringify_json(serde.Value.Float(0.0 / 0.0)))
+}

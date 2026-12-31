@@ -857,6 +857,11 @@ pub fn lower(src: &mut String, iterator_only: bool) -> Fallible<Origin> {
     let mut input = src.clone();
     let mut starts = HashMap::new();
     for (i, pair) in w.windows(2).enumerate() {
+        // Only the parser view needs a plain call. The copied source keeps
+        // the original dbg! and its byte offsets for the Core emitter.
+        if pair == ["dbg", "!"] {
+            input.replace_range(tokens[i + 1].span.start..tokens[i + 1].span.end, " ");
+        }
         if pair == ["generator", "fn"]
             && let Some(name) = tokens.get(i + 2)
         {

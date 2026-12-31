@@ -17,7 +17,12 @@ use closure::Lookup;
 type Result<T> = std::result::Result<T, Unsupported>;
 
 /// An index of an assignment target: a literal or the local holding it.
-type Idx = (Span, std::result::Result<i64, LocalId>);
+#[derive(Clone, Copy)]
+enum Step {
+    Index(std::result::Result<i64, LocalId>),
+    Field(FieldId),
+}
+type Idx = (Span, Step);
 
 fn unsupported(span: Span, feature: &'static str) -> Unsupported {
     Unsupported { span, feature }
@@ -43,6 +48,8 @@ pub fn lower_checked_to_core(checked: &Checked<'_>) -> Result<Program<core::Func
 /// path of `shiki run` is unchanged; the Cranelift JIT (ADR 0274) opts in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Extensions {
+    /// JS-only imports are never emitted for portable, native or VM programs.
+    pub javascript: bool,
     /// Plain `@test` functions (no attributes, cases, groups or hooks) and
     /// `assert cond` on a Bool, lowered to a branch
     /// to an `SHK-R003` "assertion failed" trap at the condition's span.
@@ -54,12 +61,14 @@ pub struct Extensions {
 impl Extensions {
     /// Everything the native Cranelift pipeline lowers beyond the default subset.
     pub const NATIVE: Self = Self {
+        javascript: false,
         tests: true,
         native_scalar_asserts: true,
     };
 
     /// VM and JS execute traps literally, so preserve comparison details in Core.
     pub const PORTABLE_TESTS: Self = Self {
+        javascript: false,
         tests: true,
         native_scalar_asserts: false,
     };
@@ -92,15 +101,17 @@ pub fn lower_checked_to_core_with(
     let modified = p
         .functions
         .iter()
-        .any(|f| f.test || reject_modifiers(f, extensions.tests).is_err())
+        .any(|f| f.test || reject_modifiers(f, extensions.tests, extensions.javascript).is_err())
         || p.impls
             .iter()
             .flat_map(|i| &i.methods)
             .chain(p.traits.iter().flat_map(|t| &t.defaults))
-            .any(|f| reject_modifiers(f, false).is_err())
-        || p.traits
-            .iter()
-            .any(|t| t.methods.iter().any(|m| m.asynchronous || m.no_alloc));
+            .any(|f| reject_modifiers(f, false, extensions.javascript).is_err())
+        || p.traits.iter().any(|t| {
+            t.methods
+                .iter()
+                .any(|m| m.asynchronous && !extensions.javascript || m.no_alloc)
+        });
     if modified
         && let Some(i) = p
             .functions
@@ -167,6 +178,7 @@ fn named(n: &ast::Name) -> Named {
 /// keep their generic parameters; `Option`, `Result` and each tuple arity
 /// are generic builtins with synthetic spans. Instances are closed.
 struct Adts<'a> {
+    javascript: bool,
     operations: &'a RefCell<Vec<Operation>>,
     program: &'a ast::Program,
     checked: &'a Checked<'a>,
@@ -195,15 +207,80 @@ impl Adts<'_> {
     /// function or ADT declaration as `IrTy::Param(i)`.
     fn ty(&mut self, t: &Ty, params: &[String], span: Span) -> Result<IrTy> {
         Ok(match t {
+            Ty::Never if self.javascript => IrTy::Never,
             Ty::Unit => IrTy::Unit,
             Ty::Int => IrTy::Int,
+            Ty::Fixed(w)
+                if self.javascript
+                    && matches!(
+                        w.suffix(),
+                        "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "i64"
+                    ) =>
+            {
+                IrTy::Int
+            }
+            Ty::EnumSet(_)
+            | Ty::EnumMap(..)
+            | Ty::Soa(_)
+            | Ty::Iterator(_)
+            | Ty::Shared(..)
+            | Ty::Resource(_)
+                if self.javascript
+                    && (!matches!(t, Ty::Iterator(_))
+                        || !self
+                            .program
+                            .structs
+                            .iter()
+                            .any(|s| s.name.text == prelude::name("Iter"))) =>
+            {
+                let (key, parts) = match t {
+                    // Untyped locks and typed cells can appear in one package.
+                    // They have distinct ADT arities even with the same spelling.
+                    Ty::Resource("Mutex") => ("$Mutex", vec![]),
+                    Ty::Resource("Atomic") => ("$Atomic", vec![]),
+                    Ty::Resource(name) => (*name, vec![]),
+                    Ty::Shared(name, x) => (*name, vec![x]),
+                    Ty::EnumSet(x) => ("$EnumSet", vec![x]),
+                    Ty::EnumMap(k, v) => ("$EnumMap", vec![k, v]),
+                    Ty::Soa(x) => ("$Soa", vec![x]),
+                    Ty::Iterator(x) => ("$Iterator", vec![x]),
+                    _ => unreachable!(),
+                };
+                let args = parts
+                    .iter()
+                    .map(|x| self.ty(x, params, span))
+                    .collect::<Result<Vec<_>>>()?;
+                let id = if let Some(id) = self.by_name.get(key) {
+                    *id
+                } else {
+                    self.push(
+                        key.into(),
+                        Adt {
+                            named_variants: vec![],
+                            module: ModuleId(0),
+                            item: synthetic(key),
+                            params: (0..args.len())
+                                .map(|n| synthetic(&format!("T{n}")))
+                                .collect(),
+                            shape: Shape::Record(vec![]),
+                            affine: false,
+                        },
+                    )
+                };
+                IrTy::Adt(id, args)
+            }
             Ty::Bool => IrTy::Bool,
             // ADR 0288: a quantity is its F64 magnitude in SI base units;
             // its unit is static.
             Ty::F64 => IrTy::F64,
             Ty::Narrow(ast::Dtype::F32) => IrTy::F32,
-            Ty::Numeric(ast::Numeric::Complex(None)) => {
-                let key = "@Complex";
+            Ty::Narrow(ast::Dtype::F16 | ast::Dtype::BF16) if self.javascript => IrTy::F64,
+            Ty::Numeric(ast::Numeric::Complex(unit)) if unit.is_none() || self.javascript => {
+                let key = if unit.is_some() {
+                    "@ComplexQuantity"
+                } else {
+                    "@Complex"
+                };
                 let id = if let Some(id) = self.by_name.get(key) {
                     *id
                 } else {
@@ -213,13 +290,17 @@ impl Adts<'_> {
                             named_variants: Vec::new(),
                             module: ModuleId(0),
                             item: synthetic(key),
-                            params: vec![],
+                            params: unit.iter().map(|_| synthetic("T")).collect(),
                             shape: Shape::Record(
                                 ["0", "1"]
                                     .into_iter()
                                     .map(|n| super::Field {
                                         item: synthetic(n),
-                                        ty: IrTy::F64,
+                                        ty: if unit.is_some() {
+                                            IrTy::Param(TypeParamId(0))
+                                        } else {
+                                            IrTy::F64
+                                        },
                                     })
                                     .collect(),
                             ),
@@ -227,7 +308,12 @@ impl Adts<'_> {
                         },
                     )
                 };
-                IrTy::Adt(id, vec![])
+                IrTy::Adt(
+                    id,
+                    unit.iter()
+                        .map(|d| IrTy::Adt(self.quantity(d), vec![]))
+                        .collect(),
+                )
             }
             // ADR 0288: a quantity is a record of its F64 magnitude in SI base
             // units, one ADT per printed unit.
@@ -255,6 +341,11 @@ impl Adts<'_> {
             Ty::String => IrTy::String,
             Ty::Named(n, _) if n == "std::bytes::Storage" => IrTy::Octets,
             Ty::StrView => IrTy::StrView,
+            Ty::Sized(item, dimensions) if self.javascript => dimensions
+                .iter()
+                .fold(self.ty(item, params, span)?, |ty, _| {
+                    IrTy::Array(Box::new(ty))
+                }),
             Ty::Array(t) => IrTy::Array(Box::new(self.ty(t, params, span)?)),
             Ty::Slice(t) => IrTy::Slice(Box::new(self.ty(t, params, span)?)),
             Ty::Param(p) => match params.iter().position(|n| n == p) {
@@ -416,7 +507,7 @@ impl Adts<'_> {
                 .collect()
         };
         if let Some(s) = p.structs.iter().find(|s| s.name.text == name) {
-            if s.affine || s.bitfield.is_some() || !s.bounds.is_empty() {
+            if s.affine && !self.javascript || s.bitfield.is_some() || !s.bounds.is_empty() {
                 return Err(unsupported(s.name.span, "struct modifiers"));
             }
             let params = params_of(&s.generics)?;
@@ -444,7 +535,7 @@ impl Adts<'_> {
             return Ok(id);
         }
         if let Some(e) = p.enums.iter().find(|e| e.name.text == name) {
-            if e.affine {
+            if e.affine && !self.javascript {
                 return Err(unsupported(e.name.span, "enum modifiers"));
             }
             let params = params_of(&e.generics)?;
@@ -602,6 +693,7 @@ impl Scope<'_, '_> {
         match t {
             None => Ok(IrTy::Unit),
             Some(ast::Type::Named(n, args)) if args.is_empty() => match n.text.as_str() {
+                "Never" if self.adts.borrow().javascript => Ok(IrTy::Never),
                 "Unit" => Ok(IrTy::Unit),
                 "Int" => Ok(IrTy::Int),
                 "Bool" => Ok(IrTy::Bool),
@@ -673,7 +765,9 @@ impl Scope<'_, '_> {
             // Sealed transfer markers have no dispatch slots. The source
             // checker has already discharged the concrete obligations.
             .filter(|(_, bound)| {
-                !matches!(bound.text.as_str(), "Send" | "Sync")
+                !(matches!(bound.text.as_str(), "Send" | "Sync")
+                    || (self.adts.borrow().javascript
+                        && matches!(bound.text.as_str(), "Display" | "Default")))
                     || self.traits.contains_key(&bound.text)
             })
             .map(|(param, bound)| {
@@ -691,7 +785,7 @@ impl Scope<'_, '_> {
     }
 }
 
-fn reject_modifiers(f: &ast::Function, allow_plain_tests: bool) -> Result<()> {
+fn reject_modifiers(f: &ast::Function, allow_plain_tests: bool, javascript: bool) -> Result<()> {
     let span = f.name.span;
     if let Some(e) = &f.decreases {
         return Err(unsupported(e.span, "contract"));
@@ -703,9 +797,9 @@ fn reject_modifiers(f: &ast::Function, allow_plain_tests: bool) -> Result<()> {
         || f.testing.is_some()
         || f.ghost
         || f.lemma
-        || f.asynchronous
+        || f.asynchronous && !javascript
         || f.extern_c
-        || f.generator
+        || f.generator && !javascript
         || f.no_alloc
         || !f.equations.is_empty()
         || f.generics.iter().any(|g| g.constant)
@@ -739,7 +833,7 @@ fn closed_row(
     operations: &RefCell<Vec<Operation>>,
     span: Span,
 ) -> Result<Effects> {
-    if row.tail.is_some() || row.async_callback {
+    if row.tail.is_some() || row.async_callback && operation(operations, "Async").is_none() {
         return Err(unsupported(span, "effects"));
     }
     let mut effects = Effects::default();
@@ -832,7 +926,11 @@ pub(super) fn lower_hir(
     for t in &p.traits {
         let why = if !t.generics.is_empty() || t.instance.is_some() {
             Some("generic trait")
-        } else if lazy && t.methods.iter().any(|m| m.asynchronous || m.no_alloc) {
+        } else if lazy
+            && t.methods
+                .iter()
+                .any(|m| m.asynchronous && !extensions.javascript || m.no_alloc)
+        {
             Some("trait method")
         } else if !t.supertraits.is_empty() || !t.associated.is_empty() {
             Some("trait")
@@ -851,6 +949,17 @@ pub(super) fn lower_hir(
     let mut origins: Vec<Origin<'_>> = p.functions.iter().map(Origin::Free).collect();
     let mut kept_impls = vec![];
     for (i, imp) in p.impls.iter().enumerate() {
+        // A newtype's generated accessor shares the constructor span. Its
+        // checked field projection is lowered directly in method().
+        if extensions.javascript
+            && imp.methods.iter().any(|m| {
+                p.functions
+                    .iter()
+                    .any(|f| f.name.span == m.name.span && checked.is_invariant_ctor(f))
+            })
+        {
+            continue;
+        }
         if imp.derived || !imp.interface_args.is_empty() || !imp.associated.is_empty() {
             if lazy {
                 continue;
@@ -863,6 +972,19 @@ pub(super) fn lower_hir(
                 .as_ref()
                 .is_some_and(|t| !trait_ids.contains_key(&t.text))
         {
+            if extensions.javascript
+                && matches!(
+                    imp.interface.as_ref().map(|s| s.text.as_str()),
+                    Some("Display" | "Default")
+                )
+            {
+                origins.extend(
+                    imp.methods
+                        .iter()
+                        .filter(|m| checked.hook(m).is_some())
+                        .map(|m| Origin::Method(i, m)),
+                );
+            }
             continue;
         }
         kept_impls.push(i);
@@ -919,7 +1041,25 @@ pub(super) fn lower_hir(
                 signature: None,
             }));
     }
+    if extensions.javascript {
+        console(&operations);
+        for label in [
+            "Async",
+            "FileSystem",
+            "Environment",
+            "Clock",
+            "Database",
+            "Network",
+            "Random",
+        ] {
+            operations.borrow_mut().push(Operation {
+                item: synthetic(label),
+                signature: None,
+            });
+        }
+    }
     let adts = RefCell::new(Adts {
+        javascript: extensions.javascript,
         operations: &operations,
         program: p,
         checked,
@@ -963,11 +1103,16 @@ pub(super) fn lower_hir(
         };
         let mut methods = vec![];
         for m in &t.methods {
-            if !m.generics.is_empty() || !m.local_params.is_empty() || m.no_alloc || m.asynchronous
+            if !m.generics.is_empty()
+                || !m.local_params.is_empty()
+                || m.no_alloc
+                || m.asynchronous && !extensions.javascript
             {
                 return Err(unsupported(m.name.span, "trait method"));
             }
-            if !m.effects.is_empty() || m.effects.async_callback {
+            if (!m.effects.is_empty() || m.effects.async_callback)
+                && !(extensions.javascript && m.asynchronous)
+            {
                 return Err(unsupported(m.name.span, "effects"));
             }
             let params = m
@@ -995,7 +1140,7 @@ pub(super) fn lower_hir(
                     item: named(&m.name),
                     params,
                     result: scope.ast_ty(m.result.as_ref(), m.name.span)?,
-                    effects: Effects::default(),
+                    effects: closed_row(&m.effects, &operations, m.name.span)?,
                 },
                 default,
             });
@@ -1089,7 +1234,11 @@ pub(super) fn lower_hir(
     for o in &origins {
         let f = o.function();
         let header = (|| -> Result<Header> {
-            reject_modifiers(f, matches!(o, Origin::Free(_)) && extensions.tests)?;
+            reject_modifiers(
+                f,
+                matches!(o, Origin::Free(_)) && extensions.tests,
+                extensions.javascript,
+            )?;
             let (type_params, bounds): (Vec<Named>, &[(ast::Name, ast::Name)]) = match o {
                 Origin::Free(f) => (
                     f.generics.iter().map(|g| named(&g.name)).collect(),
@@ -1498,7 +1647,36 @@ impl<'a> Builder<'a, '_> {
         } else {
             self.expr(&f.body, ScopeId(0))?
         };
-        let body = coerce(body, &result);
+        let body = if f.generator {
+            // The iterator is created by the JS function entry. Its body runs
+            // once per traversal, with the regular Core cleanup edges.
+            let span = f.body.span;
+            // End the eager precondition region before any traversal code.
+            let mut steps = vec![];
+            if !requires.is_empty() {
+                let start = self.js_import(span, "generator.start", vec![], &IrTy::Unit)?;
+                steps.push(hir::Statement {
+                    span,
+                    kind: hir::StatementKind::Eval(Expr::new(span, IrTy::Unit, start)),
+                });
+            }
+            steps.push(hir::Statement {
+                span,
+                kind: hir::StatementKind::Eval(body),
+            });
+            let end = self.js_import(span, "generator.end", vec![], &result)?;
+            Expr::new(
+                span,
+                result.clone(),
+                H::Block(
+                    ScopeId(0),
+                    steps,
+                    Box::new(Expr::new(span, result.clone(), end)),
+                ),
+            )
+        } else {
+            coerce(body, &result)
+        };
         self.ensures = true;
         let ensures = self.clauses(&f.ensures)?;
         self.ensures = false;
@@ -1642,8 +1820,60 @@ impl<'a> Builder<'a, '_> {
     fn args(&mut self, args: &[ast::Expr], params: &[IrTy], scope: ScopeId) -> Result<Vec<Expr>> {
         args.iter()
             .zip(params)
-            .map(|(a, t)| Ok(coerce(self.expr(a, scope)?, t)))
+            .map(|(a, t)| {
+                // The hidden witness for a sealed static is inserted by the checker.
+                if self.extensions.javascript
+                    && *t == IrTy::String
+                    && self.checked.type_at(a.span).is_none()
+                    && let ast::ExprKind::Lit(ast::Literal::String(s)) = &a.kind
+                {
+                    return Ok(Expr::new(a.span, IrTy::String, H::Text(s.to_string())));
+                }
+                Ok(coerce(self.expr(a, scope)?, t))
+            })
             .collect()
+    }
+
+    /// Keep target-specific operations out of the portable intrinsic table.
+    /// Their import signatures are closed and verified before JS emission.
+    fn js_import(&self, span: Span, name: &str, inputs: Vec<Expr>, ty: &IrTy) -> Result<H> {
+        console(self.operations);
+        let mut ops = self.operations.borrow_mut();
+        let id = EffectOpId(ops.len());
+        ops.push(Operation {
+            item: Named {
+                name: format!("$js.{name}"),
+                span,
+            },
+            signature: Some((inputs.iter().map(|v| v.ty.clone()).collect(), ty.clone())),
+        });
+        Ok(H::Intrinsic(N::Js(id), inputs))
+    }
+
+    fn hook_call(&self, receiver: IrTy, name: &str, args: Vec<Expr>) -> H {
+        let mut choices = vec![];
+        for m in self
+            .checked
+            .program
+            .impls
+            .iter()
+            .flat_map(|imp| &imp.methods)
+        {
+            if self.checked.hook(m).is_some()
+                && m.name.text == name
+                && let Some(&id) = self.ids.get(&m.name.span)
+            {
+                let h = &self.headers[id.0];
+                let t = h.params.first().unwrap_or(&h.result);
+                choices.push((t.clone(), id));
+            }
+        }
+        H::Call {
+            target: hir::Dispatch::Hook { receiver, choices },
+            args,
+            types: vec![],
+            effects: Effects::default(),
+        }
     }
 
     /// `receiver.name(args)`: a trait object call, a call through a bound
@@ -1688,6 +1918,175 @@ impl<'a> Builder<'a, '_> {
             return Ok(H::Seq(op, vec![input, self.expr(callback, scope)?]));
         }
         let recv = self.expr(receiver, scope)?;
+        if self.extensions.javascript {
+            let source = self.checked.type_at(receiver.span);
+            if name.text == "value"
+                && args.is_empty()
+                && matches!(source, Some(Ty::Named(q,_)) if q=="std::js::Opaque")
+            {
+                return Ok(H::Field(Box::new(recv), FieldId(0)));
+            }
+            if args.is_empty() && matches!(source, Some(Ty::F64 | Ty::Narrow(_))) {
+                match name.text.as_str() {
+                    "to_f16" => return Ok(H::Intrinsic(N::F64ToF16, vec![recv])),
+                    "to_bf16" => return Ok(H::Intrinsic(N::F64ToBF16, vec![recv])),
+                    "to_f64" if recv.ty == IrTy::F64 => return Ok(recv.kind),
+                    _ => {}
+                }
+            }
+            if let Some(Ty::Numeric(ast::Numeric::Complex(Some(_)))) = source
+                && args.is_empty()
+            {
+                match name.text.as_str() {
+                    "real" | "imag" => {
+                        return Ok(H::Field(
+                            Box::new(recv),
+                            FieldId(usize::from(name.text == "imag")),
+                        ));
+                    }
+                    "conj" | "abs" => {
+                        let t = self
+                            .checked
+                            .type_at(span)
+                            .ok_or(unsupported(span, "method type"))?;
+                        return self.js_import(
+                            name.span,
+                            &format!("complex_quantity.{}", name.text),
+                            vec![recv],
+                            &self.ty(t, span)?,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            // Preserve the checked receiver width before the prelude sees
+            // the shared Int carrier. Its int_checked_* helpers use 64 bits.
+            let adapter = match source {
+                Some(Ty::Fixed(_) | Ty::Int)
+                    if matches!(
+                        name.text.as_str(),
+                        "checked_add"
+                            | "checked_sub"
+                            | "checked_mul"
+                            | "checked_div"
+                            | "checked_rem"
+                    ) && self.checked.definition(name.span).is_none() =>
+                {
+                    let width = match source {
+                        Some(Ty::Fixed(w)) => w.suffix(),
+                        _ => "i64",
+                    };
+                    Some(format!("fixed.{width}.{}", name.text))
+                }
+                Some(Ty::Narrow(w @ (ast::Dtype::F16 | ast::Dtype::BF16)))
+                    if name.text == "to_string" =>
+                {
+                    Some(format!("display.{w:?}"))
+                }
+                Some(Ty::Array(t))
+                    if matches!(name.text.as_str(), "fft" | "ifft" | "rfft")
+                        && matches!(
+                            **t,
+                            Ty::Numeric(ast::Numeric::Quantity(_) | ast::Numeric::Complex(Some(_)))
+                        ) =>
+                {
+                    Some(name.text.clone())
+                }
+                Some(Ty::Array(t)) if name.text == "window" => {
+                    Some(if **t == Ty::Narrow(ast::Dtype::F32) {
+                        "window32".into()
+                    } else {
+                        "window".into()
+                    })
+                }
+                Some(Ty::Sized(..))
+                    if matches!(
+                        name.text.as_str(),
+                        "dot"
+                            | "sum"
+                            | "norm"
+                            | "rows"
+                            | "cols"
+                            | "transpose"
+                            | "to_array"
+                            | "mul_vec"
+                            | "matmul"
+                    ) =>
+                {
+                    Some(format!("sized.{}", name.text))
+                }
+                _ => None,
+            };
+            if let Some(op) = adapter {
+                let mut values = vec![recv];
+                for x in args {
+                    values.push(self.expr(x, scope)?);
+                }
+                let t = self
+                    .checked
+                    .type_at(span)
+                    .ok_or(unsupported(span, "method type"))?;
+                return self.js_import(name.span, &op, values, &self.ty(t, span)?);
+            }
+            if name.text == "coordinates"
+                && args.is_empty()
+                && let Some(Ty::Array(item)) = source
+                && matches!(**item, Ty::Numeric(ast::Numeric::Quantity(_)))
+            {
+                let t = self
+                    .checked
+                    .type_at(span)
+                    .ok_or(unsupported(span, "method type"))?;
+                return self.js_import(name.span, "coordinates", vec![recv], &self.ty(t, span)?);
+            }
+            if name.text == "value"
+                && args.is_empty()
+                && self
+                    .record_fields(&recv.ty)
+                    .is_some_and(|fields| fields.len() == 1 && fields[0].0 == "@inner")
+            {
+                return Ok(H::Field(Box::new(recv), FieldId(0)));
+            }
+            if matches!(recv.ty, IrTy::Param(_))
+                && matches!(
+                    name.text.as_str(),
+                    "to_string" | "@to_string" | "to_string#Display"
+                )
+            {
+                return Ok(self.hook_call(recv.ty.clone(), "to_string", vec![recv]));
+            }
+            if (matches!(
+                source,
+                Some(
+                    Ty::Option(_)
+                        | Ty::Result(..)
+                        | Ty::EnumSet(_)
+                        | Ty::EnumMap(..)
+                        | Ty::Soa(_)
+                        | Ty::Iterator(_)
+                )
+            ) && (!matches!(source, Some(Ty::Iterator(_))) || self.js_cursors())
+                || self.prelude.is_empty()
+                    && name.text == "iter"
+                    && matches!(source, Some(Ty::Array(_))))
+                && self.checked.definition(name.span).is_none()
+            {
+                let mut inputs = vec![recv];
+                for a in args {
+                    inputs.push(self.expr(a, scope)?);
+                }
+                let t = self
+                    .checked
+                    .type_at(span)
+                    .ok_or(unsupported(span, "method type"))?;
+                return self.js_import(
+                    name.span,
+                    &format!("method.{}", name.text),
+                    inputs,
+                    &self.ty(t, span)?,
+                );
+            }
+        }
         if matches!(name.text.as_str(), "fft" | "ifft" | "rfft")
             && let Some(Ty::Array(element)) = self.checked.type_at(receiver.span)
         {
@@ -1845,7 +2244,10 @@ impl<'a> Builder<'a, '_> {
                     },
                     types: vec![],
                     args: all,
-                    effects: Effects::default(),
+                    effects: self.traits.traits[t.0].methods[slot]
+                        .signature
+                        .effects
+                        .clone(),
                 });
             }
             IrTy::Param(_) => {
@@ -1909,6 +2311,44 @@ impl<'a> Builder<'a, '_> {
                 found.dedup();
                 match found.as_slice() {
                     [one] => *one,
+                    [] if self.extensions.javascript
+                        && self.checked.definition(name.span).is_none()
+                        && matches!(
+                            name.text.as_str(),
+                            "trim"
+                                | "repeat"
+                                | "is_empty"
+                                | "to_f64"
+                                | "to_int"
+                                | "chars"
+                                | "concat"
+                                | "join"
+                                | "find"
+                                | "get"
+                                | "max"
+                                | "replace"
+                                | "starts_with"
+                                | "strip_prefix"
+                                | "substring"
+                                | "to_upper"
+                                | "is_finite"
+                        ) =>
+                    {
+                        let mut inputs = vec![recv];
+                        for arg in args {
+                            inputs.push(self.expr(arg, scope)?);
+                        }
+                        let t = self
+                            .checked
+                            .type_at(span)
+                            .ok_or(unsupported(span, "method type"))?;
+                        return self.js_import(
+                            name.span,
+                            &format!("method.{}", name.text),
+                            inputs,
+                            &self.ty(t, span)?,
+                        );
+                    }
                     [] => return Err(unsupported(name.span, "builtin method")),
                     _ => return Err(unsupported(name.span, "ambiguous method")),
                 }
@@ -1929,11 +2369,18 @@ impl<'a> Builder<'a, '_> {
             },
             types: vec![],
             args: all,
-            effects: Effects::default(),
+            effects: self.traits.traits[trait_id.0].methods[slot]
+                .signature
+                .effects
+                .clone(),
         })
     }
 
-    fn statement(&mut self, s: &ast::Statement, scope: ScopeId) -> Result<hir::Statement> {
+    pub(super) fn statement(
+        &mut self,
+        s: &ast::Statement,
+        scope: ScopeId,
+    ) -> Result<hir::Statement> {
         use ast::Statement::*;
         use hir::StatementKind as S;
         let (span, kind) = match s {
@@ -2030,7 +2477,7 @@ impl<'a> Builder<'a, '_> {
 
     // Same character limit as prelude.preview. Bind the rendered text once
     // on the cold edge and slice at a Unicode scalar boundary.
-    fn assertion_preview(&mut self, span: Span, parent: ScopeId, value: Expr) -> Expr {
+    fn assertion_preview(&mut self, span: Span, parent: ScopeId, value: Expr) -> Result<Expr> {
         use seq::SeqOp as Q;
         let scope = self.child_scope(parent, span);
         let id = self.frame.locals.bind(hir::Local {
@@ -2053,7 +2500,15 @@ impl<'a> Builder<'a, '_> {
                     ty: IrTy::String,
                     kind: hir::PatternKind::Bind(id),
                 },
-                string(H::Intrinsic(N::ValueText, vec![value])),
+                string(
+                    if self.extensions.javascript
+                        && super::intrinsic::opaque(&self.adts.borrow().adts, &value.ty)
+                    {
+                        self.js_import(span, "display", vec![value], &IrTy::String)?
+                    } else {
+                        H::Intrinsic(N::ValueText, vec![value])
+                    },
+                ),
             ),
         };
         let len = Expr::new(span, IrTy::Int, H::Seq(Q::Length, vec![read()]));
@@ -2078,7 +2533,7 @@ impl<'a> Builder<'a, '_> {
             then_: Box::new(short),
             else_: Box::new(read()),
         });
-        string(H::Block(scope, vec![bind], Box::new(preview)))
+        Ok(string(H::Block(scope, vec![bind], Box::new(preview))))
     }
 
     /// `assert test`: Unit, or a trap `SHK-R003` with the evaluator's text;
@@ -2136,8 +2591,8 @@ impl<'a> Builder<'a, '_> {
                 let prefix = text(&format!(
                     "SHK-R003 assertion failed: left {op} right; left: "
                 ));
-                let left = self.assertion_preview(span, outer, read(self, 0));
-                let right = self.assertion_preview(span, outer, read(self, 1));
+                let left = self.assertion_preview(span, outer, read(self, 0))?;
+                let right = self.assertion_preview(span, outer, read(self, 1))?;
                 [left, text(", right: "), right]
                     .into_iter()
                     .fold(prefix, |a, b| {
@@ -2183,6 +2638,189 @@ impl<'a> Builder<'a, '_> {
             .map(EffectOpId)
     }
 
+    fn call_types(
+        &mut self,
+        id: FnId,
+        n: &ast::Callee,
+        args: &[ast::Expr],
+        ty: &IrTy,
+        span: Span,
+    ) -> Result<Vec<IrTy>> {
+        let callee = &self.headers[id.0];
+        if let Some(e) = &callee.error {
+            return Err(e.clone());
+        }
+        if args.len() != callee.params.len() {
+            return Err(unsupported(span, "call arity"));
+        }
+        let arity = callee.type_params.len();
+        let types = if !n.type_args.is_empty() {
+            if n.type_args.len() != arity {
+                return Err(unsupported(span, "type arguments"));
+            }
+            let scope = self.scope();
+            n.type_args
+                .iter()
+                .map(|a| scope.ast_ty(Some(a), span))
+                .collect::<Result<Vec<_>>>()?
+        } else if arity == 0 {
+            vec![]
+        } else {
+            // Infer from the checked result type, then the arguments:
+            // `let s: dyn Score = id(true)` instantiates T = dyn Score
+            // and coerces the argument.
+            let mut found = vec![None; arity];
+            unify(&callee.result, ty, &mut found);
+            for (p, a) in callee.params.iter().zip(args) {
+                if let Some(t) = self.checked.type_at(a.span) {
+                    unify(p, &self.ty(t, a.span)?, &mut found);
+                }
+            }
+            found
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or(unsupported(span, "uninferred type argument"))?
+        };
+        Ok(types)
+    }
+
+    fn direct_call(
+        &mut self,
+        id: FnId,
+        n: &ast::Callee,
+        args: &[ast::Expr],
+        ty: &IrTy,
+        span: Span,
+        scope: ScopeId,
+    ) -> Result<H> {
+        let types = self.call_types(id, n, args, ty, span)?;
+        let callee = &self.headers[id.0];
+        let params: Vec<IrTy> = callee.params.iter().map(|p| subst(p, &types)).collect();
+        let effects = callee.effects.clone();
+        Ok(H::Call {
+            target: hir::Dispatch::Direct(id),
+            args: self.args(args, &params, scope)?,
+            types,
+            effects,
+        })
+    }
+
+    // Core jobs store the callee and the already evaluated arguments. A
+    // nested group must not start a child while evaluating its siblings.
+    pub(super) fn js_job(&mut self, task: &ast::Expr, scope: ScopeId) -> Result<Expr> {
+        use ast::ExprKind as A;
+        let span = task.span;
+        let ty = self.ty(&Ty::Resource("$Job"), span)?;
+        let mut values = vec![];
+        let op = match &task.kind {
+            A::Method(base, n, args) if crate::handler_shape(base, n) => {
+                let id = self
+                    .operation_id(base.span)
+                    .ok_or(unsupported(span, "task handler"))?;
+                values.push(Expr::new(
+                    span,
+                    IrTy::Int,
+                    H::Literal(Literal::Int(id.0 as i64)),
+                ));
+                values.push(self.js_job(&args[0], scope)?);
+                values.push(self.expr(&args[1], scope)?);
+                "effect".to_owned()
+            }
+            A::Call(n, args) => {
+                let name = n.text.as_str();
+                // The checker installs synthetic signatures for the sync
+                // API. Those declarations have no executable body.
+                if let Some(def) = self.checked.definition(n.span)
+                    && crate::sync_api::operation(name).is_none()
+                {
+                    let (kind, f) = if let Some(&id) = self.ids.get(&def) {
+                        let types = self.call_types(id, n, args, &IrTy::Never, span)?;
+                        let h = &self.headers[id.0];
+                        let f = IrTy::Function(
+                            h.params.iter().map(|t| subst(t, &types)).collect(),
+                            Box::new(subst(&h.result, &types)),
+                            h.effects.clone(),
+                        );
+                        (self.lift_job(def, id, f.clone(), types)?, f)
+                    } else {
+                        let (id, f) = self.frame.resolve(def)?;
+                        (H::Read(id), f)
+                    };
+                    let IrTy::Function(ps, _, _) = &f else {
+                        return Err(unsupported(span, "task callee"));
+                    };
+                    values.push(Expr::new(n.span, f.clone(), kind));
+                    values.extend(self.args(args, ps, scope)?);
+                    "call".into()
+                } else {
+                    let args = match (name, args.as_slice()) {
+                        (
+                            "Task.join",
+                            [
+                                ast::Expr {
+                                    kind: A::Array(xs), ..
+                                },
+                            ],
+                        ) => xs.as_slice(),
+                        _ => args,
+                    };
+                    for (i, arg) in args.iter().enumerate() {
+                        let nested = match name {
+                            "Task.join" | "Task.select" | "Task.zip" => true,
+                            "Task.timeout" | "Semaphore.with" => i == 1,
+                            "Mutex.with" => {
+                                i == 1
+                                    && !matches!(
+                                        self.checked.type_at(args[0].span),
+                                        Some(Ty::Shared(..))
+                                    )
+                            }
+                            "Console.capture" | "Console.handle" => i == 0,
+                            _ => i == 0 && crate::host_operations(name).is_some(),
+                        };
+                        values.push(
+                            if name == "Task.all"
+                                && i == 2
+                                && let A::Closure(c) = &arg.kind
+                                && !c.effects.async_callback
+                            {
+                                let IrTy::Array(item) = &values[0].ty else {
+                                    return Err(unsupported(span, "Task.all input"));
+                                };
+                                let worker = IrTy::Function(
+                                    vec![(**item).clone()],
+                                    Box::new(ty.clone()),
+                                    self.header.effects.clone(),
+                                );
+                                let kind = self.lift_worker(arg.span, c, worker.clone())?;
+                                Expr::new(arg.span, worker, kind)
+                            } else if nested {
+                                self.js_job(arg, scope)?
+                            } else {
+                                self.expr(arg, scope)?
+                            },
+                        );
+                    }
+                    if name == "Task.all"
+                        && matches!(&args[2].kind, A::Closure(c) if !c.effects.async_callback)
+                    {
+                        "Task.workers".into()
+                    } else {
+                        crate::sync_api::operation(name).unwrap_or_else(|| name.to_owned())
+                    }
+                }
+            }
+            _ => return Err(unsupported(span, "task expression")),
+        };
+        // Database codecs and policy diagnostics are keyed by the callee.
+        let site = match &task.kind {
+            A::Call(n, _) => n.span,
+            _ => span,
+        };
+        let kind = self.js_import(site, &format!("job.{op}"), values, &ty)?;
+        Ok(Expr::new(span, ty, kind))
+    }
+
     fn expr(&mut self, e: &ast::Expr, scope: ScopeId) -> Result<Expr> {
         use ast::{ExprKind as A, Literal as L};
         let span = e.span;
@@ -2209,6 +2847,34 @@ impl<'a> Builder<'a, '_> {
             _ => false,
         };
         let node = match self.checked.rewrite(e) {
+            Some(r)
+                if self.extensions.javascript
+                    && matches!(&r.kind, A::Call(n, _) if n.text == "@static")
+                    && let A::Call(n, args) = &e.kind
+                    && n.text.ends_with("@parse")
+                    && let [text] = args.as_slice()
+                    && let Ty::Result(inner, _) = t
+                    && matches!(
+                        inner.as_ref(),
+                        Ty::String
+                            | Ty::Int
+                            | Ty::F64
+                            | Ty::Bool
+                            | Ty::Char
+                            | Ty::Narrow(_)
+                            | Ty::Fixed(_)
+                    ) =>
+            {
+                let input = self.expr(text, scope)?;
+                let kind = self.js_import(span, &format!("parse.{inner}"), vec![input], &ty)?;
+                return Ok(self.made(span, checked_ty?, kind));
+            }
+            Some(_)
+                if self.extensions.javascript
+                    && matches!(&e.kind,A::Call(n,_) if n.text=="Int@from" || n.text.ends_with("@default")) =>
+            {
+                e
+            }
             Some(r)
                 if matches!(&r.kind,A::Method(_,n,_) if n.text=="@into_iter")
                     && matches!(t,Ty::Named(name,_) if name=="std::bytes::Bytes") =>
@@ -2262,10 +2928,87 @@ impl<'a> Builder<'a, '_> {
                 let x = self.expr(base, scope)?;
                 return Ok(self.made(span, checked_ty?, H::Intrinsic(N::ValueText, vec![x])));
             }
+            // The checker inserts Display only for arguments that need it.
+            // Debug-only fields must keep the original value and its shape.
+            Some(r)
+                if self.extensions.javascript
+                    && let A::Method(base, name, _) = &r.kind
+                    && name.text == "@to_string" =>
+            {
+                let value = self.expr(base, scope)?;
+                let call = if self.is_complex(&value.ty) {
+                    H::Intrinsic(N::ValueText, vec![value])
+                } else {
+                    self.hook_call(value.ty.clone(), "to_string", vec![value])
+                };
+                return Ok(self.made(span, IrTy::String, call));
+            }
+            Some(r)
+                if self.extensions.javascript
+                    && matches!(&r.kind,A::Call(n,_) if self.checked.definition(n.span).is_some()) =>
+            {
+                r
+            }
+            Some(r)
+                if self.extensions.javascript
+                    && let A::Method(base, n, _) = &r.kind
+                    && n.text == "@hash" =>
+            {
+                let value = self.expr(base, scope)?;
+                let kind = self.js_import(n.span, "hash", vec![value], &ty)?;
+                return Ok(self.made(span, ty, kind));
+            }
+            Some(r)
+                if self.extensions.javascript
+                    && matches!(&r.kind, A::Method(_,n,_) if matches!(n.text.as_str(), "@eq" | "@ne")) =>
+            {
+                e
+            }
+            // The checker rewrites ?? to a match. The synthetic binding has
+            // no source type or definition. Read the checked payload type
+            // from the pattern, keeping the original operands and their spans.
+            Some(r)
+                if self.extensions.javascript
+                    && let A::Binary(op, left, right) = &e.kind
+                    && op == "??"
+                    && let A::Match(_, arms) = &r.kind
+                    && let [some, none] = arms.as_slice() =>
+            {
+                let left = self.expr(left, scope)?;
+                let mut lowered = Vec::with_capacity(2);
+                for arm in [some, none] {
+                    let child = self.child_scope(scope, span);
+                    let pattern = self.pattern(&arm.pattern, &left.ty, child)?;
+                    let body = if let hir::PatternKind::Variant(id, fields) = &pattern.kind
+                        && let [field] = fields.as_slice()
+                        && let hir::PatternKind::Bind(local) = field.kind
+                    {
+                        let read = self.made(span, field.ty.clone(), H::Read(local));
+                        if matches!(arm.body.kind, A::Call(..)) {
+                            self.made(span, ty.clone(), H::Variant(*id, vec![read]))
+                        } else {
+                            read
+                        }
+                    } else {
+                        coerce(self.expr(right, child)?, &ty)
+                    };
+                    lowered.push(hir::Arm {
+                        span,
+                        scope: child,
+                        pattern,
+                        guard: None,
+                        body,
+                    });
+                }
+                return Ok(self.made(span, checked_ty?, H::Match(Box::new(left), lowered)));
+            }
             Some(_) => return Err(unsupported(span, "rewrite")),
             None => e,
         };
         let kind = match &node.kind {
+            A::Lit(L::Fixed(n)) if self.extensions.javascript => H::Literal(Literal::Int(
+                n.to_int().ok_or(unsupported(span, "fixed integer"))?,
+            )),
             A::Lit(L::Unit) => H::Literal(Literal::Unit),
             A::Lit(L::Int(i)) => H::Literal(Literal::Int(*i)),
             A::Lit(L::Bool(b)) => H::Literal(Literal::Bool(*b)),
@@ -2273,6 +3016,11 @@ impl<'a> Builder<'a, '_> {
                 N::F64ToF32,
                 vec![self.made(span, IrTy::F64, H::Literal(Literal::F64(x.to_bits())))],
             ),
+            A::Lit(L::Narrow(ast::Dtype::F16 | ast::Dtype::BF16, x))
+                if self.extensions.javascript =>
+            {
+                H::Literal(Literal::F64(x.to_bits()))
+            }
             A::Lit(L::Float(x)) => H::Literal(Literal::F64(x.to_bits())),
             A::Lit(L::Char(c)) => H::Literal(Literal::Char(*c)),
             A::Lit(L::String(t)) => H::Text(t.as_str().to_owned()),
@@ -2290,6 +3038,16 @@ impl<'a> Builder<'a, '_> {
                         })
                         .collect::<Result<_>>()?,
                 )
+            }
+            A::Index(x, i)
+                if self.extensions.javascript
+                    && matches!(
+                        self.checked.type_at(x.span),
+                        Some(Ty::EnumMap(..) | Ty::Soa(_))
+                    ) =>
+            {
+                let values = vec![self.expr(x, scope)?, self.expr(i, scope)?];
+                self.js_import(span, "index", values, &ty)?
             }
             A::Index(x, i) => {
                 let x = self.expr(x, scope)?;
@@ -2311,7 +3069,19 @@ impl<'a> Builder<'a, '_> {
                 }
                 H::Seq(seq::SeqOp::Index, vec![x, i])
             }
+            A::Var(n)
+                if self.extensions.javascript && self.checked.is_variant_ctor_value(n.span) =>
+            {
+                let tag = self
+                    .checked
+                    .constructor_tag(n.span)
+                    .ok_or(unsupported(span, "constructor value"))?;
+                self.js_import(span, &format!("constructor.{tag}"), vec![], &ty)?
+            }
             A::Var(n) => match self.checked.definition(n.span) {
+                Some(d) if self.extensions.javascript && n.text == "self" => {
+                    H::Read(self.frame.resolve(d)?.0)
+                }
                 Some(d) if self.ids.contains_key(&d) => {
                     self.lift(span, closure::Source::Item(self.ids[&d]))?
                 }
@@ -2348,6 +3118,28 @@ impl<'a> Builder<'a, '_> {
                 None if n.text == "Int.MIN" => H::Literal(Literal::Int(i64::MIN)),
                 _ => return Err(unsupported(span, "variable")),
             },
+            A::Binary(op, a, b)
+                if self.extensions.javascript
+                    && matches!(self.checked.type_at(a.span), Some(Ty::Named(name,_)) if matches!(name.as_str(), "std::exact::BigInt" | "std::exact::Decimal" | "std::exact::Rational")) =>
+            {
+                let operands = vec![self.expr(a, scope)?, self.expr(b, scope)?];
+                self.js_import(span, &format!("exact.{op}"), operands, &ty)?
+            }
+            A::Binary(op, a, b)
+                if self.extensions.javascript
+                    && let Ty::Fixed(w) = t =>
+            {
+                let operands = vec![self.expr(a, scope)?, self.expr(b, scope)?];
+                self.js_import(span, &format!("fixed.{}.{}", w.suffix(), op), operands, &ty)?
+            }
+            A::Unary(op, a)
+                if self.extensions.javascript
+                    && op == "-"
+                    && let Ty::Fixed(w) = t =>
+            {
+                let operands = vec![self.expr(a, scope)?];
+                self.js_import(span, &format!("fixed.{}.neg", w.suffix()), operands, &ty)?
+            }
             A::Binary(op, a, b) => {
                 let a = self.expr(a, scope)?;
                 let b = self.expr(b, scope)?;
@@ -2357,9 +3149,51 @@ impl<'a> Builder<'a, '_> {
                     Some(Ty::Narrow(ast::Dtype::F32))
                 ) {
                     H::Intrinsic(N::F64ToF32, vec![self.made(span, IrTy::F64, kind)])
+                } else if self.extensions.javascript
+                    && let Ty::Narrow(width) = t
+                {
+                    let round = if *width == ast::Dtype::F16 {
+                        N::F64ToF16
+                    } else {
+                        N::F64ToBF16
+                    };
+                    H::Intrinsic(round, vec![self.made(span, IrTy::F64, kind)])
                 } else {
                     kind
                 }
+            }
+            A::Unary(op, x) if op == "yield" && self.extensions.javascript => {
+                let value = self.expr(x, scope)?;
+                self.js_import(span, "generator.yield", vec![value], &ty)?
+            }
+            A::Unary(op, x) if op == "await" && self.extensions.javascript => {
+                if let A::Method(base, n, args) = &x.kind
+                    && !crate::handler_shape(base, n)
+                {
+                    self.method(x.span, base, n, args, scope)?
+                } else if let A::Call(n, args) = &x.kind
+                    && crate::sync_api::operation(&n.text).is_none()
+                    && let Some(def) = self.checked.definition(n.span)
+                    && let Some(&id) = self.ids.get(&def)
+                    && !self.headers[id.0].type_params.is_empty()
+                {
+                    // Direct await has no deferred start. Specialize a generic
+                    // callee using the checked result of await, not a thunk.
+                    self.direct_call(id, n, args, &ty, x.span, scope)?
+                } else {
+                    let job = self.js_job(x, scope)?;
+                    self.js_import(span, "await", vec![job], &ty)?
+                }
+            }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && matches!(n.text.as_str(), "Console.capture" | "Console.handle") =>
+            {
+                let values = args
+                    .iter()
+                    .map(|arg| self.expr(arg, scope))
+                    .collect::<Result<_>>()?;
+                self.js_import(span, "console", values, &ty)?
             }
             A::Unary(op, x) if op == "-" || op == "!" => {
                 let x = self.expr(x, scope)?;
@@ -2481,10 +3315,19 @@ impl<'a> Builder<'a, '_> {
                 self.call(target, args, scope)?
             }
             A::Call(n, args)
+                if self.extensions.javascript
+                    && n.text.ends_with("new")
+                    && args.len() == 1
+                    && matches!(t, Ty::Named(q,_) if q=="std::js::Opaque") =>
+            {
+                H::Record(vec![(FieldId(0), self.expr(&args[0], scope)?)])
+            }
+            A::Call(n, args)
                 if n.type_args.is_empty()
                     && (n.text == ast::TUPLE
                         || (self.checked.is_complex_constructor(&n.text)
-                            && self.is_complex(&ty))) =>
+                            && (self.is_complex(&ty)
+                                || matches!(&ty, IrTy::Adt(id, _) if self.adts.borrow().adts[id.0].item.name == "@ComplexQuantity")))) =>
             {
                 let fields = args
                     .iter()
@@ -2530,7 +3373,20 @@ impl<'a> Builder<'a, '_> {
                     .position(|c| c[8..] == n.text)
                     .expect("console");
                 console(self.operations);
-                H::Perform(EffectOpId(k), vec![self.expr(&args[0], scope)?])
+                let mut value = self.expr(&args[0], scope)?;
+                if self.extensions.javascript
+                    && let Some(Ty::Narrow(w @ (ast::Dtype::F16 | ast::Dtype::BF16))) =
+                        self.checked.type_at(args[0].span)
+                {
+                    let text = self.js_import(
+                        span,
+                        &format!("display.{w:?}"),
+                        vec![value],
+                        &IrTy::String,
+                    )?;
+                    value = self.made(span, IrTy::String, text);
+                }
+                H::Perform(EffectOpId(k), vec![value])
             }
             // `panic`, `todo` and `unreachable` raise `SHK-R012`.
             A::Call(n, args)
@@ -2563,6 +3419,28 @@ impl<'a> Builder<'a, '_> {
                     ),
                 };
                 H::Trap(Box::new(text))
+            }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && (self.checked.globals.codecs.contains_key(&n.span)
+                        || self.checked.enum_layout(n.span).is_some()
+                        || (n.text.starts_with("Soa.") && matches!(t, Ty::Soa(_)))
+                        || (self.checked.definition(n.span).is_none()
+                            && crate::standard::signature(&n.text).is_some()
+                            && N::from_name(&n.text).is_none())) =>
+            {
+                let inputs = args
+                    .iter()
+                    .map(|a| self.expr(a, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                if self.checked.codec_witnessed(n.span) {
+                    return Err(unsupported(span, "generic codec witness"));
+                }
+                if self.checked.globals.codecs.contains_key(&n.span) {
+                    self.js_import(n.span, &format!("codec.{}", n.text), inputs, &ty)?
+                } else {
+                    self.js_import(n.span, &n.text, inputs, &ty)?
+                }
             }
             A::Call(n, args)
                 if self.checked.definition(n.span).is_none()
@@ -2609,6 +3487,28 @@ impl<'a> Builder<'a, '_> {
                 let arg = self.expr(&args[0], scope)?;
                 self.prelude_call(span, id, vec![arg], scope)?
             }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && matches!(n.text.as_str(), "Array.filled" | "format") =>
+            {
+                let mut inputs = Vec::new();
+                if n.text == "format" {
+                    let widths = args
+                        .iter()
+                        .skip(1)
+                        .map(|a| match self.checked.type_at(a.span) {
+                            Some(Ty::Narrow(ast::Dtype::F16)) => 'h',
+                            Some(Ty::Narrow(ast::Dtype::BF16)) => 'b',
+                            _ => '-',
+                        })
+                        .collect();
+                    inputs.push(self.made(span, IrTy::String, H::Text(widths)));
+                }
+                for a in args {
+                    inputs.push(self.expr(a, scope)?);
+                }
+                self.js_import(n.span, &n.text, inputs, &ty)?
+            }
             // `Map.new()`, `Char.from_int(n)`, `Array.filled(n, x)`: the
             // prelude's `{kind}_{name}` (ADR 0288).
             A::Call(n, args)
@@ -2634,6 +3534,38 @@ impl<'a> Builder<'a, '_> {
                     Box::new(self.expr(&args[1], scope)?),
                 )
             }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && n.text == "Int@from"
+                    && args.len() == 1
+                    && matches!(self.checked.type_at(args[0].span), Some(Ty::Fixed(_))) =>
+            {
+                return self.expr(&args[0], scope);
+            }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && n.text.ends_with("@default")
+                    && args.is_empty()
+                    && matches!(ty, IrTy::Param(_)) =>
+            {
+                self.hook_call(ty.clone(), "default", vec![])
+            }
+            A::Struct(n, fields)
+                if self.extensions.javascript && self.checked.enum_map_slots(n.span).is_some() =>
+            {
+                let inputs = fields
+                    .iter()
+                    .map(|(_, a)| self.expr(a, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                self.js_import(n.span, "EnumMap", inputs, &ty)?
+            }
+            A::Field(x, n)
+                if self.extensions.javascript
+                    && matches!(self.checked.type_at(x.span), Some(Ty::Soa(_))) =>
+            {
+                let inputs = vec![self.expr(x, scope)?];
+                self.js_import(n.span, &format!("column.{}", n.text), inputs, &ty)?
+            }
             A::Call(n, args) if let Some(op) = self.operation_id(n.span) => H::Perform(
                 op,
                 args.iter()
@@ -2644,6 +3576,20 @@ impl<'a> Builder<'a, '_> {
                 let d = self
                     .checked
                     .definition(n.span)
+                    .or_else(|| {
+                        if self.extensions.javascript && n.text.ends_with("@try_from") {
+                            self.checked
+                                .program
+                                .functions
+                                .iter()
+                                .find(|f| {
+                                    f.name.text == n.text && self.checked.is_invariant_ctor(f)
+                                })
+                                .map(|f| f.name.span)
+                        } else {
+                            None
+                        }
+                    })
                     .ok_or(unsupported(span, "builtin call"))?;
                 // The prelude reaches intrinsics through declarations named
                 // `intrinsic_<group>_<name>` (ADR 0288).
@@ -2667,49 +3613,7 @@ impl<'a> Builder<'a, '_> {
                     let kind = self.call(target, args, scope)?;
                     return Ok(Expr::new(span, checked_ty?, kind));
                 };
-                let callee = &self.headers[id.0];
-                if let Some(e) = &callee.error {
-                    return Err(e.clone());
-                }
-                if args.len() != callee.params.len() {
-                    return Err(unsupported(span, "call arity"));
-                }
-                let arity = callee.type_params.len();
-                let types = if !n.type_args.is_empty() {
-                    if n.type_args.len() != arity {
-                        return Err(unsupported(span, "type arguments"));
-                    }
-                    let scope = self.scope();
-                    n.type_args
-                        .iter()
-                        .map(|a| scope.ast_ty(Some(a), span))
-                        .collect::<Result<Vec<_>>>()?
-                } else if arity == 0 {
-                    vec![]
-                } else {
-                    // Infer from the checked result type, then the arguments:
-                    // `let s: dyn Score = id(true)` instantiates T = dyn Score
-                    // and coerces the argument.
-                    let mut found = vec![None; arity];
-                    unify(&callee.result, &ty, &mut found);
-                    for (p, a) in callee.params.iter().zip(args) {
-                        if let Some(t) = self.checked.type_at(a.span) {
-                            unify(p, &self.ty(t, a.span)?, &mut found);
-                        }
-                    }
-                    found
-                        .into_iter()
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or(unsupported(span, "uninferred type argument"))?
-                };
-                let params: Vec<IrTy> = callee.params.iter().map(|p| subst(p, &types)).collect();
-                let effects = callee.effects.clone();
-                H::Call {
-                    target: hir::Dispatch::Direct(id),
-                    args: self.args(args, &params, scope)?,
-                    types,
-                    effects,
-                }
+                self.direct_call(id, n, args, &ty, span, scope)?
             }
             A::Method(receiver, name, args) => self.method(span, receiver, name, args, scope)?,
             // `Quantity[F64, U](x)`: the parser has scaled `x` to SI units.
@@ -2724,6 +3628,16 @@ impl<'a> Builder<'a, '_> {
                     return Ok(x);
                 }
                 H::Record(vec![(FieldId(0), x)])
+            }
+            A::Update(_, fields, base) if self.extensions.javascript => {
+                let mut values = Vec::new();
+                let mut names = Vec::new();
+                for (field, x) in fields {
+                    values.push(self.expr(x, scope)?);
+                    names.push(field.text.as_str());
+                }
+                values.push(self.expr(base, scope)?);
+                self.js_import(span, &format!("update.{}", names.join(".")), values, &ty)?
             }
             A::Struct(n, fields) => {
                 // A struct-like variant carries one hidden struct (ADR 0120).
@@ -2982,17 +3896,28 @@ impl<'a> Builder<'a, '_> {
         span: Span,
         source: Expr,
     ) -> Result<H> {
-        let at = items.span;
+        // A lazy stage runs at the for statement, not the source expression.
+        let at = if self.extensions.javascript {
+            span
+        } else {
+            items.span
+        };
         let iter = source.ty.clone();
         let element = match &iter {
             IrTy::Adt(_, args) if args.len() == 1 => args[0].clone(),
             _ => return Err(unsupported(at, "for iterable")),
         };
-        let pull = self
-            .prelude
-            .get("iter_pull")
-            .copied()
-            .ok_or(unsupported(at, "for iterable"))?;
+        let pull = if self.extensions.javascript && self.js_cursors() {
+            None
+        } else {
+            self.prelude.get("iter_pull").copied()
+        };
+        let source = if pull.is_none() && self.extensions.javascript {
+            let open = self.js_import(at, "cursor.open", vec![source], &iter)?;
+            self.made(at, iter.clone(), open)
+        } else {
+            source
+        };
         let (pair, option) = {
             let mut adts = self.adts.borrow_mut();
             let tuple = adts.tuple(2);
@@ -3021,7 +3946,22 @@ impl<'a> Builder<'a, '_> {
         let inner = self.child_scope(some_scope, span);
         let (id, body) = self.loop_body(label, body, inner)?;
         let read = |this: &Self, id: LocalId| this.made(at, iter.clone(), H::Read(id));
-        let call = self.prelude_typed(at, pull, vec![read(self, cur)], &option, outer)?;
+        let call = if let Some(pull) = pull {
+            self.prelude_typed(at, pull, vec![read(self, cur)], &option, outer)?
+        } else if self.extensions.javascript {
+            self.js_import(at, "cursor.pull", vec![read(self, cur)], &option)?
+        } else {
+            return Err(unsupported(at, "for iterable"));
+        };
+        let cleanup = if pull.is_none() {
+            let drop = self.js_import(at, "cursor.drop", vec![read(self, cur)], &IrTy::Unit)?;
+            Some(hir::Statement {
+                span: at,
+                kind: hir::StatementKind::Defer(Expr::new(at, IrTy::Unit, drop)),
+            })
+        } else {
+            None
+        };
         let call = self.made(at, option.clone(), call);
         let (some, _) = self
             .variant(&option, "Some")
@@ -3100,12 +4040,14 @@ impl<'a> Builder<'a, '_> {
             ty: iter,
             kind: hir::PatternKind::Bind(cur),
         };
+        let mut statements = vec![hir::Statement {
+            span: at,
+            kind: hir::StatementKind::Let(pattern_cur, source),
+        }];
+        statements.extend(cleanup);
         Ok(H::Block(
             outer,
-            vec![hir::Statement {
-                span: at,
-                kind: hir::StatementKind::Let(pattern_cur, source),
-            }],
+            statements,
             Box::new(Expr::new(span, IrTy::Unit, looped)),
         ))
     }
@@ -3189,6 +4131,21 @@ impl<'a> Builder<'a, '_> {
         let mut index: Vec<Idx> = vec![];
         let mut statements = vec![];
         for p in places {
+            if self.extensions.javascript
+                && let ast::Place::Field(field) = p
+            {
+                let fields = self
+                    .record_fields(tys.last().unwrap())
+                    .ok_or(unsupported(field.span, "record place"))?;
+                let (id, (_, ty)) = fields
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, (name, _))| name == &field.text)
+                    .ok_or(unsupported(field.span, "field place"))?;
+                index.push((field.span, Step::Field(FieldId(id))));
+                tys.push(ty);
+                continue;
+            }
             let ast::Place::Index(i) = p else {
                 return Err(unsupported(name.span, "field assignment"));
             };
@@ -3227,7 +4184,7 @@ impl<'a> Builder<'a, '_> {
                     Err(tmp)
                 }
             };
-            index.push((i.span, source));
+            index.push((i.span, Step::Index(source)));
             tys.push(element);
             let check = self.place(target, name.span, &tys, &index, index.len());
             statements.push(Statement {
@@ -3246,7 +4203,17 @@ impl<'a> Builder<'a, '_> {
                 let operator = &op[..op.len() - 1];
                 // The target has the type of the result. No type is
                 // recorded for the operator, which `binary` would read.
-                let kind = if self.is_quantity(&tys[n]) {
+                let kind = if self.extensions.javascript
+                    && let Some(Ty::Fixed(w)) = self.checked.type_at(value.span)
+                {
+                    // Compound operands have equal widths, erased to Int in Core.
+                    self.js_import(
+                        name.span,
+                        &format!("fixed.{}.{operator}", w.suffix()),
+                        vec![old, rhs],
+                        &tys[n],
+                    )?
+                } else if self.is_quantity(&tys[n]) {
                     let (old, rhs) = (self.magnitude(old), self.magnitude(rhs));
                     let h = self.binary(operator, old, rhs, name.span)?;
                     self.as_quantity(&tys[n], name.span, h)
@@ -3279,12 +4246,22 @@ impl<'a> Builder<'a, '_> {
         };
         for k in (0..n).rev() {
             let container = self.place(target, name.span, &tys, &index, k);
-            let at = self.index_expr(index[k]);
-            new = self.made(
-                index[k].0,
-                tys[k].clone(),
-                H::Seq(seq::SeqOp::Update, vec![container, at, new]),
-            );
+            let kind = match index[k].1 {
+                Step::Field(id) => {
+                    let fields = self.record_fields(&tys[k]).unwrap();
+                    self.js_import(
+                        index[k].0,
+                        &format!("update.{}", fields[id.0].0),
+                        vec![new, container],
+                        &tys[k],
+                    )?
+                }
+                Step::Index(source) => {
+                    let at = self.index_expr(index[k].0, source);
+                    H::Seq(seq::SeqOp::Update, vec![container, at, new])
+                }
+            };
+            new = self.made(index[k].0, tys[k].clone(), kind);
         }
         if !self.frame.locals.get(target).is_some_and(|l| l.local) {
             let entry = self.origins.entry(target).or_default();
@@ -4095,6 +5072,7 @@ impl<'a> Builder<'a, '_> {
                 let adts = self.adts.borrow();
                 let name = adts.adts[id.0].item.name.as_str();
                 match name {
+                    "$Iterator" => "iter",
                     "Option" => "option",
                     "Result" => "result",
                     _ => match name.strip_prefix(&prelude::name("")) {
@@ -4210,6 +5188,13 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
+    // A generator returns a restartable JS cursor, not a WgIter record.
+    // Either representation can cross a user function boundary. The JS
+    // cursor adapter traverses both and closes suspended frames on break.
+    fn js_cursors(&self) -> bool {
+        self.prelude.is_empty() || self.checked.program.functions.iter().any(|f| f.generator)
+    }
+
     fn is_complex(&self, t: &IrTy) -> bool {
         matches!(t,IrTy::Adt(id,_) if self.adts.borrow().adts[id.0].item.name=="@Complex")
     }
@@ -4270,6 +5255,11 @@ impl<'a> Builder<'a, '_> {
             let ty = IrTy::Adt(ty, vec![IrTy::Int]);
             return self.prelude_typed(span, id, vec![a, b], &ty, ScopeId(0));
         }
+        if self.extensions.javascript && matches!(op,"+"|"-"|"*"|"/")
+            && [&a.ty,&b.ty].iter().any(|t| matches!(t,IrTy::Adt(id,_) if self.adts.borrow().adts[id.0].item.name=="@ComplexQuantity")) {
+            let ty = self.ty(self.checked.type_at(span).ok_or(unsupported(span,"complex type"))?,span)?;
+            return self.js_import(span,&format!("complex_quantity.{op}"),vec![a,b],&ty);
+        }
         if self.is_complex(&a.ty)
             && self.is_complex(&b.ty)
             && let Some(method) = match op {
@@ -4303,6 +5293,14 @@ impl<'a> Builder<'a, '_> {
                 "&" => return Ok(H::Intrinsic(N::IntBitAnd, vec![a, b])),
                 "|" => return Ok(H::Intrinsic(N::IntBitOr, vec![a, b])),
                 "^" => return Ok(H::Intrinsic(N::IntBitXor, vec![a, b])),
+                "<<" | ">>" if self.extensions.javascript => {
+                    return self.js_import(
+                        span,
+                        &format!("fixed.i64.{op}"),
+                        vec![a, b],
+                        &IrTy::Int,
+                    );
+                }
                 "<<" | ">>" => {
                     let name = if op == "<<" {
                         "int_shl_checked"
@@ -4332,6 +5330,19 @@ impl<'a> Builder<'a, '_> {
                 return Ok(H::Intrinsic(i, vec![a, b]));
             }
         }
+        if self.extensions.javascript
+            && matches!(op, "==" | "!=")
+            && a.ty == b.ty
+            && super::intrinsic::opaque(&self.adts.borrow().adts, &a.ty)
+            && !super::intrinsic::opaque_for(&self.adts.borrow().adts, &a.ty, false)
+        {
+            return self.js_import(
+                span,
+                if op == "==" { "eq" } else { "ne" },
+                vec![a, b],
+                &IrTy::Bool,
+            );
+        }
         let scalar = matches!(a.ty, IrTy::F32 | IrTy::F64 | IrTy::Char);
         if let Some(c) = core::Compare::of(op)
             && a.ty == b.ty
@@ -4341,6 +5352,13 @@ impl<'a> Builder<'a, '_> {
         {
             if scalar {
                 return Ok(H::Binary(B::Compare(c), Box::new(a), Box::new(b)));
+            }
+            // Tuple relations are partial on NaN. Reserve ValueCmp for total order.
+            if self.extensions.javascript
+                && c.ordering()
+                && matches!(&a.ty, IrTy::Adt(id, _) if self.adts.borrow().adts[id.0].item.name == ast::TUPLE)
+            {
+                return self.js_import(span, &format!("tuple.{op}"), vec![a, b], &IrTy::Bool);
             }
             let (i, rhs) = if c.ordering() {
                 (N::ValueCmp, core::Compare::of(op).unwrap())
@@ -4617,7 +5635,7 @@ impl<'a> Builder<'a, '_> {
         })
     }
 
-    fn index_expr(&self, (span, source): Idx) -> Expr {
+    fn index_expr(&self, span: Span, source: std::result::Result<i64, LocalId>) -> Expr {
         let kind = match source {
             Ok(n) => H::Literal(Literal::Int(n)),
             Err(id) => H::Read(id),
@@ -4636,12 +5654,14 @@ impl<'a> Builder<'a, '_> {
     ) -> Expr {
         let mut e = self.made(name, tys[0].clone(), H::Read(target));
         for k in 0..depth {
-            let at = self.index_expr(index[k]);
-            e = self.made(
-                index[k].0,
-                tys[k + 1].clone(),
-                H::Seq(seq::SeqOp::Index, vec![e, at]),
-            );
+            let kind = match index[k].1 {
+                Step::Field(id) => H::Field(Box::new(e), id),
+                Step::Index(source) => H::Seq(
+                    seq::SeqOp::Index,
+                    vec![e, self.index_expr(index[k].0, source)],
+                ),
+            };
+            e = self.made(index[k].0, tys[k + 1].clone(), kind);
         }
         e
     }

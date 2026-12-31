@@ -14,6 +14,10 @@ macro_rules! intrinsics {
         #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub enum Intrinsic {
             $($variant,)*
+            /// A checked JS adapter import. Local to the emitter, never part
+            /// of the portable Core wire format or the name lookup table.
+            #[serde(skip)]
+            Js(super::EffectOpId),
         }
 
         impl Intrinsic {
@@ -24,12 +28,14 @@ macro_rules! intrinsics {
             pub fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)*
+                    Self::Js(_) => "$js",
                 }
             }
 
             /// Operand kinds and result kind.
             fn kinds(self) -> (&'static [Kind], Kind) {
                 match self {
+                    Self::Js(_) => (&[],Kind::Unit),
                     $(Self::$variant => (&[$(Kind::$p),*], Kind::$r),)*
                 }
             }
@@ -37,6 +43,7 @@ macro_rules! intrinsics {
             /// Whether the operation allocates (`resource`).
             pub fn allocates(self) -> bool {
                 match self {
+                    Self::Js(_) => true,
                     $(Self::$variant => false $(|| stringify!($b) == "alloc")?,)*
                 }
             }
@@ -45,6 +52,7 @@ macro_rules! intrinsics {
             /// (`Effectful`: ordered and never deleted, even when unused).
             pub fn records(self) -> bool {
                 match self {
+                    Self::Js(_) => true,
                     $(Self::$variant => false $(|| stringify!($b) == "record")?,)*
                 }
             }
@@ -358,22 +366,28 @@ impl Intrinsic {
 /// itself at other arguments, such as `Nest[Array[T]]`, are already being
 /// checked, so only the arguments are new. Its instances have no end.
 pub fn opaque(adts: &[super::Adt], t: &IrTy) -> bool {
+    opaque_for(adts, t, true)
+}
+
+// On JS a Never field can only occur in an unselected variant.
+pub(super) fn opaque_for(adts: &[super::Adt], t: &IrTy, never: bool) -> bool {
     fn go(
         adts: &[super::Adt],
         t: &IrTy,
         seen: &mut Vec<IrTy>,
         path: &mut Vec<super::AdtId>,
+        never: bool,
     ) -> bool {
         match t {
             IrTy::Function(..) | IrTy::Environment(_) | IrTy::Dyn(..) | IrTy::Param(_) => true,
-            IrTy::Never => true,
-            IrTy::Array(e) | IrTy::Slice(e) => go(adts, e, seen, path),
+            IrTy::Never => never,
+            IrTy::Array(e) | IrTy::Slice(e) => go(adts, e, seen, path, never),
             IrTy::Adt(id, args) => {
                 if seen.contains(t) {
                     return false;
                 }
                 if path.contains(id) {
-                    return args.iter().any(|t| go(adts, t, seen, path));
+                    return args.iter().any(|t| go(adts, t, seen, path, never));
                 }
                 seen.push(t.clone());
                 let Some(adt) = adts.get(id.0) else {
@@ -386,14 +400,14 @@ pub fn opaque(adts: &[super::Adt], t: &IrTy) -> bool {
                 path.push(*id);
                 let found = fields
                     .into_iter()
-                    .any(|f| go(adts, &super::subst(&f.ty, args), seen, path));
+                    .any(|f| go(adts, &super::subst(&f.ty, args), seen, path, never));
                 path.pop();
                 found
             }
             _ => false,
         }
     }
-    go(adts, t, &mut vec![], &mut vec![])
+    go(adts, t, &mut vec![], &mut vec![], never)
 }
 
 impl Intrinsic {

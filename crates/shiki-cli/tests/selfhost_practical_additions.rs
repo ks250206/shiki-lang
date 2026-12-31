@@ -1830,6 +1830,68 @@ once
     );
 }
 
+// The fixed field and the parameter coincide only at the outermost level.
+// The bundled Wasm runner supports these types even though WasmGC cannot
+// materialize the unbounded sequence of tuple instantiations.
+fn check_nested_order(source: &str, expected: &str) {
+    let cli = Cli::new();
+    cli.source(source);
+    let mut targets = vec!["interpreter", "native", "js"];
+    let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/wasm32-wasip1/release/shiki.wasm");
+    if (cfg!(shiki_providers) || runner.is_file())
+        && Command::new("wasmtime").arg("--version").output().is_ok()
+    {
+        targets.push("wasm");
+    } else {
+        assert!(
+            std::env::var_os("SHIKI_REQUIRE_WASI").is_none(),
+            "missing Wasm runner or Wasmtime"
+        );
+    }
+    for target in targets {
+        let out = cli.finish(&["run", "main.shiki", "--target", target]);
+        assert_eq!(text(out), expected, "{target}: {source}");
+    }
+}
+
+#[test]
+fn nested_order_preserves_fixed_key() {
+    check_nested_order(
+        r#"@derive(Eq)
+struct Key { n: Int }
+impl Ord for Key { fn cmp(self: Key, other: Key) -> Int { other.n.cmp(self.n) } }
+@derive(Eq, Ord)
+enum Nest[T] { End, More(Key, T, Nest[(T, T)]) }
+fn main() effects { Console } {
+  let a = Key { n: 1 }
+  let b = Key { n: 2 }
+  let x: Nest[Key] = More(a, a, More(a, (a, b), End))
+  let y: Nest[Key] = More(a, a, More(b, (a, b), End))
+  println(x.cmp(y))
+  println(y.cmp(x))
+}
+"#,
+        "1\n-1\n",
+    );
+}
+
+#[test]
+fn nested_order_preserves_fixed_int() {
+    check_nested_order(
+        r#"@derive(Eq, Ord)
+enum Perfect[T] { Zero(T), Succ(Int, Perfect[(T, T)]) }
+fn main() effects { Console } {
+  let x: Perfect[Int] = Succ(0, Succ(1, Zero(((1, 2), (3, 4)))))
+  let y: Perfect[Int] = Succ(0, Succ(2, Zero(((1, 2), (3, 4)))))
+  println(x.cmp(y))
+  println(y.cmp(x))
+}
+"#,
+        "-1\n1\n",
+    );
+}
+
 /// The instances of a polymorphically recursive type have no end, so nothing
 /// may visit them all to choose an order. The Wasm targets have a type for
 /// each instance and reject these programs at once.
@@ -2880,9 +2942,8 @@ for (const name of ["concat", "flatMap", "flat"]) {
 process.on("exit", () => { if (Object.keys(made).length) writeSync(2, JSON.stringify(made)); });
 "#;
     let module = cli.dir.path().join("out.mjs");
-    // `auto` compiles this program through Core. Others take the older
-    // generator, which reads the spread as a chain of `concat` calls.
-    for pipeline in ["auto", "legacy"] {
+    // Both routes must fuse the spread into a single allocation.
+    for pipeline in ["auto", "core"] {
         text(cli.run(&[
             "build",
             "main.shiki",
@@ -2911,7 +2972,7 @@ process.on("exit", () => { if (Object.keys(made).length) writeSync(2, JSON.strin
             made, r#"{"Array2052":1,"Float64Array2049":1,"Array2049":1}"#,
             "{pipeline}"
         );
-        // The older generator copies a chain with the runtime's `method`.
+        // No chain of calls to the runtime concat method.
         assert!(!program.contains(r#""concat", ["#), "{pipeline}");
     }
 }

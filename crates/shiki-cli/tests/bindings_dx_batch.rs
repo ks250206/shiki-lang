@@ -46,7 +46,9 @@ impl Case {
             .env("SHIKI_CACHE_DIR", self.dir.path().join("cache"))
             .env_remove("SHIKI_FRONTEND")
             .env_remove("SHIKI_STAGE2_BIN");
-        if self.stage0 {
+        // JS has one frontend since ADR 0464. Keep the seed pass for
+        // every other target, including both capacity trap cases.
+        if self.stage0 && !args.windows(2).any(|a| a == ["--target", "js"]) {
             cmd.env("SHIKI_FRONTEND", "stage0");
         } else if let Some(Some(bin)) = stage2() {
             cmd.env("SHIKI_STAGE2_BIN", bin);

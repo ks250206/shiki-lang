@@ -532,16 +532,22 @@ fn json_decode_parity(
 /// The readers trust their offsets, so a program that could call them could
 /// cut a character in half. Only generated decoders may.
 fn json_reader_is_private(dir: &Path, stage: Option<&Path>) {
-    // Whatever is public takes whole strings and values, never a position.
+    // Generated Wasm writers name the standard byte buffer through the
+    // provider. Public functions take whole strings and values, never a position.
     let provider = include_str!("../src/providers/serde.shiki");
     for line in provider.lines().filter(|l| l.starts_with("pub ")) {
         assert!(
-            line.starts_with("pub fn native_") || line.starts_with("pub fn v_"),
+            line.starts_with("pub fn native_")
+                || line.starts_with("pub fn v_")
+                || line == "pub type JsonBuffer = octets.ByteBuf",
             "public in std.serde: {line}"
         );
         assert!(!line.contains("JsonCursor"), "{line}");
     }
     for (n, call) in [
+        "serde.j_entry(\"é\", 0, 1)",
+        "serde.j_buffer()",
+        "serde.j_append_quote(\"\", \"x\")",
         "serde.js_text(\"é\", 1)",
         "serde.js_key(\"\", 0, \"\", 1, 0, 0)",
         "serde.js_want(\"a\", 33554432, \"\", 1)",
@@ -656,7 +662,7 @@ fn main() effects { Console } {
   let source = "enum Shape[T] { @serde(rename = \"left_\") A(T), @serde(rename = \"right\") B }\n@serde(unit = \"string\") enum Mixed { @serde(rename = \"unit_\") C, @serde(rename = \"plain\") D, @serde(rename = \"load_\") E(Int), @serde(rename = \"more\") F(Int) }\nstruct Row { @serde(rename = \"first_\") a: Int, @serde(rename = \"last\") b: Int }\nfn main() {\n  let a: Result[Array[Shape[Int]], String] = Json.decode(\"[]\")\n  let b: Result[Array[Shape[String]], String] = Json.decode(\"[]\")\n  let c: Result[Array[Mixed], String] = Json.decode(\"[]\")\n  let d: Result[Array[Row], String] = Json.decode(\"[]\")\n}\n"
   match check.check_package([("@", source)]) {
     Ok(c) => {
-      let made = native_formats.specialize(c, [("@", source)], []).0[0].1
+      let made = native_formats.specialize(c, [("@", source)], [], false).0[0].1
       for names in ["left_right", "unit_plain", "load_more", "first_last"] {
         println(names + " " + (made.split(names).len() - 1).to_string())
       }
@@ -2121,4 +2127,52 @@ fn main() effects { Console } {
 }
 "#,
     );
+}
+
+#[test]
+fn json_writer_reuses_the_prefix_and_releases_it_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let stage = resolve_stage2(dir.path());
+    let exe = verify_source_parity(
+        dir.path(),
+        stage.as_deref(),
+        "json_writer_allocs",
+        r#"
+struct Item { name: String, flags: (Int, Bool), score: F64 }
+fn main() effects { Console } {
+  let mut rows: Array[Item] = []
+  for i in 0..<2048 {
+    rows = rows.push(Item { name: "東京🙂", flags: (i, true), score: 1.25 })
+  }
+  println(Json.encode_declared(rows).unwrap().byte_len())
+  println(Json.encode(rows.push(Item { name: "bad", flags: (0, false), score: 1.0 / 0.0 })))
+}
+"#,
+    );
+    let run = success(
+        Command::new(exe)
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap(),
+    );
+    let counts = String::from_utf8(run.stderr).unwrap();
+    let count = |name: &str| -> usize {
+        counts
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(name))
+            .unwrap_or_else(|| panic!("missing {name} in {counts}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(count("alloc_count="), count("free_count="));
+    assert_eq!(
+        count("alloc_count=") + count("retain_count="),
+        count("release_count=")
+    );
+    // Allow six allocations per input row, including both passes, plus
+    // fixed setup. Building arrays and joining at every level breaks this.
+    assert!(count("alloc_count=") < 6 * 2048 + 128, "{counts}");
+    // One complete document and another that fails on its last value.
+    // Copying the growing prefix on every record would exceed 200 MiB.
+    assert!(count("copy_bytes=") < 8 * 1024 * 1024, "{counts}");
 }

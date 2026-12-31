@@ -2148,6 +2148,7 @@ fn awaits(nodes: Array[Node], kind: String) -> Bool {
 fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bool, initial: Array[Node]) -> Parsed {
   let mut i = from
   let mut nodes = initial
+  let mut comparisons: Array[String] = []
   while i < b {
     if p.w[i] == "\n" && nl(p, i) < b && p.w[nl(p, i)] == "." { i = nl(p, i) }
     let op = if i == a && p.w[i] == ".=" {
@@ -2241,10 +2242,10 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
       // `Parser::parse_pipe`: a callee path with optional type arguments
       // and arguments, so `x |> m!(2)` leaves the `!` to the caller.
       let mut limit = b
-      if op == "|>" && head < b && ident(p, head) {
+      if op == "|>" && head < b && ident(p, head) && p.w[head] != "fn" {
         limit = head + 1
         while limit + 1 < b && p.w[limit] == "." && ident(p, limit + 1) { limit += 2 }
-        if limit < b && p.w[limit] == "[" && p.close[limit] > limit && p.close[limit] + 1 < b && p.w[p.close[limit] + 1] == "(" { limit = p.close[limit] + 1 }
+        if limit < b && p.w[limit] == "[" && p.close[limit] > limit && p.close[limit] < b { limit = p.close[limit] + 1 }
         if limit < b && p.w[limit] == "(" && p.close[limit] > limit && p.close[limit] < b { limit = p.close[limit] + 1 }
       }
       let rhs = pratt(p, head, limit, right, depth + 1, records)
@@ -2261,7 +2262,18 @@ fn suffix(p: Input, a: Int, from: Int, b: Int, min: Int, depth: Int, records: Bo
         i = upper.pos
       }
     }
-    if p.concrete && (prec == 6 || prec == 7) && i < b && power(p.w[i]) == prec && !["is", "in"].contains(p.w[i]) { continue }
+    // Keep one node per chain. Only adjacent operators at the same
+    // precedence share an operand. Parentheses start a separate parse.
+    if (prec == 6 || prec == 7) && !["is", "in"].contains(op) {
+      if i < b && power(p.w[i]) == prec && !["is", "in"].contains(p.w[i]) {
+        if !p.concrete { comparisons = comparisons.push(op) }
+        continue
+      }
+      if !comparisons.is_empty() {
+        tag = "Compare " + comparisons.push(op).join(" ")
+        comparisons = []
+      }
+    }
     nodes = nodes.push(tagged(p, "Expression", a, i, tag))
   }
   Parsed { nodes, pos: i }
@@ -2303,6 +2315,19 @@ fn places(p: Input, nodes: Array[Node], a: Int) -> Bool {
     i = end + 1
   }
   count > 1
+}
+
+// An assignment to a variable named use can itself contain `x<-1`.
+fn use_arrow(p: Input, start: Int, b: Int) -> Option[Int] {
+  let mut i = start + 1
+  while i < b {
+    if p.w[i] == "\n" || p.w[i] == ";" || assignment(p.w[i]) { break }
+    if i + 1 < b && p.w[i] == "<" && p.w[i + 1] == "-" && p.ts[i].end == p.ts[i + 1].start {
+      return Some(i)
+    }
+    i = p.close[i] + 1
+  }
+  None
 }
 
 struct Region { pos: Int, nodes: Array[Node], errors: Array[Diagnostic] }
@@ -2352,8 +2377,7 @@ fn block(outer: Input, a: Int, b: Int, depth: Int) -> Region {
       if d.message == "syntax nesting limit exceeded" && d.start >= p.ts[i].start && d.start < p.ts[p.close[i]].start { issue = Some(d) }
     }
     if p.w[i] == "use" {
-      let arrow = until(p, i + 1, b, ["<", "\n", ";"])
-      if arrow + 2 < b && p.w[arrow] == "<" && p.w[arrow + 1] == "-" {
+      if let Some(arrow) = use_arrow(p, i, b) {
         let (head, scope) = closure_params(p, i + 1, arrow, depth)
         if p.concrete || has_failure(head.nodes) { nodes = nodes.concat(head.nodes) }
         let call = expr(p, arrow + 2, b, 1, depth + 1)
@@ -5509,6 +5533,57 @@ fn assign_all(previous: Array[Expr], extent: Span, left: Int, right: Int, staged
   Ok(arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Block), children: steps }))
 }
 
+// As in Stage 0, keep simple comparisons flat for contracts and constants.
+// Each effectful middle operand is bound inside the preceding &&, so later
+// operands run only if every earlier comparison succeeded.
+fn comparison_chain(previous: Array[Expr], extent: Span, ids: Array[Int], ops: Array[String]) -> Array[Expr] {
+  let mut arena = previous
+  let mut left = ids[0]
+  let mut steps: Array[(Array[Int], Int)] = []
+  for i in 0..<ops.len() - 1 {
+    let mid = ids[i + 1]
+    let e = arena[mid]
+    let at = point(e.span.start)
+    let mut prefix: Array[Int] = []
+    let mut first = mid
+    let mut second = mid
+    match e.kind {
+      Syntax.Expr(ExprKind.Var(v)) => {
+        first = arena.len()
+        arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Var(Name { span: at, ..v })), children: [] })
+      },
+      Syntax.Expr(ExprKind.Lit(_)) => (),
+      _ => {
+        // Evaluate a nontrivial left operand before binding the right one.
+        if !match arena[left].kind { Syntax.Expr(ExprKind.Var(_)) | Syntax.Expr(ExprKind.Lit(_)) => true, _ => false } {
+          let lhs = Name { text: "@cmpl" + i.to_string(), span: point(arena[left].span.end) }
+          prefix = prefix.push(arena.len())
+          arena = arena.push(Expr { span: lhs.span, kind: Syntax.Stmt(Statement.Let(lhs, false, false)), children: [left] })
+          left = arena.len()
+          arena = arena.push(Expr { span: lhs.span, kind: Syntax.Expr(ExprKind.Var(lhs)), children: [] })
+        }
+        let key = Name { text: "@cmp" + i.to_string(), span: point(e.span.end) }
+        prefix = prefix.push(arena.len())
+        arena = arena.push(Expr { span: key.span, kind: Syntax.Stmt(Statement.Let(key, false, false)), children: [mid] })
+        first = arena.len()
+        arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Var(Name { span: at, ..key })), children: [] })
+        second = arena.len()
+        arena = arena.push(Expr { span: key.span, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
+      },
+    }
+    let span = Span { start: arena[left].span.start, end: e.span.end }
+    steps = steps.push((prefix, arena.len()))
+    arena = arena.push(Expr { span, kind: Syntax.Expr(ExprKind.Binary(ops[i])), children: [left, first] })
+    left = second
+  }
+  arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Binary(ops.last().unwrap())), children: [left, ids.last().unwrap()] })
+  for (prefix, cmp) in steps.iter().rev() {
+    arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Binary("&&")), children: [cmp, arena.len() - 1] })
+    if !prefix.is_empty() { arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Block), children: prefix.push(arena.len() - 1) }) }
+  }
+  arena
+}
+
 fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Result[Array[Expr], Diagnostic] {
   let mut arena = previous
   let mut roots: Array[Int] = []
@@ -5531,6 +5606,11 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
     let mut first = roots.len()
     while first > 0 && arena[roots[first - 1]].span.start >= n.start { first -= 1 }
     let mut children = roots[first..<roots.len()]
+    if n.tag.starts_with("Compare ") {
+      arena = comparison_chain(arena, Span { start: n.start, end: n.span_end }, children, n.tag[8..<n.tag.len()].split(" "))
+      roots = roots[0..<first].push(arena.len() - 1)
+      continue
+    }
     if (n.tag == "IfChain" || n.tag == "WhileChain") && children.len() >= 3 {
       arena = chain_expr(p, a, n, measure_last(p, arena, children), arena)
       roots = roots[0..<first].push(arena.len() - 1)
@@ -5648,47 +5728,13 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         arena = arena.push(Expr { span: extent, kind: Syntax.Expr(ExprKind.Block), children: binds.push(tail) })
       }
     }
-    if ["Binary <", "Binary <=", "Binary >", "Binary >="].contains(n.tag) && children.len() == 2 {
-      let left = arena[children[0]]
-      if match left.kind { Syntax.Expr(ExprKind.Binary(op)) => power(op) == 7, _ => false } && left.children.len() == 2 && p.w[a] != "(" {
-        let mid = left.children[1]
-        let e = arena[mid]
-        let extent = Span { start: n.start, end: n.span_end }
-        let at = Span { start: e.span.start, end: e.span.start }
-        let end = Span { start: e.span.end, end: e.span.end }
-        let key = Name { text: "@cmp0", span: end }
-        let mut prefix: Array[Int] = []
-        let mut second = mid
-        let mut first_use = mid
-        match e.kind {
-          Syntax.Expr(ExprKind.Var(v)) => {
-            first_use = arena.len()
-            arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Var(Name { span: at, ..v })), children: [] })
-          },
-          Syntax.Expr(ExprKind.Lit(_)) => (),
-          _ => {
-            prefix = [arena.len()]
-            arena = arena.push(Expr { span: end, kind: Syntax.Stmt(Statement.Let(key, false, false)), children: [mid] })
-            first_use = arena.len()
-            arena = arena.push(Expr { span: at, kind: Syntax.Expr(ExprKind.Var(Name { span: at, ..key })), children: [] })
-            second = arena.len()
-            arena = arena.push(Expr { span: end, kind: Syntax.Expr(ExprKind.Var(key)), children: [] })
-          },
-        }
-        arena = arena.push(Expr { children: [left.children[0], first_use], ..left })
-        arena = arena.push(Expr { span: extent, kind, children: [second, children[1]] })
-        children = [arena.len() - 2, arena.len() - 1]
-        kind = Syntax.Expr(ExprKind.Binary("&&"))
-        if !prefix.is_empty() {
-          arena = arena.push(Expr { span: extent, kind, children })
-          children = prefix.push(arena.len() - 1)
-          kind = Syntax.Expr(ExprKind.Block)
-        }
-      }
-    }
     if n.tag == "Binary |>" && children.len() == 2 {
       let rhs = arena[children[1]]
       match rhs.kind {
+        Syntax.Expr(ExprKind.Index) | Syntax.Expr(ExprKind.Closure(_, _, _, _, _, _)) | Syntax.Expr(ExprKind.Field(_)) => {
+          kind = Syntax.Expr(ExprKind.Apply)
+          children = [children[1], children[0]]
+        },
         Syntax.Expr(ExprKind.Var(n)) => {
           kind = Syntax.Expr(ExprKind.Call(n))
           children = [children[0]]
@@ -6037,12 +6083,13 @@ fn lower(l: Lexed, p: Input, input: Array[Node], previous: Array[Expr]) -> Resul
         j -= 1
         let item = arena[children[j]]
         let start = index(p, item.span.start)
-        if p.w[start] == "use" && item.children.len() == 1 && p.w[until(p, start + 1, b, ["<", "\n", ";"])] == "<" {
+        let arrow = if p.w[start] == "use" && item.children.len() == 1 && item.kind == Syntax.Stmt(Statement.Discard) { use_arrow(p, start, b) } else { None }
+        if let Some(arrow) = arrow {
           let rest = Span { start: item.span.end, end: n.span_end }
           let extent = Span { start: item.span.start, end: n.span_end }
           arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: children[j + 1..<children.len()] })
           let tail = arena.len() - 1
-          let head = lower_closure_params(l, p, start + 1, until(p, start + 1, b, ["<"]), arena)?
+          let head = lower_closure_params(l, p, start + 1, arrow, arena)?
           arena = head.arena
           if !head.binds.is_empty() { arena = arena.push(Expr { span: rest, kind: Syntax.Expr(ExprKind.Block), children: head.binds.push(tail) }) }
           let closure = arena.len()
@@ -7553,7 +7600,7 @@ const COPY: String = "//\u{FDD3}"
 struct Part { text: String, start: Int, end: Int, replaced: Bool }
 
 // A part that begins at the byte offset `at` and has `len` bytes.
-pub struct Piece { at: Int, len: Int, start: Int, end: Int, replaced: Bool }
+pub struct Piece { pub at: Int, pub len: Int, pub start: Int, pub end: Int, pub replaced: Bool }
 
 struct Site { start: Int, interface: Int, target: Int, open: Int, methods: Array[String] }
 

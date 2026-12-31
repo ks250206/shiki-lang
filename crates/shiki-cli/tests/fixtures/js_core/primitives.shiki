@@ -1,0 +1,8 @@
+import std.serde
+
+fn main() effects { Console } {
+  println(serde.parse_json("7").unwrap().as_int())
+  println(serde.parse_json("["))
+  println(Ai.quantize_i8([127.0, -127.0, 0.5, -0.5, 1.0]))
+  println(Linear.solve([1, 1], [2.0], [1], [4.0]))
+}

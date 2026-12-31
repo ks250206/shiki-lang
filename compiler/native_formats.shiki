@@ -3,8 +3,8 @@ module native_formats
 // Compile-time static typed codec generation for the direct targets (Issue #584,
 // and #644 for Wasm). Generates shared, recursion-safe Shiki encoders/decoders for
 // Json, Toml, Yaml, and Csv before monomorphization, without runtime reflection,
-// Slot offset assumptions, or interpreter fallback. The generated text is the same
-// for every target. Only `std.wire` below the providers of `std.serde` differs: it
+// Slot offset assumptions, or interpreter fallback. Wasm and Core JS use a dense byte accumulator.
+// The `std.wire` module below the providers of `std.serde` also differs: it
 // reaches libshiki_providers.a (serde_json, toml, serde-saphyr) on Native, the
 // linked reactor on WASI and the `shiki:formats` host on wasm-gc (ADR 0371).
 import ast
@@ -36,6 +36,7 @@ struct Gen {
   defs: drafts.Draft,
   // The written call that requests the definitions.
   site: (Int, Int),
+  byte_buffer: Bool,
   need_serde: Bool,
   need_csv: Bool,
   extra_imports: Map[Int, String],
@@ -469,30 +470,6 @@ fn enc_unit_conv(dom: String, sc: String, off: String, e: String, is_f32: Bool) 
 //    Modes: "je_s" (JSON sorted), "je_d" (JSON declared), "se" (Serde JSON for TOML/YAML)
 // =====================================================================
 
-fn enc_field_expr(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: Ty, val_expr: String, depth_expr: String) -> Option[(Gen, String)] {
-  let attrs = r.source.fields[i].attributes
-  let dom = gen.dom
-  if let Some(ci) = codec.custom_info(gen.g, r, i) {
-    let fn_name = qualify_fn(gen.g, gen.md, r.home, ci.enc_name)?
-    let wire_ty = types.substitute(ci.wire, r.generics, [])
-    let (gen, helper) = ensure_encode(gen, mode, wire_ty)?
-    let call = if ci.enc_result { fn_name + "(" + val_expr + ")?" } else { fn_name + "(" + val_expr + ")" }
-    return Some((gen, helper + "(" + call + ", " + depth_expr + ")?"))
-  }
-  if let Some((_, scale, offset)) = codec.unit_spec(attrs) {
-    let sc = f64_lit(scale)
-    let off = f64_lit(offset)
-    let is_f32 = quantity_is_f32(concrete)
-    match concrete {
-      Ty.TyOption(_) => return Some((gen, "match " + val_expr + " { None => \"null\", Some(__qx) => " + enc_unit_conv(dom, sc, off, "__qx", is_f32) + " }")),
-      Ty.TyArray(_) => return Some((gen, "{ let mut __qa: Array[String] = []; for __qx in " + val_expr + " { __qa = __qa.push(" + enc_unit_conv(dom, sc, off, "__qx", is_f32) + ") }; \"[\" + __qa.join(\",\") + \"]\" }")),
-      _ => return Some((gen, enc_unit_conv(dom, sc, off, val_expr, is_f32))),
-    }
-  }
-  let (gen, helper) = ensure_encode(gen, mode, concrete)?
-  Some((gen, helper + "(" + val_expr + ", " + depth_expr + ")?"))
-}
-
 // The wire format still has one object in the payload array. Its helper
 // accepts the enclosing enum so generated source never names a private type.
 fn payload_body(g: resolve.Globals, md: resolve.Module, q: String, r: resolve.Record, body: String) -> Option[String] {
@@ -517,10 +494,128 @@ fn decoded_variant(v: ast.Variant, head: String, arg: String) -> String {
 // source and the wire formats spell only the tag.
 fn variant_tag(v: ast.Variant) -> String { v.name.text.split("@").last().unwrap() }
 
+// Helpers take ownership of the prefix and return it to the caller. Native
+// can grow a unique String in place. ByteBuf avoids copying the prefix on
+// Wasm and rescanning it for its UTF-8 byte length on Core JS.
+fn enc_buffer(gen: Gen) -> String {
+  if gen.byte_buffer { gen.dom + ".JsonBuffer" } else { "String" }
+}
+
+fn enc_empty(gen: Gen) -> String {
+  if gen.byte_buffer { gen.dom + ".j_buffer()" } else { "\"\"" }
+}
+
+fn enc_text(gen: Gen, value: String) -> String {
+  if gen.byte_buffer { value + ".to_bytes().to_utf8().unwrap()" } else { value }
+}
+
+fn enc_append(gen: Gen, expr: String) -> String {
+  if gen.byte_buffer { "__out = __out.extend_utf8(" + expr + ")\n" } else { "__out += " + expr + "\n" }
+}
+
+fn enc_literal(gen: Gen, text: String) -> String { enc_append(gen, quote_lit(text)) }
+
+fn enc_quote(gen: Gen, expr: String) -> String {
+  if gen.byte_buffer { enc_append(gen, gen.dom + ".native_quote(" + expr + ")") }
+  else { "__out = " + gen.dom + ".j_append_quote(__out, " + expr + ")\n" }
+}
+
+fn enc_limit(gen: Gen, mode: String) -> String {
+  let size = enc_size(gen)
+  "if " + size + " > 16777216 { return Err(\"output exceeds " + (if mode == "se" { "4 MiB" } else { "16 MiB" }) + "\") }\n"
+}
+
+// Inline scalar leaves, including tuple and map elements. Only recursive
+// shapes need a generated function and a Result around the accumulator.
+fn enc_write(gen: Gen, mode: String, t: Ty, expr: String, depth: String) -> Option[(Gen, String)] {
+  match t {
+    Ty.TyString => {
+      let guard = "if " + expr + ".byte_len() > 16777216 { return Err(\"output exceeds " + (if mode == "se" { "4 MiB" } else { "16 MiB" }) + "\") }\n"
+      return Some((gen, guard + enc_quote(gen, expr) + enc_limit(gen, mode)))
+    },
+    Ty.TyChar => return Some((gen, enc_quote(gen, expr + ".to_string()"))),
+    Ty.TyInt => return Some((gen, enc_append(gen, expr + ".to_string()"))),
+    Ty.TyBool => return Some((gen, enc_append(gen, "if " + expr + " { \"true\" } else { \"false\" }"))),
+    Ty.TyF64 => return Some((gen, enc_append(gen, gen.dom + ".native_float(" + expr + ")?"))),
+    _ => {},
+  }
+  let (gen, helper) = ensure_encode(gen, mode, t)?
+  Some((gen, "__out = " + helper + "(" + expr + ", " + depth + ", __out)?\n"))
+}
+
+fn enc_separator(gen: Gen) -> String {
+  "if __comma { " + enc_literal(gen, ",") + " }\n__comma = true\n"
+}
+
+fn enc_field(gen: Gen, mode: String, r: resolve.Record, i: Int, concrete: Ty, val_expr: String, depth_expr: String) -> Option[(Gen, String)] {
+  let attrs = r.source.fields[i].attributes
+  let dom = gen.dom
+  if let Some(ci) = codec.custom_info(gen.g, r, i) {
+    let fn_name = qualify_fn(gen.g, gen.md, r.home, ci.enc_name)?
+    let wire_ty = types.substitute(ci.wire, r.generics, [])
+    let (gen, write) = enc_write(gen, mode, wire_ty, "__wire", depth_expr)?
+    let call = fn_name + "(" + val_expr + ")" + (if ci.enc_result { "?" } else { "" })
+    return Some((gen, "let __wire = " + call + "\n" + write))
+  }
+  if let Some((_, scale, offset)) = codec.unit_spec(attrs) {
+    let sc = f64_lit(scale)
+    let off = f64_lit(offset)
+    let is_f32 = quantity_is_f32(concrete)
+    let write = enc_append(gen, enc_unit_conv(dom, sc, off, "__qx", is_f32))
+    match concrete {
+      Ty.TyOption(_) => return Some((gen, "match " + val_expr + " { None => { " + enc_literal(gen, "null") + " }, Some(__qx) => { " + write + " } }\n")),
+      Ty.TyArray(_) => return Some((gen, enc_literal(gen, "[") + "let mut __comma = false\nfor __qx in " + val_expr + " {\n" + enc_separator(gen) + write + enc_limit(gen, mode) + "}\n" + enc_literal(gen, "]"))),
+      _ => return Some((gen, enc_append(gen, enc_unit_conv(dom, sc, off, val_expr, is_f32)))),
+    }
+  }
+  enc_write(gen, mode, concrete, val_expr, depth_expr)
+}
+
+// Match native_quote, including its short escapes, without quoting each
+// statically known field name again for every instance of a record.
+fn enc_key(s: String) -> String { json_quoted(s, true) }
+
+fn enc_size(gen: Gen) -> String { if gen.byte_buffer { "__out.len()" } else { "__out.byte_len()" } }
+
+// Flattening needs collision detection in declaration order, even when the
+// final keys must be sorted. Record byte spans, not a String per value.
+// Declared order writes directly to the caller's buffer.
+fn enc_member(gen: Gen, mode: String, key: String, label: String, write: String) -> String {
+  let prefix = if mode == "je_d" { "if !__seen.is_empty() { " + enc_literal(gen, ",") + " }\n" } else { "let __start = " + enc_size(gen) + "\n" }
+  let suffix = if mode == "je_d" { "" } else { "__entries = __entries.push((" + key + ", __start, " + enc_size(gen) + "))\n" }
+  prefix + "__seen = __seen.insert(" + key + ")\n" + label + write + enc_limit(gen, mode) + suffix
+}
+
+fn enc_map_members(gen: Gen, mode: String, t: Ty, access: String, depth: String, tag: String) -> Option[(Gen, String)] {
+  let (gen, write) = enc_write(gen, mode, t, "__mv", depth)?
+  let quote = gen.dom + ".native_quote(__mk)"
+  let err = if tag == "" {
+    "\"flattened map key \" + " + quote + " + \" collides with struct field\""
+  } else {
+    "\"map key \" + " + quote + " + \" collides with enum tag \" + " + gen.dom + ".native_quote(" + tag + ")"
+  }
+  let label = enc_quote(gen, "__mk") + enc_literal(gen, ":")
+  Some((gen, "for (__mk, __mv) in " + access + ".iter() {\nif __seen.contains(__mk) { return Err(" + err + ") }\n" + enc_member(gen, mode, "__mk", label, write) + "}\n"))
+}
+
+fn enc_collect(helper: String, access: String, depth: String) -> String {
+  "let (__s2, __e2, __o2) = " + helper + "(" + access + ", " + depth + ", __seen, __entries, __out)?\n__seen = __s2\n__entries = __e2\n__out = __o2\n"
+}
+
+fn enc_object(gen: Gen, mode: String, members: String) -> String {
+  let init = "let mut __seen: Set[String] = Set.new()\nlet mut __entries: Array[(String, Int, Int)] = []\n"
+  if mode == "je_d" {
+    return enc_literal(gen, "{") + init + members + enc_literal(gen, "}")
+  }
+  let collect = "let (__keys, __data) = {\n" + init + "let mut __out = " + enc_empty(gen) + "\n" + members + "(__entries, " + enc_text(gen, "__out") + ")\n}\n"
+  let ordered = "__keys.sort_by_key(fn(__entry: (String, Int, Int)) { __entry.0 })"
+  let piece = gen.dom + ".j_entry(__data, __entry.1, __entry.2)"
+  collect + enc_literal(gen, "{") + "let mut __comma = false\nfor __entry in " + ordered + " {\n" + enc_separator(gen) + enc_append(gen, piece) + "}\n" + enc_literal(gen, "}")
+}
+
 fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> Option[(Gen, String)] {
   let t = Ty.TyNamed(q, args)
-  let key = mode + "_ent:" + types.show(t)
-  let (mut gen, name, fresh) = reserve_id(gen, key)
+  let (mut gen, name, fresh) = reserve_id(gen, mode + "_ent:" + types.show(t))
   if !fresh {
     return Some((gen, name))
   }
@@ -529,13 +624,9 @@ fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> 
   }
   let r = gen.g.records.get(q)?
   let ty = spelling(gen.g, gen.md, t)?
-  let dom = gen.dom
   let kind = if mode == "se" { "serde" } else { "json" }
   let style = codec.attr_option(r.source.attributes, "rename_all")
-  let mut lines: Array[String] = [
-    "let mut __seen = __seen_in",
-    "let mut __out = __out_in",
-  ]
+  let mut body = "let mut __seen = __seen_in\nlet mut __entries = __entries_in\nlet mut __out = __in\n"
   for i in 0..<r.fields.len() {
     let f = r.fields[i]
     let access = if r.source.name.text.contains("@") { "__field_" + f.name } else { "__v." + f.name }
@@ -547,58 +638,51 @@ fn ensure_encode_entries(gen: Gen, mode: String, q: String, args: Array[Ty]) -> 
         Ty.TyNamed(inner_q, inner_args) if gen.g.records.contains_key(inner_q) => {
           let (g2, sub) = ensure_encode_entries(gen, mode, inner_q, inner_args)?
           gen = g2
-          lines = lines.push("let (__s2, __o2) = " + sub + "(" + access + ", __d, __seen, __out)?")
-          lines = lines.push("__seen = __s2; __out = __o2")
+          body += enc_collect(sub, access, "__d")
         },
         Ty.TyMap(Ty.TyString, val_ty) => {
-          let (g2, vh) = ensure_encode(gen, mode, val_ty)?
+          let (g2, write) = enc_map_members(gen, mode, val_ty, access, "__d", "")?
           gen = g2
-          lines = lines.push("for (__mk, __mv) in " + access + ".iter() {")
-          lines = lines.push("  if __seen.contains(__mk) { return Err(\"flattened map key \" + " + dom + ".native_quote(__mk) + \" collides with struct field\") }")
-          lines = lines.push("  __seen = __seen.insert(__mk)")
-          lines = lines.push("  __out = __out.push((__mk, " + vh + "(__mv, __d)?))")
-          lines = lines.push("}")
+          body += write
         },
         _ => return None,
       }
       continue
     }
     let ext = codec.attr_external(attrs, f.name, style, kind)
-    let ext_lit = quote_lit(ext)
-    let skip_none = derive.serde_flag(attrs, "skip_if_none") || is_nested_option(concrete)
-    if is_nested_option(concrete) {
-      let inner = match concrete { Ty.TyOption(x) => x, _ => concrete }
-      let (g2, expr) = enc_field_expr(gen, mode, r, i, inner, "__ox", "__d")?
-      gen = g2
-      lines = lines.push("if let Some(__ox) = " + access + " {")
-      lines = lines.push("  if __seen.contains(" + ext_lit + ") { return Err(\"flattened key \" + " + dom + ".native_quote(" + ext_lit + ") + \" collides with struct field\") }")
-      lines = lines.push("  __seen = __seen.insert(" + ext_lit + ")")
-      lines = lines.push("  __out = __out.push((" + ext_lit + ", " + expr + "))")
-      lines = lines.push("}")
-    } else if skip_none {
-      let (g2, expr) = enc_field_expr(gen, mode, r, i, concrete, access, "__d")?
-      gen = g2
-      lines = lines.push("if " + access + ".is_some() {")
-      lines = lines.push("  if __seen.contains(" + ext_lit + ") { return Err(\"flattened key \" + " + dom + ".native_quote(" + ext_lit + ") + \" collides with struct field\") }")
-      lines = lines.push("  __seen = __seen.insert(" + ext_lit + ")")
-      lines = lines.push("  __out = __out.push((" + ext_lit + ", " + expr + "))")
-      lines = lines.push("}")
-    } else {
-      let (g2, expr) = enc_field_expr(gen, mode, r, i, concrete, access, "__d")?
-      gen = g2
-      lines = lines.push("if __seen.contains(" + ext_lit + ") { return Err(\"flattened key \" + " + dom + ".native_quote(" + ext_lit + ") + \" collides with struct field\") }")
-      lines = lines.push("__seen = __seen.insert(" + ext_lit + ")")
-      lines = lines.push("__out = __out.push((" + ext_lit + ", " + expr + "))")
-    }
+    let key = quote_lit(ext)
+    let nested = is_nested_option(concrete)
+    let skip_none = derive.serde_flag(attrs, "skip_if_none")
+    let inner = match concrete { Ty.TyOption(x) if nested => x, _ => concrete }
+    let (g2, write) = enc_field(gen, mode, r, i, inner, if nested { "__ox" } else { access }, "__d")?
+    gen = g2
+    if nested { body += "if let Some(__ox) = " + access + " {\n" }
+    else if skip_none { body += "if " + access + ".is_some() {\n" }
+    body += "if __seen.contains(" + key + ") { return Err(\"flattened key \" + " + gen.dom + ".native_quote(" + key + ") + \" collides with struct field\") }\n"
+    body += enc_member(gen, mode, key, enc_literal(gen, enc_key(ext) + ":"), write)
+    if nested || skip_none { body += "}\n" }
   }
-  lines = lines.push("Ok((__seen, __out))")
-  let def = "\nfn " + name + "(__v: " + ty + ", __d: Int, __seen_in: Set[String], __out_in: Array[(String, String)]) -> Result[(Set[String], Array[(String, String)]), String] {\n" + payload_body(gen.g, gen.md, q, r, lines.join("\n"))? + "\n}\n"
+  body += "Ok((__seen, __entries, __out))"
+  let buf = enc_buffer(gen)
+  let def = "\nfn " + name + "(__v: " + ty + ", __d: Int, __seen_in: Set[String], __entries_in: Array[(String, Int, Int)], __in: " + buf + ") -> Result[(Set[String], Array[(String, Int, Int)], " + buf + "), String] {\n" + payload_body(gen.g, gen.md, q, r, body)? + "\n}\n"
   Some((push_def(gen, def), name))
 }
 
+fn enc_items(gen: Gen, mode: String, items: Array[Ty], tuple: Bool) -> Option[(Gen, String)] {
+  let mut gen = gen
+  let mut body = enc_literal(gen, "[")
+  for (i, a) in items.iter().enumerate() {
+    if i > 0 { body += enc_literal(gen, ",") }
+    let expr = (if tuple { "__v." } else { "__a" }) + i.to_string()
+    let (g2, write) = enc_write(gen, mode, a, expr, if tuple { "__d" } else { "__d + 1" })?
+    gen = g2
+    body += write
+  }
+  Some((gen, body + enc_literal(gen, "]")))
+}
+
 fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
-  let key = mode + ":" + types.show(t)
-  let (mut gen, name, fresh) = reserve_id(gen, key)
+  let (mut gen, name, fresh) = reserve_id(gen, mode + ":" + types.show(t))
   if !fresh {
     return Some((gen, name))
   }
@@ -607,8 +691,8 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
   let dom = gen.dom
   let declared = mode == "je_d"
   let kind = if mode == "se" { "serde" } else { "json" }
-  // The limit that the interpreter names for the documents of this format.
-  let full = "{ return Err(\"output exceeds " + (if mode == "se" { "4 MiB" } else { "16 MiB" }) + "\") }"
+  let limit = enc_limit(gen, mode)
+  let check = dom + ".j_check_enc_depth(__d + 1)?\n"
   let mut body = ""
   if units.dim(t) != "" {
     let d = units.dim_of(t).unwrap()
@@ -620,73 +704,64 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
     } else {
       "let __si = __v.value()\nif !__si.is_finite() { return Err(\"expected finite quantity value\") }\n"
     }
-    body = load_si + "let __n = " + dom + ".native_float(__si)?\n" + (if declared { "Ok(\"{\\\"value\\\":\" + __n + \",\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \"}\")" } else { "Ok(\"{\\\"unit\\\":\" + " + dom + ".native_quote(" + sym_expr + ") + \",\\\"value\\\":\" + __n + \"}\")" })
+    let value = enc_literal(gen, "\"value\":") + enc_append(gen, "__n")
+    let unit = enc_literal(gen, "\"unit\":") + enc_quote(gen, sym_expr)
+    body = load_si + "let __n = " + dom + ".native_float(__si)?\n" + enc_literal(gen, "{") + (if declared { value + enc_literal(gen, ",") + unit } else { unit + enc_literal(gen, ",") + value }) + enc_literal(gen, "}")
   } else {
     match t {
-      Ty.TyString => { body = "if __v.byte_len() > 16777216 " + full + "\nlet __q = " + dom + ".native_quote(__v)\nif __q.byte_len() > 16777216 " + full + "\nOk(__q)" },
-      Ty.TyChar => { body = "Ok(" + dom + ".native_quote(__v.to_string()))" },
-      Ty.TyBool => { body = "Ok(if __v { \"true\" } else { \"false\" })" },
-      Ty.TyInt => { body = "Ok(__v.to_string())" },
-      Ty.TyF64 => { body = dom + ".native_float(__v)" },
+      Ty.TyString | Ty.TyChar | Ty.TyBool | Ty.TyInt | Ty.TyF64 => {
+        body = enc_write(gen, mode, t, "__v", "__d")?.1
+      },
       Ty.TyOption(Ty.TyOption(_)) => return None,
       Ty.TyOption(x) => {
-        let (g2, child) = ensure_encode(gen, mode, x)?
+        let (g2, write) = enc_write(gen, mode, x, "__x", "__d")?
         gen = g2
-        body = "match __v { None => Ok(\"null\"), Some(__x) => " + child + "(__x, __d) }"
+        body = "match __v { None => { " + enc_literal(gen, "null") + " }, Some(__x) => { " + write + " } }\n"
       },
       Ty.TyArray(x) => {
-        let (g2, child) = ensure_encode(gen, mode, x)?
+        let (g2, write) = enc_write(gen, mode, x, "__x", "__d")?
         gen = g2
-        body = "let mut __out: Array[String] = []\nlet mut __bytes = 2\nfor __x in __v {\n  let __s = " + child + "(__x, __d)?\n  __bytes += __s.byte_len() + 1\n  if __bytes > 16777216 " + full + "\n  __out = __out.push(__s)\n}\nOk(\"[\" + __out.join(\",\") + \"]\")"
+        body = enc_literal(gen, "[") + "let mut __comma = false\nfor __x in __v {\n" + enc_separator(gen) + write + limit + "}\n" + enc_literal(gen, "]")
       },
       Ty.TyEnumSet(Ty.TyNamed(q, _)) => {
         let head = enum_head(gen.g, gen.md, q)?
-        let mut lines = ["let mut __out: Array[String] = []"]
+        body = enc_literal(gen, "[") + "let mut __comma = false\n"
         for raw in gen.g.enums.get(q)?.tags {
           let tag = raw.split("@").last().unwrap()
-          lines = lines.push("if __v.contains(" + head + "." + tag + ") { __out = __out.push(" + quote_lit(json_text(tag)) + ") }")
+          body += "if __v.contains(" + head + "." + tag + ") {\n" + enc_separator(gen) + enc_literal(gen, json_text(tag)) + "}\n"
         }
-        body = lines.push("Ok(\"[\" + __out.join(\",\") + \"]\")").join("\n")
+        body += enc_literal(gen, "]")
       },
       Ty.TyEnumMap(Ty.TyNamed(q, _), x) => {
-        let (g2, child) = ensure_encode(gen, mode, x)?
-        gen = g2
         let head = enum_head(gen.g, gen.md, q)?
-        let mut parts: Array[String] = []
-        for raw in gen.g.enums.get(q)?.tags {
+        body = enc_literal(gen, "{")
+        for (i, raw) in gen.g.enums.get(q)?.tags.iter().enumerate() {
           let tag = raw.split("@").last().unwrap()
-          parts = parts.push(quote_lit(json_text(tag) + ":") + " + " + child + "(__v[" + head + "." + tag + "], __d)?")
+          let (g2, write) = enc_write(gen, mode, x, "__v[" + head + "." + tag + "]", "__d")?
+          gen = g2
+          body += enc_literal(gen, (if i > 0 { "," } else { "" }) + json_text(tag) + ":") + write
         }
-        body = "let __parts: Array[String] = [" + parts.join(", ") + "]\nOk(\"{\" + __parts.join(\",\") + \"}\")"
+        body += enc_literal(gen, "}")
       },
       Ty.TyMap(Ty.TyString, x) => {
-        let (g2, child) = ensure_encode(gen, mode, x)?
+        let (g2, write) = enc_write(gen, mode, x, "__x", "__d")?
         gen = g2
-        body = "let mut __out: Array[String] = []\nlet mut __bytes = 2\nfor (__k, __x) in __v.iter() {\n  let __s = " + dom + ".native_quote(__k) + \":\" + " + child + "(__x, __d)?\n  __bytes += __s.byte_len() + 1\n  if __bytes > 16777216 " + full + "\n  __out = __out.push(__s)\n}\nOk(\"{\" + __out.join(\",\") + \"}\")"
+        body = enc_literal(gen, "{") + "let mut __comma = false\nfor (__k, __x) in __v.iter() {\n" + enc_separator(gen) + enc_quote(gen, "__k") + enc_literal(gen, ":") + write + limit + "}\n" + enc_literal(gen, "}")
       },
       Ty.TyNamed(q, args) if q == types.TUPLE => {
-        let mut parts: Array[String] = []
-        for (i, a) in args.iter().enumerate() {
-          let (g2, child) = ensure_encode(gen, mode, a)?
-          gen = g2
-          parts = parts.push(child + "(__v." + i.to_string() + ", __d)?")
-        }
-        if parts.is_empty() {
-          body = "Ok(\"[]\")"
-        } else {
-          body = "let __parts: Array[String] = [" + parts.join(", ") + "]\nOk(\"[\" + __parts.join(\",\") + \"]\")"
-        }
+        let (g2, write) = enc_items(gen, mode, args, true)?
+        gen = g2
+        body = write
       },
       Ty.TyNamed(q, args) if gen.g.records.contains_key(q) => {
         if !can_access_record(gen.g, gen.md, q) {
           return None
         }
         let r = gen.g.records.get(q)?
-        let has_complex = has_complex_enc_field(r, args)
-        if has_complex {
+        if has_complex_enc_field(r, args) {
           let (g2, ent) = ensure_encode_entries(gen, mode, q, args)?
           gen = g2
-          body = dom + ".j_check_enc_depth(__d + 1)?\nlet (_, __entries) = " + ent + "(__v, __d + 1, Set.new(), [])?\n" + dom + ".j_render_entries(__entries, " + (if declared { "true" } else { "false" }) + ")"
+          body = check + enc_object(gen, mode, enc_collect(ent, "__v", "__d + 1"))
         } else {
           let style = codec.attr_option(r.source.attributes, "rename_all")
           let mut order: Array[(String, Int)] = []
@@ -694,20 +769,22 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
             let ext = codec.attr_external(r.source.fields[i].attributes, r.fields[i].name, style, kind)
             order = order.push((ext, i))
           }
-          if !declared {
-            order = sort_key_idx(order)
-          }
-          let mut parts: Array[String] = []
-          for (ext, idx) in order {
+          if !declared { order = sort_key_idx(order) }
+          body = check + enc_literal(gen, "{")
+          for (i, pair) in order.iter().enumerate() {
+            let (ext, idx) = pair
             let f = r.fields[idx]
             let concrete = types.substitute(f.ty, r.generics, args)
             let access = if r.source.name.text.contains("@") { "__field_" + f.name } else { "__v." + f.name }
-            let (g2, expr) = enc_field_expr(gen, mode, r, idx, concrete, access, "__d + 1")?
+            let (g2, write) = enc_field(gen, mode, r, idx, concrete, access, "__d + 1")?
             gen = g2
-            parts = parts.push(dom + ".native_quote(" + quote_lit(ext) + ") + \":\" + " + expr)
+            body += enc_literal(gen, (if i > 0 { "," } else { "" }) + enc_key(ext) + ":") + write
           }
-          body = dom + ".j_check_enc_depth(__d + 1)?\nlet __fields: Array[String] = [" + parts.join(", ") + "]\nlet __res = \"{\" + __fields.join(\",\") + \"}\"\nif __res.byte_len() > 16777216 " + full + "\nOk(__res)"
-          body = payload_body(gen.g, gen.md, q, r, body)?
+          body += enc_literal(gen, "}")
+          if r.source.name.text.contains("@") {
+            body = payload_body(gen.g, gen.md, q, r, body + limit + "Ok(__out)")?
+            return Some((push_def(gen, enc_def(gen, name, ty, body)), name))
+          }
         }
       },
       Ty.TyNamed(q, args) if gen.g.enums.contains_key(q) => {
@@ -724,92 +801,66 @@ fn ensure_encode(gen: Gen, mode: String, t: Ty) -> Option[(Gen, String)] {
           let vname = variant_tag(variant)
           let v = gen.g.variants.get(q + "." + variant.name.text)?
           let ext = codec.attr_external(variant.attributes, vname, style, "serde")
-          let ext_lit = quote_lit(ext)
           let fields = codec.subst_variant_fields(v.fields, info.generics, args)
           let mut binders: Array[String] = []
           for fi in 0..<fields.len() { binders = binders.push("__a" + fi.to_string()) }
           let pat = if resolve.named_payload(variant) { ehead + "." + vname + " { .. }" } else if binders.is_empty() { ehead + "." + vname } else { ehead + "." + vname + "(" + binders.join(", ") + ")" }
+          let tag = enc_key(tag_key) + ":" + enc_key(ext)
           let mut arm_body = ""
-          if untagged {
-            if fields.is_empty() {
-              arm_body = if unit_str { "Ok(" + dom + ".native_quote(" + ext_lit + "))" } else { "Ok(\"null\")" }
-            } else if fields.len() == 1 {
-              let (g2, h) = ensure_encode(gen, mode, fields[0])?
-              gen = g2
-              arm_body = h + "(__a0, __d + 1)"
-            } else {
-              let mut ps: Array[String] = []
-              for fi in 0..<fields.len() {
-                let (g2, h) = ensure_encode(gen, mode, fields[fi])?
+          if !untagged && tag_key != "" && fields.is_empty() {
+            arm_body = enc_literal(gen, "{" + tag + "}")
+          } else if !untagged && tag_key != "" && content_key == "" {
+            let key = quote_lit(tag_key)
+            let first = enc_member(gen, mode, key, enc_literal(gen, tag), "")
+            match fields[0] {
+              Ty.TyNamed(inner_q, inner_args) if gen.g.records.contains_key(inner_q) => {
+                let (g2, ent) = ensure_encode_entries(gen, mode, inner_q, inner_args)?
                 gen = g2
-                ps = ps.push(h + "(__a" + fi.to_string() + ", __d + 1)?")
-              }
-              arm_body = "Ok(\"[\" + [" + ps.join(", ") + "].join(\",\") + \"]\")"
-            }
-          } else if tag_key != "" && content_key != "" {
-            // Adjacent tagging
-            let tag_entry = "(" + quote_lit(tag_key) + ", " + dom + ".native_quote(" + ext_lit + "))"
-            if fields.is_empty() {
-              arm_body = dom + ".j_render_entries([" + tag_entry + "], " + (if declared { "true" } else { "false" }) + ")"
-            } else if fields.len() == 1 {
-              let (g2, h) = ensure_encode(gen, mode, fields[0])?
-              gen = g2
-              arm_body = "let __cv = " + h + "(__a0, __d + 1)?\n" + dom + ".j_render_entries([" + tag_entry + ", (" + quote_lit(content_key) + ", __cv)], " + (if declared { "true" } else { "false" }) + ")"
-            } else {
-              let mut ps: Array[String] = []
-              for fi in 0..<fields.len() {
-                let (g2, h) = ensure_encode(gen, mode, fields[fi])?
+                arm_body = enc_object(gen, mode, first + enc_collect(ent, "__a0", "__d + 1"))
+              },
+              Ty.TyMap(Ty.TyString, val_ty) => {
+                let (g2, write) = enc_map_members(gen, mode, val_ty, "__a0", "__d + 1", key)?
                 gen = g2
-                ps = ps.push(h + "(__a" + fi.to_string() + ", __d + 1)?")
-              }
-              arm_body = "let __cv = \"[\" + [" + ps.join(", ") + "].join(\",\") + \"]\"\n" + dom + ".j_render_entries([" + tag_entry + ", (" + quote_lit(content_key) + ", __cv)], " + (if declared { "true" } else { "false" }) + ")"
+                arm_body = enc_object(gen, mode, first + write)
+              },
+              _ => return None,
             }
-          } else if tag_key != "" {
-            // Internal tagging
-            let tk_lit = quote_lit(tag_key)
-            let tag_entry = "(" + tk_lit + ", " + dom + ".native_quote(" + ext_lit + "))"
-            if fields.is_empty() {
-              arm_body = dom + ".j_render_entries([" + tag_entry + "], " + (if declared { "true" } else { "false" }) + ")"
-            } else {
-              match fields[0] {
-                Ty.TyNamed(inner_q, inner_args) if gen.g.records.contains_key(inner_q) => {
-                  let (g2, ent) = ensure_encode_entries(gen, mode, inner_q, inner_args)?
-                  gen = g2
-                  arm_body = "let (_, __entries) = " + ent + "(__a0, __d + 1, Set.new().insert(" + tk_lit + "), [" + tag_entry + "])?\n" + dom + ".j_render_entries(__entries, " + (if declared { "true" } else { "false" }) + ")"
-                },
-                Ty.TyMap(Ty.TyString, val_ty) => {
-                  let (g2, vh) = ensure_encode(gen, mode, val_ty)?
-                  gen = g2
-                  arm_body = "let mut __entries: Array[(String, String)] = [" + tag_entry + "]\nfor (__mk, __mv) in __a0.iter() {\n  if __mk == " + tk_lit + " { return Err(\"map key \" + " + dom + ".native_quote(__mk) + \" collides with enum tag \" + " + dom + ".native_quote(" + tk_lit + ")) }\n  __entries = __entries.push((__mk, " + vh + "(__mv, __d + 1)?))\n}\n" + dom + ".j_render_entries(__entries, " + (if declared { "true" } else { "false" }) + ")"
-                },
-                _ => return None,
-              }
-            }
+          } else if unit_str && fields.is_empty() {
+            arm_body = enc_literal(gen, enc_key(ext))
+          } else if untagged && fields.is_empty() {
+            arm_body = enc_literal(gen, "null")
           } else {
-            // External tagging
-            if unit_str && fields.is_empty() {
-              arm_body = "Ok(" + dom + ".native_quote(" + ext_lit + "))"
+            let (g2, write) = if fields.len() == 1 && (untagged || tag_key != "") {
+              enc_write(gen, mode, fields[0], "__a0", "__d + 1")?
+            } else { enc_items(gen, mode, fields, false)? }
+            gen = g2
+            if untagged {
+              arm_body = write
+            } else if tag_key == "" {
+              arm_body = enc_literal(gen, "{" + enc_key(ext) + ":") + write + enc_literal(gen, "}")
             } else {
-              let mut ps: Array[String] = []
-              for fi in 0..<fields.len() {
-                let (g2, h) = ensure_encode(gen, mode, fields[fi])?
-                gen = g2
-                ps = ps.push(h + "(__a" + fi.to_string() + ", __d + 1)?")
+              let content = enc_key(content_key) + ":"
+              arm_body = if declared || tag_key < content_key {
+                enc_literal(gen, "{" + tag + "," + content) + write + enc_literal(gen, "}")
+              } else {
+                enc_literal(gen, "{" + content) + write + enc_literal(gen, "," + tag + "}")
               }
-              let arr = if ps.is_empty() { "\"[]\"" } else { "\"[\" + [" + ps.join(", ") + "].join(\",\") + \"]\"" }
-              arm_body = "Ok(\"{\" + " + dom + ".native_quote(" + ext_lit + ") + \":\" + " + arr + " + \"}\")"
             }
           }
           if resolve.named_payload(variant) { arm_body = "let __a0 = __v\n" + arm_body }
-          arms = arms.push("  " + pat + " => {\n    " + arm_body + "\n  }")
+          arms = arms.push("  " + pat + " => {\n" + arm_body + "  }")
         }
-        body = dom + ".j_check_enc_depth(__d + 1)?\nmatch __v {\n" + arms.join(",\n") + "\n}"
+        body = check + "match __v {\n" + arms.join(",\n") + "\n}\n"
       },
       _ => return None,
     }
   }
-  let def = "\nfn " + name + "(__v: " + ty + ", __d: Int) -> Result[String, String] {\n" + body + "\n}\n"
-  Some((push_def(gen, def), name))
+  Some((push_def(gen, enc_def(gen, name, ty, body + limit + "Ok(__out)")), name))
+}
+
+fn enc_def(gen: Gen, name: String, ty: String, body: String) -> String {
+  let buf = enc_buffer(gen)
+  "\nfn " + name + "(__v: " + ty + ", __d: Int, __in: " + buf + ") -> Result[" + buf + ", String] {\nlet mut __out = __in\n" + body + "\n}\n"
 }
 
 // =====================================================================
@@ -2913,11 +2964,8 @@ fn ensure_entry(gen: Gen, op: String, t: Ty) -> Option[(Gen, String)] {
       let mode = if op == "Json.encode_declared" { "je_d" } else { "je_s" }
       let (g2, h) = ensure_encode(gen, mode, t)?
       gen = g2
-      let body = if op == "Json.encode_pretty" {
-        "let __text = " + h + "(__v, 0)?\nif __text.byte_len() > 16777216 { return Err(\"output exceeds 16 MiB\") }\n" + dom + ".native_pretty_json(__text)"
-      } else {
-        "let __text = " + h + "(__v, 0)?\nif __text.byte_len() > 16777216 { return Err(\"output exceeds 16 MiB\") }\nOk(__text)"
-      }
+      let result = if op == "Json.encode_pretty" { dom + ".native_pretty_json(__text)" } else { "Ok(__text)" }
+      let body = "let __text = " + enc_text(gen, h + "(__v, 0, " + enc_empty(gen) + ")?") + "\n" + result + "\n"
       Some((push_def(gen, "\nfn " + name + "(__v: " + ty + ") -> Result[String, String] {\n" + body + "\n}\n"), name))
     },
     "Json.decode" | "Json.decode_lenient" | "Json.decode_complete" => {
@@ -2933,14 +2981,14 @@ fn ensure_entry(gen: Gen, op: String, t: Ty) -> Option[(Gen, String)] {
       let ty = spelling(gen.g, gen.md, t)?
       let (g2, h) = ensure_encode(gen, "se", t)?
       gen = g2
-      let body = "let __json = " + h + "(__v, 0)?\n" + dom + ".native_encode_toml(__json)"
+      let body = "let __json = " + enc_text(gen, h + "(__v, 0, " + enc_empty(gen) + ")?") + "\n" + dom + ".native_encode_toml(__json)"
       Some((push_def(gen, "\nfn " + name + "(__v: " + ty + ") -> Result[String, String] {\n" + body + "\n}\n"), name))
     },
     "Yaml.encode" => {
       let ty = spelling(gen.g, gen.md, t)?
       let (g2, h) = ensure_encode(gen, "se", t)?
       gen = g2
-      let body = "let __json = " + h + "(__v, 0)?\n" + dom + ".native_encode_yaml(__json)"
+      let body = "let __json = " + enc_text(gen, h + "(__v, 0, " + enc_empty(gen) + ")?") + "\n" + dom + ".native_encode_yaml(__json)"
       Some((push_def(gen, "\nfn " + name + "(__v: " + ty + ") -> Result[String, String] {\n" + body + "\n}\n"), name))
     },
     "Toml.decode" => {
@@ -3044,11 +3092,16 @@ fn schema_object(properties: Array[(String, String)], additional: String) -> Str
   "{\"type\":\"object\",\"properties\":{" + fields.join(",") + "},\"required\":[" + keys.join(",") + "],\"additionalProperties\":" + additional + "}"
 }
 
-fn json_text(s: String) -> String {
+fn json_text(s: String) -> String { json_quoted(s, false) }
+
+fn json_quoted(s: String, short: Bool) -> String {
   let mut out = "\""
   for c in s.chars() {
     let n = c.to_int()
     if c == '"' || c == '\\' { out += "\\" + c.to_string() }
+    else if short && c == '\n' { out += "\\n" }
+    else if short && c == '\r' { out += "\\r" }
+    else if short && c == '\t' { out += "\\t" }
     else if n < 32 { out += "\\u00" + (if n < 16 { "0" } else { "" }) + n.to_string_radix(16) }
     else { out += c.to_string() }
   }
@@ -4552,6 +4605,45 @@ fn has_codec_text(text: String) -> Bool {
   false
 }
 
+// Inspect the checked package. A mention in a string or a comment cannot
+// request codecs, and whitespace between a receiver and its member is legal.
+pub fn checked_codecs(c: infer.Checked) -> Bool {
+  let mut table: Map[Int, Ty] = Map.new()
+  for md in c.g.modules {
+    if md.path == "std.serde" || md.path == "std.csv" { continue }
+    for e in md.program.arena {
+      if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
+        if !generated_call(n.text) { continue }
+        // The JS runtime decodes primitives and their arrays directly.
+        // Keep specialization for named types, generic calls and custom codecs.
+        if n.text == "Json.decode" {
+          if table.is_empty() {
+            for (l, t) in c.types { table = table.insert(resolve.packed(l), t) }
+          }
+          if let Some(Ty.TyResult(t, _)) = table.get(resolve.packed(resolve.at(md.file, e.span))) {
+            let mut item = t
+            while let Ty.TyArray(element) = item { item = element }
+            if [Ty.TyInt, Ty.TyF64, Ty.TyChar, Ty.TyBool, Ty.TyString].contains(item) { continue }
+          }
+        }
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn module_codecs(md: resolve.Module) -> Bool {
+  for e in md.program.arena {
+    if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
+      if generated_call(n.text) {
+        return true
+      }
+    }
+  }
+  false
+}
+
 pub fn needs_specialize(sources: Array[(String, String)]) -> Bool {
   for (key, text) in sources {
     if key == "std.serde" || key == "std.csv" { continue }
@@ -4658,8 +4750,9 @@ fn specialize_module(
   defs_map: Map[Int, Int],
   ops: Array[String],
   requests: Array[(String, String, Ty)],
+  byte_buffer: Bool,
 ) -> Option[ModPlan] {
-  if requests.is_empty() && !has_codec_text(text) && !may_call_codec_fn(text, codec_fn_names) {
+  if requests.is_empty() && !module_codecs(md) && !may_call_codec_fn(text, codec_fn_names) {
     return None
   }
   let src = lexer.source_of(text)
@@ -4697,6 +4790,7 @@ fn specialize_module(
     ids: Map.new(),
     defs: drafts.empty(),
     site: (0, 0),
+    byte_buffer,
     need_serde: false,
     need_csv: false,
     extra_imports: Map.new(),
@@ -4958,7 +5052,7 @@ fn dto_home(g: resolve.Globals, t: Ty) -> Option[Int] {
 }
 
 // The rewritten sources, and the parts of each file that changed.
-pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: Array[(String, String, Ty)]) -> (Array[(String, String)], Map[Int, Array[drafts.Part]], Map[String, String]) {
+pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: Array[(String, String, Ty)], byte_buffer: Bool) -> (Array[(String, String)], Map[Int, Array[drafts.Part]], Map[String, String]) {
   let mut entries: Map[String, String] = Map.new()
   let mut out = sources
   let mut parts: Map[Int, Array[drafts.Part]] = Map.new()
@@ -5026,7 +5120,7 @@ pub fn specialize(c: infer.Checked, sources: Array[(String, String)], requests: 
     if md.file >= sources.len() { continue }
     let (_, text) = sources[md.file]
     if md.path == "std.serde" || md.path == "std.csv" || md.path == "std.octets" || md.path == "std.wire" { continue }
-    if let Some(plan) = specialize_module(c, md, text, sources, edges, path_to_file, codec_fns, codec_fn_names, sig_by_decl, decl_to_method, decl_to_record_field, parsed_cache, table, defs_map, ops, by_file.get(md.file).unwrap_or([])) {
+    if let Some(plan) = specialize_module(c, md, text, sources, edges, path_to_file, codec_fns, codec_fn_names, sig_by_decl, decl_to_method, decl_to_record_field, parsed_cache, table, defs_map, ops, by_file.get(md.file).unwrap_or([]), byte_buffer) {
       parsed_cache = plan.gen.parsed_cache
       for (key, name) in plan.entries.iter() { entries = entries.insert(key, name) }
       if !plan.edits.is_empty() || !plan.entries.is_empty() {

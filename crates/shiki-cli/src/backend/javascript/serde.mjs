@@ -5,12 +5,12 @@ const JSON_VALUE_BYTES = 16 << 20;
 const JSON_VALUE_COUNT = 1 << 20;
 const JSON_VALUE_DEPTH = 64;
 class JsonValueError extends Error {}
-function serdeParseJson(text, span) {
+function serdeParseJson(text, span, prefix = "std::serde::") {
   try {
     if (text.length > JSON_VALUE_BYTES / 3 && textSize(text) > JSON_VALUE_BYTES) {
       throw new JsonValueError("JSON input exceeds 16 MiB");
     }
-    const reader = new JsonValueReader(text, span);
+    const reader = new JsonValueReader(text, span, prefix);
     const [value, next] = reader.value(0, 0);
     if (reader.space(next) !== text.length) throw new JsonValueError("trailing characters after JSON value");
     return variant("Ok", [value], span);
@@ -19,15 +19,15 @@ function serdeParseJson(text, span) {
     throw e;
   }
 }
-const jsonValueTag = name => "std::serde::" + name;
 class JsonValueReader {
-  constructor(text, span) {
+  constructor(text, span, prefix) {
+    this.prefix = prefix;
     this.text = text;
     this.span = span;
     this.remaining = JSON_VALUE_COUNT;
   }
   fail(message) { throw new JsonValueError(message); }
-  make(name, fields) { return variant(jsonValueTag(name), fields, this.span); }
+  make(name, fields) { return variant(this.prefix + name, fields, this.span); }
   space(i) {
     const t = this.text;
     while (i < t.length) {

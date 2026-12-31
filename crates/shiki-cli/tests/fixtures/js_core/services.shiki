@@ -1,0 +1,28 @@
+struct Answer { id: Int }
+pub async fn read(path: String) -> Result[String, String] effects { Async, FileSystem } {
+  await Fs.read_text(path)
+}
+pub async fn edit(path: String) -> Result[Unit, String] effects { Async, FileSystem } {
+  await Fs.write_text(path, "new")
+}
+pub async fn get(key: String) -> Result[Option[String], String] effects { Async, Environment } {
+  await Env.get(key)
+}
+pub async fn draw() -> Result[Array[Int], String] effects { Async, Random } {
+  await Random.bytes(2)
+}
+pub async fn now() -> Result[Int, String] effects { Async, Clock } {
+  await Clock.now_millis()
+}
+pub async fn execute() -> Result[Int, String] effects { Async, Database } {
+  await Db.execute("app", "save", ())
+}
+async fn main() effects { Async, Console, FileSystem, Environment, Random, Clock, Database } {
+  println(await read("item"))
+  println(await get("SHIKI_JS_ACCESS"))
+  println((await draw()).is_ok())
+  println((await now()).is_ok())
+  println(await execute())
+  let rows: Result[Array[Answer], String] = await Db.query("app", "all", ())
+  println(rows)
+}

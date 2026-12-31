@@ -129,11 +129,11 @@ fn params(args: &[Binding], names: &[&str], input: bool, promise: bool) -> Strin
         .join(", ")
 }
 
-pub(super) fn scientific(spec: &Numeric, _span: Span) -> Fallible<Value> {
+fn scientific(spec: &Numeric) -> Value {
     match spec {
-        Numeric::Quantity(unit) => Ok(json!(["quantity", unit.to_string()])),
-        Numeric::Tensor(dtype, shape) => Ok(json!(["tensor", format!("{dtype:?}"), shape])),
-        Numeric::Complex(unit) => Ok(json!(["complex", unit.map(|u| u.to_string())])),
+        Numeric::Quantity(unit) => json!(["coreQuantity", unit.to_string()]),
+        Numeric::Tensor(dtype, shape) => json!(["tensor", format!("{dtype:?}"), shape]),
+        Numeric::Complex(unit) => json!(["complex", unit.map(|u| u.to_string())]),
     }
 }
 
@@ -166,7 +166,7 @@ fn binding(module: &mut Module, checked: &Checked<'_>, ty: &Ty, span: Span) -> F
             output: "bigint".into(),
         },
         Ty::Numeric(spec) => {
-            let shape = scientific(spec, span)?;
+            let shape = scientific(spec);
             let ty = match spec {
                 Numeric::Quantity(_) => {
                     format!("{{ readonly unit: {}, readonly value: number }}", shape[1])
@@ -207,7 +207,11 @@ fn binding(module: &mut Module, checked: &Checked<'_>, ty: &Ty, span: Span) -> F
         Ty::Iterator(elem) => {
             let elem = binding(module, checked, elem, span)?;
             Binding {
-                shape: json!(["iterator", elem.shape]),
+                shape: if module.prelude_iterators {
+                    json!(["coreIterator", elem.shape, "std::wasmgc_prelude::"])
+                } else {
+                    json!(["iterator", elem.shape])
+                },
                 input: format!("ReadonlyArray<{}>", elem.input),
                 output: format!("Iterable<{}>", elem.output),
             }
@@ -602,9 +606,9 @@ pub(super) fn export(
     module: &mut Module,
     checked: &Checked<'_>,
     f: &Function,
-    id: &str,
+    id: Option<&str>,
     name: &str,
-    typed: bool,
+    ast: &Program,
 ) -> Fallible<()> {
     let span = f.name.span;
     if name == "then" {
@@ -631,7 +635,9 @@ pub(super) fn export(
         .map(|t| binding(module, checked, t, span))
         .collect::<Fallible<Vec<_>>>()?;
     let shapes = args.iter().map(|b| &b.shape).collect::<Vec<_>>();
-    if name == "main" {
+    if name == "main"
+        && let Some(id) = id
+    {
         // Execution runs main itself, so any `Err` or `None` it returns fails
         // the process with the value as `println` renders it (ADR 0114).
         let host = has_host(f);
@@ -684,6 +690,15 @@ pub(super) fn export(
     let asynchronous = f.asynchronous;
     let names: Vec<&str> = f.params.iter().map(|(n, _)| n.text.as_str()).collect();
     let mut parameters = params(&args, &names, true, asynchronous);
+    let typed = name == "main"
+        && ast
+            .functions
+            .iter()
+            .any(|f| f.name.text.rsplit("::").next() == Some("shikiCliScan"))
+        && ast
+            .functions
+            .iter()
+            .any(|f| f.name.text.rsplit("::").next() == Some("shikiCliCall0"));
     let host = typed || has_host(f);
     if typed {
         if !parameters.is_empty() {
@@ -702,14 +717,16 @@ pub(super) fn export(
         result.output
     };
     let alias = quote(name);
-    module.line(
-        span,
-        format!(
-            "const {api} = expose({id}, {signature}, {asynchronous}, {host}{});",
-            if typed { ", true" } else { "" }
-        ),
-    );
-    module.line(span, format!("export {{ {api} as {alias} }};"));
+    if let Some(id) = id {
+        module.line(
+            super::core_js::SYNTHETIC,
+            format!(
+                "const {api} = expose({id}, {signature}, {asynchronous}, {host}{});",
+                if typed { ", true" } else { "" }
+            ),
+        );
+        module.line(span, format!("export {{ {api} as {alias} }};"));
+    }
     writeln!(
         module.declarations,
         "declare function {api}({parameters}): {returns};\nexport {{ {api} as {alias} }};"
