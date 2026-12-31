@@ -117,8 +117,8 @@ pub fn wasm() -> Features {
 
 // JS uses Core frames for suspending calls and the ESM scheduler for tasks.
 pub fn js() -> Features {
-  let own = portable(Language { coroutines: true, tasks: true, cells: true, effect_rows: true, members: true, collections: true, records: true, narrow_integers: true, ..language(false) })
-  Features { host: Host { javascript: true, routes: true, ..own.host }, ..own }
+  let own = portable(Language { coroutines: true, closing: true, console_handlers: true, diverging: true, tasks: true, cells: true, effect_rows: true, members: true, collections: true, records: true, narrow_integers: true, ..language(false) })
+  Features { host: Host { javascript: true, ..own.host }, ..own }
 }
 
 // JS for a package that only Stage 2 compiles (ADR 0410). Generated Shiki code

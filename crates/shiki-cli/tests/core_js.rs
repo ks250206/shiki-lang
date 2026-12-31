@@ -140,7 +140,8 @@ fn node(dir: &Path, script: &str) -> String {
 fn esm_import_and_v3_mappings() {
     let tmp = tempfile::tempdir().unwrap();
     let d = tmp.path();
-    let src = "\u{feff}// 式\r\nfn main() effects { Console } {\r\n  println(\"式🌏\"); println(4 + 2)\r\n}\r\n";
+    // An exported parameter keeps the mapped addition live under constant folding.
+    let src = "\u{feff}// 式\r\npub fn show(n: Int) effects { Console } {\r\n  println(\"式🌏\"); println(n + 2)\r\n}\r\nfn main() effects { Console } { show(4) }\r\n";
     let o = cli(d, src, "js", "core", "build");
     assert!(o.status.success(), "{o:?}");
     assert_eq!(node(d, "await import('./case.js')"), "");
@@ -155,7 +156,7 @@ fn esm_import_and_v3_mappings() {
 import {SourceMap} from 'node:module';
 import {readFileSync} from 'node:fs';
 const payload=JSON.parse(readFileSync('case.js.map'));
-const line=readFileSync('case.js','utf8').split('\n').findIndex(l=>l.includes('=binary('));
+const line=readFileSync('case.js','utf8').split('\n').findIndex(l=>l.includes('=binary(') || l.includes('=coreAdd('));
 const entry=new SourceMap(payload).findEntry(line,0);
 if(payload.version!==3 || entry.generatedLine!==line || !entry.originalSource.endsWith('/case.shiki')
    || entry.originalLine!==2 || entry.originalColumn!=='  println("式🌏"); println('.length)
@@ -547,23 +548,17 @@ assert.throws(main, e => e.code === 'SHK-R005');
 }
 
 #[test]
-fn async_main_requires_the_promise_backend() {
+fn async_main_uses_core_promises() {
     let tmp = tempfile::tempdir().unwrap();
     let src = include_str!("../../../examples/concurrency.shiki");
-    let refused = cli(tmp.path(), src, "js", "core", "run");
-    assert!(!refused.status.success() && refused.stdout.is_empty());
-    let diagnostic: Value = serde_json::from_slice(&refused.stderr).unwrap();
-    assert_eq!(diagnostic["code"], "SHK-B001");
-    assert!(
-        diagnostic["message"]
-            .as_str()
-            .unwrap()
-            .contains("async function")
-    );
-
-    let auto = cli(tmp.path(), src, "js", "auto", "run");
-    assert!(auto.status.success(), "{auto:?}");
-    assert_eq!(auto.stdout, b"Some(\"A\")\nSome(\"B\")\nNone\n");
+    for pipeline in ["core", "auto"] {
+        let out = cli(tmp.path(), src, "js", pipeline, "run");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"Some(\"A\")\nSome(\"B\")\nNone\n");
+        let trace = fs::read_to_string(tmp.path().join("trace")).unwrap();
+        let row: Value = serde_json::from_str(trace.lines().last().unwrap()).unwrap();
+        assert_eq!(row["actualRoute"], "core", "{row}");
+    }
 }
 
 /// A returned array must not keep the registers of the activation that wrote
@@ -592,30 +587,43 @@ fn main() effects { Console } {
     let tmp = tempfile::tempdir().unwrap();
     let (src, js) = (tmp.path().join("a.shiki"), tmp.path().join("a.mjs"));
     fs::write(&src, text).unwrap();
-    let build = Command::new(env!("CARGO_BIN_EXE_shiki"))
-        .env_remove("SHIKI_STAGE2_BIN")
-        .arg("build")
-        .arg(&src)
-        .args(["--target", "js", "--pipeline", "core", "-o"])
-        .arg(&js)
-        .output()
-        .unwrap();
-    assert!(build.status.success(), "{build:?}");
-    let code = fs::read_to_string(&js).unwrap();
-    for write in ["=framePush(", "=frameUpdate("] {
-        assert!(
-            code.lines()
-                .any(|l| l.contains(write) && l.ends_with(",frame);")),
-            "no {write}"
-        );
+    // Frame tags belong to the unoptimized Rust emitter. Also exercise
+    // optimized growth webs against the same live-heap bound.
+    for raw in [true, false] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        if raw {
+            command
+                .env_remove("SHIKI_STAGE2_BIN")
+                .env("SHIKI_FRONTEND", "stage0");
+        } else if !cfg!(shiki_embedded_stage2) && std::env::var_os("SHIKI_STAGE2_BIN").is_none() {
+            continue;
+        }
+        let build = command
+            .arg("build")
+            .arg(&src)
+            .args(["--target", "js", "--pipeline", "core", "-o"])
+            .arg(&js)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{build:?}");
+        if raw {
+            let code = fs::read_to_string(&js).unwrap();
+            for write in ["=framePush(", "=frameUpdate("] {
+                assert!(
+                    code.lines()
+                        .any(|l| l.contains(write) && l.ends_with(",frame);")),
+                    "no {write}"
+                );
+            }
+        }
+        let run = Command::new("node")
+            .arg("--max-old-space-size=96")
+            .arg(&js)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(run.stdout, b"5202\n");
     }
-    let run = Command::new("node")
-        .arg("--max-old-space-size=96")
-        .arg(&js)
-        .output()
-        .unwrap();
-    assert!(run.status.success(), "{run:?}");
-    assert_eq!(run.stdout, b"5202\n");
 }
 
 /// Writes go to the array itself when this activation owns it (#1040). Every

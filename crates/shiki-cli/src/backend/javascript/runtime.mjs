@@ -24,17 +24,34 @@ function reportFailure(e, sources, shifted = []) {
   // A moved copy of source text (ADR 0161) reports where the text is.
   const moved = shifted.find(([f, lo, hi]) => f === file && lo <= start && start <= hi);
   if (moved) start = start - moved[1] + moved[3];
+  // The direct Stage 2 runner reports the trap here. Match the driver's
+  // MAX_BACKTRACE_FRAMES and key order, including the count it elides.
+  const mode = globalThis.process?.env?.SHIKI_BACKTRACE;
+  const trace = {};
+  if (e.frames && ["1", "always", "full"].includes(mode)) {
+    const frames = e.frames.filter(([, [f]]) => sources[f]);
+    if (frames.length) trace.backtrace = frames.slice(0, 32).map(([name, [f, byte]]) => {
+      const [line, column] = locate(sources, f, byte, "").split(":").slice(-2).map(Number);
+      return {column, file: sources[f][0], function: name, line};
+    });
+    if (frames.length > 32) trace.backtraceOmitted = frames.length - 32;
+  }
   if (globalThis.process?.env?.SHIKI_DIAGNOSTIC_FORMAT === "json" && sources[file]) {
     const end = start + Number(e.span.split(":")[2]) - Number(e.span.split(":")[1]);
     const position = byte => locate(sources, file, byte, "").split(":").slice(-2).map(Number);
     const [line, column] = position(start);
     const [endLine, endColumn] = position(end);
     const message = e.message.slice((e.span + ": error[" + e.code + "]: ").length);
-    writeError(JSON.stringify({code: e.code, column, endColumn, endLine, line, message,
+    writeError(JSON.stringify({...trace, code: e.code, column, endColumn, endLine, line, message,
       schemaVersion: 1, severity: "error", span: {endByte: end, file: sources[file][0], startByte: start},
       suggestedFixes: []}) + "\n");
   } else {
     writeError(locate(sources, file, start, e.span) + e.message.slice(e.span.length) + "\n");
+    if (trace.backtrace && (mode === "full" || trace.backtrace.length > 1)) {
+      writeError("stack backtrace:\n");
+      trace.backtrace.forEach((f, i) => writeError("  " + i + ": " + f.function + " at " + f.file + ":" + f.line + ":" + f.column + "\n"));
+      if (trace.backtraceOmitted) writeError("  ... " + trace.backtraceOmitted + " more frame(s) omitted\n");
+    }
   }
   if (globalThis.process) globalThis.process.exitCode = 1;
 }
@@ -109,11 +126,15 @@ function locate(sources, file, byte, fallback) {
 const CALL_LIMIT = 10000;
 const VALUE_LIMIT = 100000;
 let entered = "0:0:0";
-function enter(parent, span) {
-  if (parent.depth >= CALL_LIMIT) fail(span, "SHK-R005", "call depth limit exceeded");
+function enter(parent, span, internal = false) {
+  if (!internal && parent.depth >= CALL_LIMIT) fail(parent.cursorSite ?? span, "SHK-R005", "call depth limit exceeded");
   entered = span;
   if (parent.scope !== undefined) tick(parent, span);
-  return { parent, depth: parent.depth + 1, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, task: parent.task ?? (parent.task = newTask(null)), span };
+  // Core implements builtins with ordinary frames. A lazy callback still
+  // belongs to the authored consumer, including across nested adapters.
+  return { parent, depth: parent.depth + (internal ? 0 : 1),
+    cursorSite: internal ? parent.cursorSite ?? parent.call : undefined,
+    cursorDepth: internal ? parent.cursorDepth : undefined, emit: parent.emit, error: parent.error, workers: parent.workers, host: parent.host, operations: parent.operations, scope: parent.scope, task: parent.task ?? (parent.task = newTask(null)), span };
 }
 function leave(parent, result) {
   entered = parent.span ?? "0:0:0";
@@ -136,7 +157,15 @@ function debugTrace(label, value, shape) {
   return value;
 }
 function echo(ctx, value, newline, span, error = false, shape = undefined) {
-  try { (error ? (ctx.error ?? writeError) : ctx.emit)(display(value, shape) + (newline ? "\n" : ""), ctx, span); }
+  const emit = error ? (ctx.error ?? writeError) : ctx.emit;
+  try {
+    // A small DAG may render exponentially. Bound rendering itself before
+    // constructing the complete string. The sink counts exact UTF-8 bytes.
+    if (emit.capture) {
+      showValue({ push(...parts) { emit(parts.join(""), ctx, span); } }, value, shape);
+      if (newline) emit("\n", ctx, span);
+    } else emit(display(value, shape) + (newline ? "\n" : ""), ctx, span);
+  }
   catch (e) {
     e = overflow(e, span);
     if (e.code?.startsWith?.("SHK-")) throw e;
@@ -152,6 +181,7 @@ function withConsole(ctx, span, body, handler) {
         if (bytes > 65536) fail(site, "SHK-R006", "Console.capture exceeds 64 KiB");
         output += text;
       };
+  emit.capture = !handler;
   const result = invoke({ ...ctx, emit, error: emit }, body, span);
   return handler ? result : variant("@tuple", [result, output], span);
 }
@@ -164,6 +194,7 @@ async function withConsoleAsync(ctx, span, job, handler) {
         if (bytes > 65536) fail(site, "SHK-R006", "Console.capture exceeds 64 KiB");
         output += text;
       };
+  emit.capture = !handler;
   const result = await runJob({ ...ctx, emit, error: emit }, job, span);
   return handler ? result : variant("@tuple", [result, output], span);
 }
@@ -202,7 +233,9 @@ let writeOutput = text => {
   else console.log(text.replace(/\n$/, ""));
 };
 let nextTask = 1;
-function newTask(parent) { return { id: nextTask++, parent, iterations: 0 }; }
+function newTask(parent) {
+  return { id: nextTask++, parent, iterations: 0, $handlers: parent?.$handlers };
+}
 function root(host) { return { host, depth: 0, workers: 1, emit: writeOutput, task: newTask(null) }; }
 // Cancellation (ADR 0172). A task inside `Task.timeout`, `Task.select` or
 // `Task.join` runs in a scope: `{ parent, end, waiters }` for a deadline
@@ -487,6 +520,150 @@ async function taskAll(ctx, items, limit, worker, span) {
   return array(values, span);
 }
 
+// A worker expression constructs a job in its parent's context. Evaluate
+// the entire batch left-to-right before starting any of its tasks.
+async function coreWorkers(ctx, items, limit, worker, span) {
+  const width = Number(limit);
+  if (!(width >= 1 && width <= 32)) fail(span, "SHK-R005", "Task.all limit must be 1..32");
+  const values = [];
+  for (let start = 0; start < items.length; start += width) {
+    check(ctx, span);
+    const jobs = [];
+    for (const item of items.slice(start, start + width)) jobs.push(await worker(ctx, item));
+    values.push(...await join(ctx, jobs, span));
+  }
+  return array(values, span);
+}
+
+function* coreYield(value, close) {
+  let resumed = false;
+  try { yield value; resumed = true; }
+  finally { if (!resumed) throw close; }
+}
+
+function corePull(cursor, span) {
+  const next = cursor.next();
+  return next.done ? variant("None", [], span)
+    : variant("Some", [variant("@tuple", [next.value, cursor], span)], span);
+}
+
+// Exported Core iterators carry the prelude's persistent run/state pair.
+// A JS traversal has its own task and closes all suspended frames in LIFO order.
+function* coreTraversal(it, ctx, span) {
+  const key = coreIter(ctx, "iter.open", span);
+  let { run, state } = it.fields;
+  try {
+    for (;;) {
+      coreIter(ctx, "iter.enter", span, key);
+      const step = run(ctx, 0n, state);
+      coreIter(ctx, "iter.leave", span, key);
+      if (step.tag.endsWith("::WgSame")) state = step.fields[1];
+      else if (step.tag.endsWith("::WgNew")) ({run, state} = step.fields[1].fields);
+      else return;
+      yield step.fields[0];
+    }
+  } finally {
+    let id, error;
+    while ((id = coreIter(ctx, "iter.last", span, key))) {
+      try { coreIter(ctx, "iter.drop", span, id); }
+      catch (e) { error ??= e; }
+    }
+    if (error) throw error;
+  }
+}
+
+// Preserve the synchronous ABI for ordinary callers and provide a
+// cooperative entry when a scoped mutex update runs under a deadline.
+function coreClosure(fn, env, span) {
+  const f = aggregate((ctx, ...args) => fn(ctx, env, ...args), env, span);
+  if (fn.$task) f.$task = (ctx, ...args) => fn.$task(ctx, env, ...args);
+  return f;
+}
+
+// The source array already includes the iterator's one value layer.
+// Empty iterators and ranges have no array, but still count as one value.
+function coreSource(fn, env, span) {
+  const run = aggregate((ctx, ...args) => fn(ctx, env, ...args), env, span, 0);
+  run[depth] ||= 1;
+  return run;
+}
+// A chain, zip or flat_map opens a child only when pulled. The rest of
+// the stages on that input reuse its cursor (ADR 0177).
+function coreBranch(fn, env, span) {
+  return aggregate((ctx, what, state) =>
+    fn(what === 0n ? childCursor(ctx, ctx.call ?? span) : ctx, env, what, state), env, span);
+}
+
+// A Core traversal owns the suspended generators it pulled (ADR 0367).
+// Handles cross Int registers, including scalar-promoted loop parameters.
+// The frame itself stays in the pull closure until resume or early drop.
+function coreIter(ctx, op, span, id, pull) {
+  const cursors = ctx.task.cursors ??= { next: 1n, nodes: new Map() };
+  const { nodes } = cursors;
+  const node = nodes.get(id);
+  switch (op) {
+    case "iter.open": {
+      const key = cursors.next++;
+      nodes.set(key, { stack: [] });
+      return key;
+    }
+    case "iter.enter":
+      node.outer = cursors.current;
+      cursors.current = node;
+      return;
+    case "iter.leave":
+    case "iter.last":
+      if (cursors.current === node) {
+        cursors.current = node.outer;
+        node.outer = undefined;
+      }
+      if (op === "iter.leave") return;
+      while (node.stack.length) {
+        const key = node.stack.pop();
+        if (nodes.get(key)?.pull) return key;
+        nodes.delete(key);
+      }
+      nodes.delete(id);
+      return 0n;
+    case "iter.begin": {
+      if (!cursors.current) return 0n;
+      const key = cursors.next++;
+      cursors.current.stack.push(key);
+      nodes.set(key, {});
+      return key;
+    }
+    case "iter.suspend":
+      if (id) node.pull = pull;
+      return;
+    case "iter.resume":
+      if (!id) return 0n;
+      if (!node?.pull) return 1n;
+      node.pull = undefined;
+      if (node.closing) { nodes.delete(id); return -1n; }
+      return 0n;
+    case "iter.drop":
+      node.closing = true;
+      try { node.pull({ ...ctx, call: span }); }
+      finally { nodes.delete(id); }
+      return;
+  }
+}
+
+// Task.run drives one frame for main or an indirect async call. Unlike a
+// group it neither charges a worker nor buffers output.
+async function coreRun(ctx, span) {
+  const task = ctx.task;
+  const [job] = task.jobs;
+  task.jobs = [];
+  task.results = [await runJob({ ...ctx, task: newTask(task) }, job, span)];
+  return 0n;
+}
+async function coreHandle(ctx, op, span, job, handler) {
+  const task = newTask(ctx.task);
+  task.$handlers = { op, active: true, handler, next: task.$handlers ?? null };
+  return runJob({ ...ctx, task }, job, span);
+}
+
 // Core coroutines return a frame, never a Promise. A blocking operation
 // returns -2 once and consumes its answer on the retry edge (ADR 0351).
 // Keep that answer on the task, shared by nested awaits, private to a job.
@@ -558,21 +735,11 @@ function coreTask(ctx, span, op, a, b, count, limit) {
     task.answer = undefined;
     return status;
   }
-  if (op === "Task.sleep") {
-    const max = Math.max(10000, ctx.host?.timeout_ms ?? 10000);
-    if (a < 0n || a > BigInt(max)) {
-      const duration = max % 1000 === 0 ? max / 1000 + " seconds" : max + " ms";
-      task.error = a < 0n ? "negative duration" : "duration exceeds " + duration + "; raise timeout_ms in the policy";
-      return -1n;
-    }
-    task.pending = wait(ctx, clock() + Number(a)).then(() => 0n);
-  } else {
-    if (a === 3n) {
-      if (b < 1n || b > 32n) fail(span, "SHK-R005", "Task.all limit must be 1..32");
-      if ((task.jobs?.length ?? 0) < Number(b)) return 0n;
-    }
-    task.pending = coreGroup(ctx, span, a, b);
+  if (a === 3n) {
+    if (b < 1n || b > 32n) fail(span, "SHK-R005", "Task.all limit must be 1..32");
+    if ((task.jobs?.length ?? 0) < Number(b)) return 0n;
   }
+  task.pending = coreGroup(ctx, span, a, b);
   return -2n;
 }
 
@@ -1042,6 +1209,8 @@ function ownedPlaceMethod(ctx, value, path, op, args, span) {
   return fresh;
 }
 function record(name, fields, span) {
+  if (name === "<prelude>::WgIter" || name === "std::wasmgc_prelude::WgIter")
+    return claim({ name, fields, [depth]: fields.run[depth] }, [fields.run, fields.state]);
   if (name === "<prelude>::WgEnumMap")
     return claim({ name, fields, [depth]: fields.items[depth] }, [fields.keys, fields.items]);
   const parts = Object.values(fields);
@@ -1051,6 +1220,10 @@ function fieldOrder(value) {
   return value.names.map((_, i) => i).sort((a, b) => compare(value.names[a], value.names[b]));
 }
 function variant(tag, fields, span, names, ordinal) {
+  // Tree shape and the prelude's fallible return wrapper are private.
+  // Only the enclosing Map, Set or heap adds a layer to its payloads.
+  if (/^(?:<prelude>|std::wasmgc_prelude)::Wg(?:Node|Empty|Ok)$/.test(tag))
+    return claim(aggregate({ tag, fields, ordinal }, fields, span, 0), fields);
   // Braun branches cache payload depth. Only the deque adds a level.
   if (tag === "<prelude>::WgBranch" || tag === "std::wasmgc_prelude::WgBranch" ||
       tag === "<prelude>::WgTip" || tag === "std::wasmgc_prelude::WgTip") {
@@ -1937,7 +2110,7 @@ const dynValue = Symbol("dyn");
 // Core programs keep collections in the types of ir/prelude.shiki. A tree
 // node holds its height, size, key, value and two subtrees.
 const CORE_COLLECTIONS = new Map(["<prelude>", "std::wasmgc_prelude"].flatMap(m =>
-  ["Map", "Set", "Deque", "EnumSet", "KeyHeap"].map(kind => [m + "::Wg" + kind, kind])));
+  ["Map", "Set", "Deque", "EnumSet", "Heap", "KeyHeap"].map(kind => [m + "::Wg" + kind, kind])));
 function* treeNodes(tree) {
   const parents = [];
   while (parents.length || tree.fields.length) {
@@ -1947,13 +2120,16 @@ function* treeNodes(tree) {
     tree = tree.fields[5];
   }
 }
-function showCoreCollection(out, kind, { root }, shape) {
-  // JS keeps WgKeyHeap on the AVL path. In-order traversal already has
-  // priority and FIFO order, without another call to the key function.
-  if (kind === "KeyHeap") {
+function showCoreCollection(out, kind, { root, items, direction }, shape) {
+  if (kind === "Heap" || kind === "KeyHeap") {
     const item = shape?.f?.root?.v?.WgNode?.[3];
     out.push("BinaryHeap[");
-    showItems(out, treeNodes(root), node => showNested(out, node[3], item));
+    // A keyed tree is already in priority order. The Int fast path
+    // stores a binary heap in an array, which must remain unmodified.
+    if (direction) {
+      const ordered = [...items].sort((a, b) => a === b ? 0 : (a < b) === (direction > 0n) ? -1 : 1);
+      showItems(out, ordered, x => showNested(out, x, item));
+    } else showItems(out, treeNodes(root), node => showNested(out, node[3], item));
     return out.push("]");
   }
   out.push(kind);
@@ -2100,7 +2276,9 @@ function showValue(out, value, shape) {
       });
       return out.push(" }");
     }
-    if (value.fields.length === 1 && !value.fields[0]?.name?.startsWith("@quantity:") && !value.fields[0]?.name?.startsWith("@quantity_f32:") && value.fields[0]?.name?.split("::").at(-1).includes("@")) return showValue(out, value.fields[0], fields?.[0]);
+    // Only E@V is a hidden named payload. A leading @ marks a Core type.
+    if (value.fields.length === 1 && value.fields[0]?.name?.split("::").at(-1).indexOf("@") > 0)
+      return showValue(out, value.fields[0], fields?.[0]);
     out.push(name);
     if (!value.fields.length) return;
     out.push("(");
@@ -2602,6 +2780,8 @@ function iterable(value, ctx = hookRoot, span = "0:0:0") {
   if (value.queue === "Deque") return queueItems(value, ctx, span);
   // @with soaValue
   if (value.soa) return soaRows(value);
+  // @with ~::WgIter
+  if (value.name === "<prelude>::WgIter") return coreTraversal(value, ctx, span);
   if (value.iterate) return value.iterate(ctx);
   if (value instanceof Set || value instanceof Map) {
     const cache = sortedKeys(value);

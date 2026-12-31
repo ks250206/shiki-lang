@@ -4608,10 +4608,26 @@ fn has_codec_text(text: String) -> Bool {
 // Inspect the checked package. A mention in a string or a comment cannot
 // request codecs, and whitespace between a receiver and its member is legal.
 pub fn checked_codecs(c: infer.Checked) -> Bool {
+  let mut table: Map[Int, Ty] = Map.new()
   for md in c.g.modules {
     if md.path == "std.serde" || md.path == "std.csv" { continue }
-    if module_codecs(md) {
-      return true
+    for e in md.program.arena {
+      if let ast.Syntax.Expr(ast.ExprKind.Call(n)) = e.kind {
+        if !generated_call(n.text) { continue }
+        // The JS runtime decodes primitives and their arrays directly.
+        // Keep specialization for named types, generic calls and custom codecs.
+        if n.text == "Json.decode" {
+          if table.is_empty() {
+            for (l, t) in c.types { table = table.insert(resolve.packed(l), t) }
+          }
+          if let Some(Ty.TyResult(t, _)) = table.get(resolve.packed(resolve.at(md.file, e.span))) {
+            let mut item = t
+            while let Ty.TyArray(element) = item { item = element }
+            if [Ty.TyInt, Ty.TyF64, Ty.TyChar, Ty.TyBool, Ty.TyString].contains(item) { continue }
+          }
+        }
+        return true
+      }
     }
   }
   false

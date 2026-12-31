@@ -1,4 +1,4 @@
-//! ADR 0464 §2.1–2. Keep the interpreter, explicit AST emitter and both Core
+//! ADR 0464 §2.1–3. Keep the interpreter, explicit AST emitter and both Core
 //! emitters distinct. A Stage 2 frontend can hand generation back to Rust.
 #![cfg(not(target_family = "wasm"))]
 
@@ -14,6 +14,7 @@ enum Emitter {
     Legacy,
     Rust,
     Stage2,
+    Embedded,
 }
 use Emitter::*;
 
@@ -21,6 +22,14 @@ fn stage2() -> Option<PathBuf> {
     env::var_os("SHIKI_TEST_STAGE2")
         .or_else(|| env::var_os("SHIKI_STAGE2_BIN"))
         .map(|p| fs::canonicalize(p).unwrap())
+}
+
+fn available(emitter: Emitter) -> bool {
+    match emitter {
+        Stage2 => stage2().is_some(),
+        Embedded => cfg!(shiki_embedded_stage2),
+        Legacy | Rust => true,
+    }
 }
 
 fn shiki(dir: &Path, emitter: Emitter) -> Command {
@@ -40,7 +49,7 @@ fn shiki(dir: &Path, emitter: Emitter) -> Command {
     }
     if emitter == Stage2 {
         cmd.env("SHIKI_STAGE2_BIN", stage2().unwrap());
-    } else {
+    } else if emitter != Embedded {
         cmd.env("SHIKI_FRONTEND", "stage0");
     }
     cmd
@@ -80,7 +89,7 @@ fn build(dir: &Path, emitter: Emitter, package: bool, gap: Option<&str>) {
     assert_eq!(row["requestedPipeline"], pipeline, "{row}");
     // TypeScript bindings always use the host driver, even with an
     // external compiler selected for preflight.
-    let direct = emitter == Stage2 && !package;
+    let direct = matches!(emitter, Stage2 | Embedded) && !package;
     assert_eq!(
         row["frontend"],
         if direct { "stage2" } else { "stage0" },
@@ -116,10 +125,9 @@ fn build(dir: &Path, emitter: Emitter, package: bool, gap: Option<&str>) {
     );
 }
 
-// Each gap names the exact rejection expected from Rust and Stage 2,
-// respectively. A supported case must produce the same exit, output and
-// diagnostic (including the authored byte span) on all available paths.
-fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>, gaps: [Option<&str>; 2]) {
+// Compare exit, output and diagnostic (including the authored byte span)
+// on all available paths.
+fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let source = fs::read_to_string(
@@ -159,19 +167,13 @@ fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>, gaps: [Option<&s
     } else {
         assert!(reference.stderr.is_empty(), "{reference:?}");
     }
-    // Embedded standalone builds may select the host shortcut. Only an
-    // external Stage 2 guarantees the separate package driver here.
-    for (emitter, gap) in [(Legacy, None), (Rust, gaps[0]), (Stage2, gaps[1])] {
-        if emitter == Stage2 && stage2().is_none() {
+    for emitter in [Legacy, Rust, Stage2, Embedded] {
+        if !available(emitter) {
             continue;
         }
         let output = dir.join("out.mjs");
         let _ = fs::remove_file(&output);
-        build(dir, emitter, false, gap);
-        if gap.is_some() {
-            assert!(!output.exists());
-            continue;
-        }
+        build(dir, emitter, false, None);
         let js = fs::read_to_string(output).unwrap();
         assert!(js.contains("import.meta.main"));
         let actual = node(dir, &[&["out.mjs"][..], args].concat());
@@ -231,6 +233,20 @@ fn parity(name: &str, stdout: &str, trap: Option<(&str, &str)>, gaps: [Option<&s
                 assert!(!js.contains("function dbTask("));
             }
             "boundary" => check_import(dir, "./out.mjs", CONSTRUCTOR, ""),
+            "cursors" => check_import(
+                dir,
+                "./out.mjs",
+                r#"
+const sequence = m.numbers();
+for (let i=0; i<2; i++) {
+  const it = sequence[Symbol.iterator]();
+  assert.equal(it.next().value, 1n);
+  assert.equal(it.next().value, 2n);
+  assert.equal(it.return().done, true);
+}
+"#,
+                "",
+            ),
             "async" => check_import(dir, "./out.mjs", PROMISE, stdout),
             _ => {}
         }
@@ -318,7 +334,6 @@ fn values_places_and_closures() {
         "places",
         "([1, 2], Row { xs: [1, 8] }, Some([\"a\", \"b\"]))\n",
         None,
-        [None; 2],
     );
 }
 
@@ -328,23 +343,57 @@ fn traps_and_cleanup() {
         "checked",
         "before\ncleanup\n",
         Some(("SHK-R001", "Int.MAX + 1")),
-        [None; 2],
     );
+    parity("contract", "3\ncleanup\n", Some(("SHK-R004", "n > 0")));
+    parity("depth", "", Some(("SHK-R005", "count")));
+}
+
+#[test]
+fn never_in_a_value_branch() {
+    parity("never", "2\n", None);
+}
+
+#[test]
+fn heap_display_padding_and_nested_complex_quantity() {
     parity(
-        "contract",
-        "3\ncleanup\n",
-        Some(("SHK-R004", "n > 0")),
-        [None; 2],
+        "display",
+        "BinaryHeap[1, 3]\n  <n>\nSome(Complex(3, -4) Ohm)\n",
+        None,
     );
-    parity("depth", "", Some(("SHK-R005", "count")), [None; 2]);
+}
+
+#[test]
+fn lazy_callback_depth_names_the_consumer() {
+    parity("lazy_depth", "", Some(("SHK-R005", "it.sum()")));
+}
+
+#[test]
+fn deadlines_reach_sync_handler_and_closure_loops() {
+    parity(
+        "timed_callbacks",
+        "Err(\"timeout\")\nErr(\"timeout\")\n",
+        None,
+    );
+}
+
+#[test]
+fn channel_limits_count_logical_entries() {
+    parity(
+        "channel_limits",
+        r#"("Map", 3855, true, false)
+("Set", 7281, true, false)
+("Quantity", 7281, true, false)
+"#,
+        None,
+    );
 }
 
 #[test]
 fn synchronous_gaps_1195() {
-    parity("traits", "7m\n", None, [None; 2]);
-    parity("generated", "12\n", None, [None; 2]);
-    parity("boundary", "23\n", None, [None; 2]);
-    parity("codec", "{\"Message\":[{\"n\":2}]}\n", None, [None; 2]);
+    parity("traits", "7m\n", None);
+    parity("generated", "12\n", None);
+    parity("boundary", "23\n", None);
+    parity("codec", "{\"Message\":[{\"n\":2}]}\n", None);
 }
 
 #[test]
@@ -356,7 +405,6 @@ fn enum_collections_and_variant_shapes() {
 {"Pair":[2,{"keys":["Z","M"]}]}
 "#,
         None,
-        [None; 2],
     );
 }
 
@@ -368,7 +416,6 @@ fn strict_lenient_and_document_errors() {
 (Err("JSON byte 1: expected '\"'"), Err("n: expected signed 64-bit integer"), Err("n: expected decimal digits"), Err("CSV record 2, n: expected signed 64-bit integer"))
 "#,
         None,
-        [None; 2],
     );
 }
 
@@ -382,9 +429,8 @@ Ok(([4278288767, 1], 1))
 Ok([2])
 "#,
         None,
-        [None; 2],
     );
-    parity("unused", "digestOp and differentiate\n", None, [None; 2]);
+    parity("unused", "digestOp and differentiate\n", None);
     parity(
         "adapters",
         r#"Ok("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
@@ -397,27 +443,23 @@ Ok(15241578753238836750495351562536198787501905199875019052100)
 (Ok(3/2), Ok(-1.20))
 "#,
         None,
-        [None; 2],
     );
 }
 
 #[test]
 fn synchronous_columns_and_tracked_callbacks() {
-    parity("columns", "([3, 5], [false, true])\n", None, [None; 2]);
+    parity("columns", "([3, 5], [false, true])\n", None);
     parity(
         "autodiff",
         "Ok([12, 10])\nOk((21, [12, 10]))\nOk([2, 2])\nOk(12)\n",
         None,
-        [None; 2],
     );
 }
 
-// These host operations complete one request. Scheduling, generators,
-// scoped handlers, typed CLI and the Rust async emitter remain #1196.
 #[test]
 fn per_invocation_services_and_command_policy() {
-    for emitter in [Legacy, Stage2] {
-        if emitter == Stage2 && stage2().is_none() {
+    for emitter in [Legacy, Rust, Stage2, Embedded] {
+        if !available(emitter) {
             continue;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -476,9 +518,9 @@ assert.deepEqual(await m.read("item"),denied("Fs.read_text"));
                 "{result:?}"
             );
             assert_eq!(result.stdout,b"Ok(\"old\")\nOk(Some(\"ok\"))\ntrue\nfalse\nErr(\"permission denied: Db.execute\")\nErr(\"permission denied: Db.query\")\n");
-            if emitter == Stage2 {
+            if matches!(emitter, Stage2 | Embedded) {
                 let trace = dir.join("run.jsonl");
-                let command = shiki(dir, Stage2)
+                let command = shiki(dir, emitter)
                     .env("SHIKI_JS_ACCESS", "ok")
                     .env("SHIKI_PIPELINE_TRACE", &trace)
                     .args([
@@ -514,24 +556,104 @@ assert.deepEqual(await m.read("item"),denied("Fs.read_text"));
 }
 
 #[test]
-fn async_host_gap_1196() {
+fn async_cli_arguments() {
+    parity("async", "[\"a\", \"b c\"]\n", None);
+}
+
+#[test]
+fn scoped_tasks_and_channel_close() {
     parity(
-        "async",
-        "[\"a\", \"b c\"]\n",
+        "suspension",
+        "Ok(None)\nreader closed\n[21, 7]\n42\nOk(\"virtual\")\n(Ok(()), Ok(()))\n(Ok(Some(17)), Ok(Some(\"hi\")))\n",
         None,
-        [
-            Some("async function"),
-            Some("unsupported Core async operation Cli.args"),
-        ],
+    );
+    parity(
+        "handler_fault",
+        "leaving read\nleaving main\n",
+        Some(("SHK-R002", "1 / n")),
     );
 }
 
 #[test]
+fn lazy_generator_traversal_and_drop() {
+    parity("cursors", "[2, 4]\n2\nSome(2)\n", None);
+    parity("drop_cursor", "1\n", Some(("SHK-R002", "1 / 0")));
+}
+
+#[test]
+fn select_turns_and_cancelled_cleanup() {
+    for (source, expected) in [
+        (
+            include_str!("fixtures/native_async/select_order.shiki"),
+            "[0, 0, 0, 0, 0, 40]\nbranch 0\n(0, 0)\n(0, 0)\n",
+        ),
+        (
+            include_str!("fixtures/native_async/select_cleanup.shiki"),
+            "loser defer\n(0, 1)\nmain done\n",
+        ),
+        (
+            r#"async fn slow() -> Int effects { Async, Clock, Console } {
+  defer { println("cleanup") }
+  errdefer { println("cancelled") }
+  await Task.sleep(5000)
+  1
+}
+async fn main() effects { Async, Clock, Console } {
+  println(await Task.timeout(100, slow()))
+}"#,
+            "cancelled\ncleanup\nErr(\"timeout\")\n",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        for emitter in [Rust, Stage2, Embedded] {
+            if !available(emitter) {
+                continue;
+            }
+            build(dir, emitter, false, None);
+            let out = node(dir, &["out.mjs"]);
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "{emitter:?}: {out:?}"
+            );
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn postfix_await_on_an_indirect_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"
+async fn apply(f: async fn(Int) -> Int effects { Async }) -> Int effects { Async } {
+  f(20).await + 2
+}
+async fn main() effects { Async, Console } {
+  println(apply(async fn(n: Int) -> Int effects { Async } { 2 * n }).await)
+}
+"#,
+    )
+    .unwrap();
+    for emitter in [Stage2, Embedded] {
+        if available(emitter) {
+            build(dir, emitter, false, None);
+            let out = node(dir, &["out.mjs"]);
+            assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+            assert_eq!(out.stdout, b"42\n");
+        }
+    }
+}
+
+#[test]
 fn roots_and_typescript_package() {
-    parity("exports", "42\n", None, [None; 2]);
+    parity("exports", "42\n", None);
     let mut baseline = None;
-    for emitter in [Legacy, Rust, Stage2] {
-        if emitter == Stage2 && stage2().is_none() {
+    for emitter in [Legacy, Rust, Stage2, Embedded] {
+        if !available(emitter) {
             continue;
         }
         let tmp = tempfile::tempdir().unwrap();
@@ -586,7 +708,7 @@ fn indirect_host_calls_observe_results_and_order() {
         let run = |emitter, target: &str, extra: &[&str]| {
             fs::write(dir.join("item"), "old").unwrap();
             let mut cmd = shiki(dir, emitter);
-            if emitter == Stage2 {
+            if matches!(emitter, Stage2 | Embedded) {
                 cmd.env("SHIKI_PIPELINE_TRACE", dir.join("trace.jsonl"));
             }
             cmd.args([
@@ -612,9 +734,9 @@ fn indirect_host_calls_observe_results_and_order() {
             ("Ok(\"old\")\n".repeat(3) + tail).as_bytes()
         );
         assert_eq!(run(Legacy, "js", &["--pipeline", "legacy"]), reference);
-        assert_eq!(run(Rust, "js", &[]), reference);
-        if stage2().is_some() {
-            assert_eq!(run(Stage2, "js", &[]), reference);
+        assert_eq!(run(Rust, "js", &["--pipeline", "core"]), reference);
+        for emitter in [Stage2, Embedded].into_iter().filter(|&e| available(e)) {
+            assert_eq!(run(emitter, "js", &["--pipeline", "core"]), reference);
             let trace = dir.join("trace.jsonl");
             let row: Value = serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
             assert_eq!(row["actualRoute"], "core", "{row}");
@@ -660,8 +782,8 @@ fn fixed_width_compound_overflow_in_commands_and_bindings() {
         let diag: Value = serde_json::from_slice(&reference.stderr).unwrap();
         assert_eq!(diag["code"], "SHK-R001");
         assert_eq!(run(Rust, "js"), reference);
-        if stage2().is_some() {
-            assert_eq!(run(Stage2, "js"), reference);
+        for emitter in [Stage2, Embedded].into_iter().filter(|&e| available(e)) {
+            assert_eq!(run(emitter, "js"), reference);
         }
         build(dir, Rust, false, Some("fixed width arithmetic"));
         let pkg = shiki(dir, Rust)
@@ -711,7 +833,7 @@ fn adapter_callback_traps_keep_the_fault_and_call_site() {
             "SHK-R012",
         ),
     ] {
-        callback_trap(setup, "", call, code, &[Rust, Stage2]);
+        callback_trap(setup, "", call, code, &[Rust, Stage2, Embedded]);
     }
     // Stage 2 lowers these through the prelude. Rust invokes JS adapters.
     callback_trap(
@@ -758,7 +880,7 @@ fn callback_trap(setup: &str, local: &str, call: &str, code: &str, emitters: &[E
     let diag: Value = serde_json::from_slice(&reference.stderr).unwrap();
     assert_eq!(diag["code"], code, "{call}: {diag}");
     for &emitter in emitters {
-        if emitter == Stage2 && stage2().is_none() {
+        if !available(emitter) {
             continue;
         }
         build(dir, emitter, false, None);

@@ -1,0 +1,21 @@
+pub generator fn numbers() -> Iterator[Int] {
+  yield 1
+  yield 2
+  assert false
+}
+
+generator fn doubled() -> Iterator[Int] {
+  for n in numbers() {
+    yield 2 * n
+  }
+}
+
+fn main() effects { Console } {
+  let series = doubled()
+  println(series.take(2).collect())
+  for i in series {
+    println(i)
+    break
+  }
+  println(series.first())
+}

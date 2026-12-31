@@ -1,0 +1,3 @@
+fn stop() -> Never { panic("x") }
+fn pick(b: Bool) -> Int { if b { 2 } else { stop() } }
+fn main() effects { Console } { println(pick(true)) }

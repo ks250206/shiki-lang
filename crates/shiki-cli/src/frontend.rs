@@ -470,11 +470,14 @@ fn ordinary_standalone(source: &str) -> bool {
     match crate::stage2_detect::standalone_need(source) {
         StandaloneNeed::Nothing => true,
         StandaloneNeed::Stage2 => false,
-        StandaloneNeed::Confirmation => {
-            primary() == "stage2"
-                && requires_stage2_query(&[("@".to_owned(), source.to_owned())], &[]).is_none()
-        }
+        StandaloneNeed::Confirmation => confirmed_stage0(source),
     }
+}
+
+#[cfg(any(shiki_embedded_stage2, test))]
+fn confirmed_stage0(source: &str) -> bool {
+    primary() == "stage2"
+        && requires_stage2_query(&[("@".to_owned(), source.to_owned())], &[]).is_none()
 }
 
 /// The Stage 0-only guidance of this run. A source tree or an embedded
@@ -1348,9 +1351,8 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
     ) {
         return None;
     }
-    // Other Native builds use the Stage 2 package driver. Some run and
-    // JS requests still use the shared checked driver, with Stage 2
-    // translations before the frozen parser consumes the sources.
+    // Use the same package driver for embedded and external Core. The
+    // standalone shortcuts below only apply to the embedded driver.
     #[cfg(any(shiki_embedded_stage2, test))]
     if env::var_os("SHIKI_STAGE2_BIN").is_none() && matches!(cmd, "run" | "build") {
         if !host
@@ -1370,9 +1372,14 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
             crate::pipeline::handoff();
             return None;
         }
+        // Stage 0 syntax alone does not imply that the host can lower
+        // the program. Plain JS and native requests need the same Core
+        // emitter as external Stage 2, including for auto and strict Core.
+        // Preserve the Stage B compatibility check for generated code
+        // that only the host checker accepts (ADR 0389).
         if !host
             && !native_build
-            && matches!(target, Some("native" | "js") | None)
+            && matches!(target, Some("native" | "js"))
             && !flags.iter().any(|f| {
                 matches!(
                     f.as_str(),
@@ -1386,23 +1393,25 @@ fn request(args: &[String], mut host: bool, pipeline: Requested) -> Option<(Vec<
                 )
             })
             && Path::new(path).is_file()
+            && let Ok(source) = std::fs::read_to_string(path)
+            && crate::stage2_detect::standalone_need(&source)
+                == crate::stage2_detect::StandaloneNeed::Confirmation
+            && !source.contains("par_")
+            && !source.contains("Parallel")
+            && !(target == Some("js")
+                && [
+                    "Soa",
+                    "async",
+                    "generator",
+                    "std.sync",
+                    "Console.capture",
+                    "Console.handle",
+                ]
+                .iter()
+                .any(|hint| source.contains(hint)))
+            && confirmed_stage0(&source)
         {
-            let source = std::fs::read_to_string(path).unwrap_or_default();
-            if ordinary_standalone(&source) {
-                let imports = crate::imports::parse_imports(&source).unwrap_or_default();
-                // Parallel programs and JS Soa lowering need the embedded Core route.
-                // This is only a routing hint. Both checkers resolve the receiver.
-                if !source.contains("par_")
-                    && !source.contains("Parallel")
-                    && !(target == Some("js") && source.contains("Soa"))
-                    && (target == Some("js")
-                        || !imports.iter().any(|i| {
-                            shiki_compiler::compiler_host::provider_source(&i.path).is_some()
-                        }))
-                {
-                    host = true;
-                }
-            }
+            return None;
         }
         // Keep Phase 7's fast path for ordinary, standalone Stage 0 input.
         // `linear`, `dyn`, imports, Map updates, etc. never bypass Stage 2, and
@@ -1520,6 +1529,24 @@ mod tests {
             let (args, preflight) = route(&line).unwrap();
             assert!(!preflight, "{line}");
             assert_eq!(args[0], "build");
+        }
+    }
+
+    #[test]
+    fn plain_compiled_requests_use_the_self_hosted_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ordinary.shiki");
+        std::fs::write(&path, "fn main() {}").unwrap();
+        for command in [
+            "build --target js",
+            "run --target js",
+            "run --target native",
+        ] {
+            for pipeline in [Requested::Auto, Requested::Core] {
+                let mut args: Vec<_> = command.split_whitespace().map(String::from).collect();
+                args.push(path.display().to_string());
+                assert_eq!(request(&args, false, pipeline), Some((args, false)));
+            }
         }
     }
 

@@ -425,7 +425,7 @@ fn protect(cx: Context, initial: State, at: ir.Span) -> Result[State, Problem] {
 fn emit(cx: Context, s: State, at: ir.Span, t: Ty, op: Op) -> Out {
   let ready = if ir.behavior(op) == ir.Behavior.Total { s } else { protect(cx, s, at)? }
   // Keep the unwind edge of a diverging operation, but no normal successor.
-  if cx.p.table.wasm && t == Ty.Never && match op { Op.Call(_, _, _) | Op.Perform(_, _) | Op.Field(_, _) | Op.Index(_, _) => true, _ => false } {
+  if cx.p.table.language.diverging && t == Ty.Never && match op { Op.Call(_, _, _) | Op.Perform(_, _) | Op.Handle(_, _, _) | Op.HandleGroup(_, _, _) | Op.Field(_, _) | Op.Index(_, _) => true, _ => false } {
     let (end, _) = cfg.emit(ready, at, t, op)
     return Ok((cfg.finish(end, at, Exit.Unreachable), -1))
   }
@@ -1218,7 +1218,13 @@ fn assign_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, old: Int
     Some(p) if mono.close(cx.p, p, at)? == t => p,
     _ => place_type(cx, t, operand, at)?,
   }
-  operator(cx, s, at, t, op, left, operand, [old, rhs])
+  // A compound assignment through a trait bound is elaborated as a
+  // method call at the right operand. Concrete arithmetic uses the place.
+  let span = match cx.p.types.get(hir.key(site(cx, id))) {
+    Some(types.Ty.TyParam(_)) if cx.p.table.host.javascript => site(cx, id),
+    _ => at,
+  }
+  operator(cx, s, span, t, op, left, operand, [old, rhs])
 }
 
 fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: Int) -> Out {
@@ -1233,6 +1239,11 @@ fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: 
     if (cx.p.table.fixed || cx.p.table.host.javascript) && has_field(cx, types.Ty.TyNamed("std.exact.BigInt", []), "canonical") {
       let (s, text) = cfg.emit(s, at, Ty.String, Op.Field(value, 0))
       let (s, v) = prelude_apply(cx, s, at, "exact_neg", [types.Ty.TyString], [text], types.Ty.TyString)?
+      // A new minus sign can take a valid canonical value over the limit.
+      let (s, size) = cfg.emit(s, at, Ty.Int, Op.ByteLength(v))
+      let (s, limit) = number(s, at, 1048576)
+      let (s, over) = cfg.emit(s, at, Ty.Bool, Op.Compare("gt", size, limit))
+      let s = trap_if(cx, s, at, over, "SHK-R001", "exact number exceeds 1048576 bytes")?
       return emit(cx, s, at, t, Op.Record([(0, v)]))
     }
     return exact_call(cx, s, at, operand, "neg", [value], operand)
@@ -2449,7 +2460,7 @@ fn statement(cx: Context, s: State, id: Int, stmt: Statement) -> Result[State, P
       Some(co) => yield_point(cx, co, s, id, c[0]),
       None => Err(hir.reject(at, "statement")),
     },
-    Statement.Assert if cx.p.table.native.slot_assertions || assertion_owner(cx).is_some() => lower_assert(cx, s, c[0]),
+    Statement.Assert if cx.p.table.native.slot_assertions || cx.p.table.host.javascript || assertion_owner(cx).is_some() => lower_assert(cx, s, c[0]),
     Statement.Assert => if hir.erased(cx.p, cx.file, c[0]) { Ok(s) } else { contract(cx, s, c[0], "assertion failed") },
     Statement.Discard => {
       let (s, v) = expr(cx, s, c[0])?
@@ -2716,7 +2727,7 @@ fn pull_loop(cx: Context, initial: State, at: ir.Span, c: Array[Int], spec: ast.
   let s = cfg.enter(s, header, ids, 1)
   let current = s.blocks[header].params[0].id
   let s = if traversal < 0 { s } else { traversal_step(cx, s, extent, "enter", traversal)? }
-  let (s, opt) = prelude_apply(cx, s, extent, "iter_pull", [it], [current], types.Ty.TyOption(pair))?
+  let (s, opt) = prelude_apply(cx, s, if cx.p.table.host.javascript { at } else { extent }, "iter_pull", [it], [current], types.Ty.TyOption(pair))?
   let s = if traversal < 0 { s } else { traversal_step(cx, s, extent, "leave", traversal)? }
   let run = s.blocks.len()
   let done = run + 1
@@ -7568,6 +7579,11 @@ fn render_field(cx: Context, s: State, at: ir.Span, value: Int, t: types.Ty, spe
       let (s, n) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(digits)))
       fixed_text(cx, s, at, [value, n])?
     },
+    // Apply padding to the outer Display text, as in render_spec.
+    None if cx.p.table.host.javascript => match displayed(cx, s, at, t, value)? {
+      Some(found) => found,
+      None => value_text(cx, s, at, t, value)?,
+    },
     None => value_text(cx, s, at, t, value)?,
   }
   let (s, text) = if f.group {
@@ -7721,7 +7737,7 @@ fn displayed(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Res
   if t == types.Ty.TyNamed("std.octets.Bytes", []) {
     return Ok(Some(dispatch(cx, s, t, "render", [value], Ty.String, at)?))
   }
-  if (cx.p.table.language.formatting || cx.p.table.wasm || !cx.p.table.bootstrap) && named(t) {
+  if (cx.p.table.language.formatting || cx.p.table.wasm || cx.p.table.host.javascript || !cx.p.table.bootstrap) && named(t) {
     if cx.p.methods.iter().any(fn(m: hir.Method) { m.member == "to_string" && m.interface == "Display" && hir.applies(m, t).is_some() }) {
       // A type that misses a bound of the impl has the built-in text.
       if resolve.choices(cx.p.g, t, "Display").iter().any(fn(c: resolve.Choice) { !infer.holds(cx.p.g, c) }) {
@@ -10006,6 +10022,10 @@ fn await_frame(cx: Context, co: Coro, initial: State, at: ir.Span, t: Task) -> O
   let x = pause(cx, co, State { current: pending, ..s }, at, Some(t))?
   let x = cfg.finish(x, at, Exit.Jump(cfg.edge(x, head, [], ids)))
   let s = cfg.enter(State { locals: s.locals, cleanups: initial.cleanups, ..x }, done, ids, 1)
+  // A Done payload is a block parameter, so it bypasses emit.
+  if cx.p.table.language.diverging && t.ty == Ty.Never {
+    return Ok((cfg.finish(pop_locals(s, 1), at, Exit.Unreachable), -1))
+  }
   Ok((pop_locals(s, 1), s.blocks[done].params[0].id))
 }
 
@@ -10105,8 +10125,91 @@ fn task_method(cx: Context, s: State, id: Int, n: ast.Name, receiver: types.Ty, 
   method(cx, s, receiver, n.text, bound_trait(cx, c[0], n.text), call_pick(cx, id, n, c), at)
 }
 
+// The JS scheduler can await a scoped job on the current Promise stack.
+// Build its Start frame here, while the arguments still belong to the
+// caller. Only the child may perform the operations discharged by the scope.
+fn js_scope(cx: Context, initial: State, id: Int, name: String, output: types.Ty, at: ir.Span) -> Out {
+  let args = async_sm.values(cx.arena, id)
+  let guard = name.ends_with(".with")
+  let effect = name == "effect"
+  let ty = mono.close(cx.p, output, at)?
+  let mut s = initial
+  let mut ops = cx.row.operations
+  let mut vs: Array[Int] = []
+  if guard {
+    let (next, gate) = expr(cx, s, args[0])?
+    if next.current < 0 {
+      return Ok((next, -1))
+    }
+    s = next
+    vs = [gate]
+    if typed_mutex(cx, args[0]) {
+      let (next, update) = expr(cx, s, args[1])?
+      if next.current < 0 {
+        return Ok((next, -1))
+      }
+      return perform(cx, next, at, "$scope.update", [gate, update], ty)
+    }
+  } else if effect {
+    let n = match cx.arena[args[0]].kind { Syntax.Expr(ExprKind.Var(n)) => n, _ => return Err(hir.reject(at, "operation")) }
+    let op = user_operation(cx, n.text).ok_or(hir.reject(at, "operation"))?.id.index
+    ops = ops.insert(op)
+    // As in core_js.operation, omit the target-specific imports.
+    let (next, key) = int_value(s, at, op - shapes.imports(cx.p.table).len())
+    s = next
+    vs = [key]
+  } else {
+    let mask = infer.host_handlers(name)
+    let console = name.starts_with("Console.")
+    if console {
+      for k in 0..<3 { ops = ops.insert(k) }
+    }
+    for (k, op) in shapes.imports(cx.p.table).iter().enumerate() {
+      if console && op.0 == "Console" || mask.contains(op.1) || name == "Db.handle" && op.0 == "Database" {
+        ops = ops.insert(k + 3)
+      }
+    }
+  }
+  let body = if guard || effect { 1 } else { 0 }
+  let result = if guard || name == "Console.capture" { types.parts(output)[0] } else { output }
+  let inner = Context { row: ir.Effects { operations: ops, ..cx.row }, ..cx }
+  let (next, c) = child(inner, s, args[body], result, site(cx, args[body]))?
+  let (next, poll) = poll_closure(inner, next, at, c)?
+  s = next
+  vs = vs.push(poll).push(c.start)
+  for i in body + 1..<args.len() {
+    let (next, v) = expr(cx, s, args[i])?
+    if next.current < 0 {
+      return Ok((next, -1))
+    }
+    s = next
+    vs = vs.push(v)
+  }
+  perform(cx, s, at, "$scope." + name, vs, ty)
+}
+
 fn await_task(cx: Context, initial: State, id: Int, output: types.Ty, at: ir.Span) -> Out {
   let name = task_name(cx, id)
+  if cx.p.table.host.javascript {
+    match cx.arena[id].kind {
+      Syntax.Expr(ExprKind.Handle(_)) => return js_scope(cx, initial, id, "effect", output, at),
+      Syntax.Expr(ExprKind.Call(n)) if (infer.WRAPPERS.contains(n.text) || ["Mutex.with", "Semaphore.with"].contains(n.text)) && callee(cx, n).is_none() => return js_scope(cx, initial, id, n.text, output, at),
+      _ => (),
+    }
+    // Node's operations already produce the complete Result. Await them
+    // in the poll function, without replaying a channel transfer on retry.
+    if sync_kind(name) != "" && sync_kind(name) != "wit" {
+      let (s, vs, _) = evaluate(cx, initial, id)?
+      if s.current < 0 {
+        return Ok((s, -1))
+      }
+      if name == "Channel.select" {
+        let (s, zero) = int_value(s, at, 0)
+        return perform(cx, s, at, "Channel.select_from", vs.push(zero), mono.close(cx.p, output, at)?)
+      }
+      return perform(cx, s, at, name, vs, mono.close(cx.p, output, at)?)
+    }
+  }
   if cx.p.table.host.services && async_sm.NETWORK.contains(name) {
     return network(cx, initial, id, name, output, at)
   }
@@ -10795,6 +10898,13 @@ fn event(cx: Context, s: State, at: ir.Span, status: Int, handle: Int, ty: Ty) -
 // The tasks among the arguments of a combinator, in order.
 fn tasks(cx: Context, id: Int, name: String) -> Array[Int] {
   let args = async_sm.values(cx.arena, id)
+  if cx.p.table.host.javascript {
+    match cx.arena[id].kind {
+      Syntax.Expr(ExprKind.Handle(_)) => return [args[1]],
+      Syntax.Expr(ExprKind.Call(n)) if infer.WRAPPERS.contains(n.text) => return [args[0]],
+      _ => (),
+    }
+  }
   if name == "Task.timeout" || name == "Http.while_open" || name.ends_with(".with") && !typed_mutex(cx, args[0]) {
     return [args[1]]
   }
@@ -10839,6 +10949,7 @@ fn operands(cx: Context, initial: State, id: Int, held: Array[Operand]) -> Resul
     }
   }
   for (j, arg) in (if args.len() < nested.len() { nested } else { args }).iter().enumerate() {
+    if j == 0 { if let Syntax.Expr(ExprKind.Handle(_)) = cx.arena[id].kind { continue } }
     let (next, more) = if nested.contains(arg) { operands(cx, s, arg, out)? } else if name == "Task.all" && j == 2 { worker_operands(cx, s, arg, out)? } else if name == "Task.join" && !nested.is_empty() { operands(cx, s, nested[0], out)? } else { hold(cx, s, arg, out)? }
     s = next
     out = more
@@ -11592,7 +11703,7 @@ fn access_payload(cx: Context, initial: State, id: Int) -> Out {
 // binding type: synthetic control-flow expressions can share a Never span.
 fn read_binding(cx: Context, s: State, i: Int, at: ir.Span) -> Out {
   let next = owners.consume(s, i, at)
-  if cx.p.table.wasm && s.locals[i].ty == Ty.Never {
+  if cx.p.table.language.diverging && s.locals[i].ty == Ty.Never {
     return Ok((cfg.finish(next, at, Exit.Unreachable), -1))
   }
   Ok((next, s.locals[i].value))

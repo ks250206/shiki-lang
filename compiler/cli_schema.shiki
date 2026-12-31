@@ -352,7 +352,7 @@ fn adapter(g: resolve.Globals, md: resolve.Module, ty: Ty, at: Loc, version: Str
   Ok((code, p.env))
 }
 
-pub fn expand(sources: Array[(String, String)], files: Array[(String, String)], version: String, runtime: String, entry: String, target: String, legacy: Bool, core_only: Bool) -> Result[Option[check.Adapted], Problem] {
+pub fn expand(sources: Array[(String, String)], files: Array[(String, String)], version: String, runtime: String, entry: String, target: String, legacy: Bool) -> Result[Option[check.Adapted], Problem] {
   // This is speculative. The normal driver owns diagnostics, prelude retries
   // and handoff when the package cannot be checked here.
   let checked = match check.check_package(sources) {
@@ -410,10 +410,7 @@ pub fn expand(sources: Array[(String, String)], files: Array[(String, String)], 
       if target == "wasip2" && !checked.g.functions.contains_key("main") {
         reject = Some(resolve.problem("SHK-B001", at, "std.cli.parse requires Cli.args, unavailable in a wasi:http proxy"))
       }
-      if target == "js" && core_only {
-        reject = Some(resolve.problem("SHK-B001", at, "typed CLI requires the async JS emitter with --pipeline auto"))
-      }
-      if legacy { reject = Some(resolve.problem("SHK-B001", at, "std.cli.parse requires Stage 2. Use --pipeline core for Native or auto for Node.js.")) }
+      if legacy { reject = Some(resolve.problem("SHK-B001", at, "std.cli.parse requires Stage 2. Use --pipeline core.")) }
       let json = sourcemap.diagnostic(resolve.problem("SHK-R011", at, ""), files, entry, true)
       let location = json.strip_suffix("}").unwrap().replace("\"message\":\"\",", "") + ","
       let replacement = "shikiCliCall" + id + "(" + dump.quote(location) + ")"

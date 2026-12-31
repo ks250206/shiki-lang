@@ -1,0 +1,9 @@
+fn f(k: Int) -> Int {
+  if k == 0 { 0 } else {
+    let it = [k - 1].iter().map(fn(x: Int) -> Int { f(x) })
+    it.sum() + 1
+  }
+}
+fn main() effects { Console } {
+  println(f(100000))
+}

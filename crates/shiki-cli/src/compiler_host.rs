@@ -2725,14 +2725,18 @@ fn artifact_by(flags: &[&str], by: By, record: &dyn Fn()) -> io::Result<Vec<Stri
                     "\nreturn packet => {\nconst reply = computePacket(\"science\", packet);\nreturn reply.bytes.subarray(0, reply.at);\n};\n}\n",
                 );
             }
-            let module = js_output::assemble(&js_output::RUNTIME, &program, js_minify());
+            let module =
+                js_output::assemble_with_helpers(&js_output::RUNTIME, data, &program, js_minify());
             // Stage 2 counted the lines of the whole runtime (`\0js-lines`).
             let map = js_output::remap(map, module.runtime_lines())?;
             let runtime = module.runtime + &module.program;
             let map_path = output.with_added_extension("map");
-            check_output(&map_path)?;
-            publish(&output, runtime.as_bytes())?;
-            publish(&map_path, map.as_bytes())?;
+            // Validate both names before publishing either file. The package
+            // driver preserves the backend diagnostic prefix across the ABI.
+            check_output(&map_path)
+                .and_then(|()| publish(&output, runtime.as_bytes()))
+                .and_then(|()| publish(&map_path, map.as_bytes()))
+                .map_err(|err| io::Error::other(format!("SHK-B002 {err}")))?;
             published(runtime.len());
             command.arg(&output);
             if !policy.is_empty() {

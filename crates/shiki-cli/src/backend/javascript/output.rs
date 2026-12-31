@@ -28,7 +28,19 @@ impl Output {
 /// `program` is the code that uses them. Minifying keeps one line of
 /// `program` for each of its lines, for the source map.
 pub fn assemble(library: &str, program: &str, minified: bool) -> Output {
-    let (library, tracked) = dependencies::library(library, program);
+    assemble_with_helpers(library, program, program, minified)
+}
+
+/// Private packet factories carry their own adapters. Only calls in the
+/// emitted body select adapter modules, while the full program (including
+/// factories) can reference shared declarations such as fmHypot.
+pub(super) fn assemble_with_helpers(
+    library: &str,
+    body: &str,
+    program: &str,
+    minified: bool,
+) -> Output {
+    let (library, tracked) = dependencies::library(library, body);
     let runtime = if tracked.is_empty() {
         shake::runtime(&library, program)
     } else {

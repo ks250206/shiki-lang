@@ -96,15 +96,17 @@ pub fn lower_checked_to_core_with(
     let modified = p
         .functions
         .iter()
-        .any(|f| f.test || reject_modifiers(f, extensions.tests).is_err())
+        .any(|f| f.test || reject_modifiers(f, extensions.tests, extensions.javascript).is_err())
         || p.impls
             .iter()
             .flat_map(|i| &i.methods)
             .chain(p.traits.iter().flat_map(|t| &t.defaults))
-            .any(|f| reject_modifiers(f, false).is_err())
-        || p.traits
-            .iter()
-            .any(|t| t.methods.iter().any(|m| m.asynchronous || m.no_alloc));
+            .any(|f| reject_modifiers(f, false, extensions.javascript).is_err())
+        || p.traits.iter().any(|t| {
+            t.methods
+                .iter()
+                .any(|m| m.asynchronous && !extensions.javascript || m.no_alloc)
+        });
     if modified
         && let Some(i) = p
             .functions
@@ -200,6 +202,7 @@ impl Adts<'_> {
     /// function or ADT declaration as `IrTy::Param(i)`.
     fn ty(&mut self, t: &Ty, params: &[String], span: Span) -> Result<IrTy> {
         Ok(match t {
+            Ty::Never if self.javascript => IrTy::Never,
             Ty::Unit => IrTy::Unit,
             Ty::Int => IrTy::Int,
             Ty::Fixed(w)
@@ -211,7 +214,12 @@ impl Adts<'_> {
             {
                 IrTy::Int
             }
-            Ty::EnumSet(_) | Ty::EnumMap(..) | Ty::Soa(_) | Ty::Iterator(_)
+            Ty::EnumSet(_)
+            | Ty::EnumMap(..)
+            | Ty::Soa(_)
+            | Ty::Iterator(_)
+            | Ty::Shared(..)
+            | Ty::Resource(_)
                 if self.javascript
                     && (!matches!(t, Ty::Iterator(_))
                         || !self
@@ -221,6 +229,12 @@ impl Adts<'_> {
                             .any(|s| s.name.text == prelude::name("Iter"))) =>
             {
                 let (key, parts) = match t {
+                    // Untyped locks and typed cells can appear in one package.
+                    // They have distinct ADT arities even with the same spelling.
+                    Ty::Resource("Mutex") => ("$Mutex", vec![]),
+                    Ty::Resource("Atomic") => ("$Atomic", vec![]),
+                    Ty::Resource(name) => (*name, vec![]),
+                    Ty::Shared(name, x) => (*name, vec![x]),
                     Ty::EnumSet(x) => ("$EnumSet", vec![x]),
                     Ty::EnumMap(k, v) => ("$EnumMap", vec![k, v]),
                     Ty::Soa(x) => ("$Soa", vec![x]),
@@ -255,8 +269,12 @@ impl Adts<'_> {
             // its unit is static.
             Ty::F64 => IrTy::F64,
             Ty::Narrow(ast::Dtype::F32) => IrTy::F32,
-            Ty::Numeric(ast::Numeric::Complex(None)) => {
-                let key = "@Complex";
+            Ty::Numeric(ast::Numeric::Complex(unit)) if unit.is_none() || self.javascript => {
+                let key = if unit.is_some() {
+                    "@ComplexQuantity"
+                } else {
+                    "@Complex"
+                };
                 let id = if let Some(id) = self.by_name.get(key) {
                     *id
                 } else {
@@ -266,13 +284,17 @@ impl Adts<'_> {
                             named_variants: Vec::new(),
                             module: ModuleId(0),
                             item: synthetic(key),
-                            params: vec![],
+                            params: unit.iter().map(|_| synthetic("T")).collect(),
                             shape: Shape::Record(
                                 ["0", "1"]
                                     .into_iter()
                                     .map(|n| super::Field {
                                         item: synthetic(n),
-                                        ty: IrTy::F64,
+                                        ty: if unit.is_some() {
+                                            IrTy::Param(TypeParamId(0))
+                                        } else {
+                                            IrTy::F64
+                                        },
                                     })
                                     .collect(),
                             ),
@@ -280,7 +302,12 @@ impl Adts<'_> {
                         },
                     )
                 };
-                IrTy::Adt(id, vec![])
+                IrTy::Adt(
+                    id,
+                    unit.iter()
+                        .map(|d| IrTy::Adt(self.quantity(d), vec![]))
+                        .collect(),
+                )
             }
             // ADR 0288: a quantity is a record of its F64 magnitude in SI base
             // units, one ADT per printed unit.
@@ -469,7 +496,7 @@ impl Adts<'_> {
                 .collect()
         };
         if let Some(s) = p.structs.iter().find(|s| s.name.text == name) {
-            if s.affine || s.bitfield.is_some() || !s.bounds.is_empty() {
+            if s.affine && !self.javascript || s.bitfield.is_some() || !s.bounds.is_empty() {
                 return Err(unsupported(s.name.span, "struct modifiers"));
             }
             let params = params_of(&s.generics)?;
@@ -497,7 +524,7 @@ impl Adts<'_> {
             return Ok(id);
         }
         if let Some(e) = p.enums.iter().find(|e| e.name.text == name) {
-            if e.affine {
+            if e.affine && !self.javascript {
                 return Err(unsupported(e.name.span, "enum modifiers"));
             }
             let params = params_of(&e.generics)?;
@@ -655,6 +682,7 @@ impl Scope<'_, '_> {
         match t {
             None => Ok(IrTy::Unit),
             Some(ast::Type::Named(n, args)) if args.is_empty() => match n.text.as_str() {
+                "Never" if self.adts.borrow().javascript => Ok(IrTy::Never),
                 "Unit" => Ok(IrTy::Unit),
                 "Int" => Ok(IrTy::Int),
                 "Bool" => Ok(IrTy::Bool),
@@ -746,7 +774,7 @@ impl Scope<'_, '_> {
     }
 }
 
-fn reject_modifiers(f: &ast::Function, allow_plain_tests: bool) -> Result<()> {
+fn reject_modifiers(f: &ast::Function, allow_plain_tests: bool, javascript: bool) -> Result<()> {
     let span = f.name.span;
     if let Some(e) = &f.decreases {
         return Err(unsupported(e.span, "contract"));
@@ -758,9 +786,9 @@ fn reject_modifiers(f: &ast::Function, allow_plain_tests: bool) -> Result<()> {
         || f.testing.is_some()
         || f.ghost
         || f.lemma
-        || f.asynchronous
+        || f.asynchronous && !javascript
         || f.extern_c
-        || f.generator
+        || f.generator && !javascript
         || f.no_alloc
         || !f.equations.is_empty()
         || f.generics.iter().any(|g| g.constant)
@@ -794,7 +822,7 @@ fn closed_row(
     operations: &RefCell<Vec<Operation>>,
     span: Span,
 ) -> Result<Effects> {
-    if row.tail.is_some() || row.async_callback {
+    if row.tail.is_some() || row.async_callback && operation(operations, "Async").is_none() {
         return Err(unsupported(span, "effects"));
     }
     let mut effects = Effects::default();
@@ -887,7 +915,11 @@ pub(super) fn lower_hir(
     for t in &p.traits {
         let why = if !t.generics.is_empty() || t.instance.is_some() {
             Some("generic trait")
-        } else if lazy && t.methods.iter().any(|m| m.asynchronous || m.no_alloc) {
+        } else if lazy
+            && t.methods
+                .iter()
+                .any(|m| m.asynchronous && !extensions.javascript || m.no_alloc)
+        {
             Some("trait method")
         } else if !t.supertraits.is_empty() || !t.associated.is_empty() {
             Some("trait")
@@ -998,6 +1030,23 @@ pub(super) fn lower_hir(
                 signature: None,
             }));
     }
+    if extensions.javascript {
+        console(&operations);
+        for label in [
+            "Async",
+            "FileSystem",
+            "Environment",
+            "Clock",
+            "Database",
+            "Network",
+            "Random",
+        ] {
+            operations.borrow_mut().push(Operation {
+                item: synthetic(label),
+                signature: None,
+            });
+        }
+    }
     let adts = RefCell::new(Adts {
         javascript: extensions.javascript,
         operations: &operations,
@@ -1043,11 +1092,16 @@ pub(super) fn lower_hir(
         };
         let mut methods = vec![];
         for m in &t.methods {
-            if !m.generics.is_empty() || !m.local_params.is_empty() || m.no_alloc || m.asynchronous
+            if !m.generics.is_empty()
+                || !m.local_params.is_empty()
+                || m.no_alloc
+                || m.asynchronous && !extensions.javascript
             {
                 return Err(unsupported(m.name.span, "trait method"));
             }
-            if !m.effects.is_empty() || m.effects.async_callback {
+            if (!m.effects.is_empty() || m.effects.async_callback)
+                && !(extensions.javascript && m.asynchronous)
+            {
                 return Err(unsupported(m.name.span, "effects"));
             }
             let params = m
@@ -1075,7 +1129,7 @@ pub(super) fn lower_hir(
                     item: named(&m.name),
                     params,
                     result: scope.ast_ty(m.result.as_ref(), m.name.span)?,
-                    effects: Effects::default(),
+                    effects: closed_row(&m.effects, &operations, m.name.span)?,
                 },
                 default,
             });
@@ -1169,7 +1223,11 @@ pub(super) fn lower_hir(
     for o in &origins {
         let f = o.function();
         let header = (|| -> Result<Header> {
-            reject_modifiers(f, matches!(o, Origin::Free(_)) && extensions.tests)?;
+            reject_modifiers(
+                f,
+                matches!(o, Origin::Free(_)) && extensions.tests,
+                extensions.javascript,
+            )?;
             let (type_params, bounds): (Vec<Named>, &[(ast::Name, ast::Name)]) = match o {
                 Origin::Free(f) => (
                     f.generics.iter().map(|g| named(&g.name)).collect(),
@@ -1578,7 +1636,26 @@ impl<'a> Builder<'a, '_> {
         } else {
             self.expr(&f.body, ScopeId(0))?
         };
-        let body = coerce(body, &result);
+        let body = if f.generator {
+            // The iterator is created by the JS function entry. Its body runs
+            // once per traversal, with the regular Core cleanup edges.
+            let span = f.body.span;
+            let end = self.js_import(span, "generator.end", vec![], &result)?;
+            Expr::new(
+                span,
+                result.clone(),
+                H::Block(
+                    ScopeId(0),
+                    vec![hir::Statement {
+                        span,
+                        kind: hir::StatementKind::Eval(body),
+                    }],
+                    Box::new(Expr::new(span, result.clone(), end)),
+                ),
+            )
+        } else {
+            coerce(body, &result)
+        };
         self.ensures = true;
         let ensures = self.clauses(&f.ensures)?;
         self.ensures = false;
@@ -1739,9 +1816,6 @@ impl<'a> Builder<'a, '_> {
     /// Keep target-specific operations out of the portable intrinsic table.
     /// Their import signatures are closed and verified before JS emission.
     fn js_import(&self, span: Span, name: &str, inputs: Vec<Expr>, ty: &IrTy) -> Result<H> {
-        if !super::mono::closed(ty) || inputs.iter().any(|x| !super::mono::closed(&x.ty)) {
-            return Err(unsupported(span, "generic JS import"));
-        }
         console(self.operations);
         let mut ops = self.operations.borrow_mut();
         let id = EffectOpId(ops.len());
@@ -1841,7 +1915,7 @@ impl<'a> Builder<'a, '_> {
             {
                 return Ok(self.hook_call(recv.ty.clone(), "to_string", vec![recv]));
             }
-            if matches!(
+            if (matches!(
                 source,
                 Some(
                     Ty::Option(_)
@@ -1852,6 +1926,9 @@ impl<'a> Builder<'a, '_> {
                         | Ty::Iterator(_)
                 )
             ) && (!matches!(source, Some(Ty::Iterator(_))) || self.prelude.is_empty())
+                || self.prelude.is_empty()
+                    && name.text == "iter"
+                    && matches!(source, Some(Ty::Array(_))))
                 && self.checked.definition(name.span).is_none()
             {
                 let mut inputs = vec![recv];
@@ -2027,7 +2104,10 @@ impl<'a> Builder<'a, '_> {
                     },
                     types: vec![],
                     args: all,
-                    effects: Effects::default(),
+                    effects: self.traits.traits[t.0].methods[slot]
+                        .signature
+                        .effects
+                        .clone(),
                 });
             }
             IrTy::Param(_) => {
@@ -2091,6 +2171,42 @@ impl<'a> Builder<'a, '_> {
                 found.dedup();
                 match found.as_slice() {
                     [one] => *one,
+                    [] if self.extensions.javascript
+                        && self.checked.definition(name.span).is_none()
+                        && matches!(
+                            name.text.as_str(),
+                            "trim"
+                                | "repeat"
+                                | "to_f64"
+                                | "to_int"
+                                | "chars"
+                                | "concat"
+                                | "join"
+                                | "find"
+                                | "max"
+                                | "replace"
+                                | "starts_with"
+                                | "strip_prefix"
+                                | "substring"
+                                | "to_upper"
+                                | "is_finite"
+                        ) =>
+                    {
+                        let mut inputs = vec![recv];
+                        for arg in args {
+                            inputs.push(self.expr(arg, scope)?);
+                        }
+                        let t = self
+                            .checked
+                            .type_at(span)
+                            .ok_or(unsupported(span, "method type"))?;
+                        return self.js_import(
+                            name.span,
+                            &format!("method.{}", name.text),
+                            inputs,
+                            &self.ty(t, span)?,
+                        );
+                    }
                     [] => return Err(unsupported(name.span, "builtin method")),
                     _ => return Err(unsupported(name.span, "ambiguous method")),
                 }
@@ -2111,11 +2227,18 @@ impl<'a> Builder<'a, '_> {
             },
             types: vec![],
             args: all,
-            effects: Effects::default(),
+            effects: self.traits.traits[trait_id.0].methods[slot]
+                .signature
+                .effects
+                .clone(),
         })
     }
 
-    fn statement(&mut self, s: &ast::Statement, scope: ScopeId) -> Result<hir::Statement> {
+    pub(super) fn statement(
+        &mut self,
+        s: &ast::Statement,
+        scope: ScopeId,
+    ) -> Result<hir::Statement> {
         use ast::Statement::*;
         use hir::StatementKind as S;
         let (span, kind) = match s {
@@ -2365,6 +2488,189 @@ impl<'a> Builder<'a, '_> {
             .map(EffectOpId)
     }
 
+    fn call_types(
+        &mut self,
+        id: FnId,
+        n: &ast::Callee,
+        args: &[ast::Expr],
+        ty: &IrTy,
+        span: Span,
+    ) -> Result<Vec<IrTy>> {
+        let callee = &self.headers[id.0];
+        if let Some(e) = &callee.error {
+            return Err(e.clone());
+        }
+        if args.len() != callee.params.len() {
+            return Err(unsupported(span, "call arity"));
+        }
+        let arity = callee.type_params.len();
+        let types = if !n.type_args.is_empty() {
+            if n.type_args.len() != arity {
+                return Err(unsupported(span, "type arguments"));
+            }
+            let scope = self.scope();
+            n.type_args
+                .iter()
+                .map(|a| scope.ast_ty(Some(a), span))
+                .collect::<Result<Vec<_>>>()?
+        } else if arity == 0 {
+            vec![]
+        } else {
+            // Infer from the checked result type, then the arguments:
+            // `let s: dyn Score = id(true)` instantiates T = dyn Score
+            // and coerces the argument.
+            let mut found = vec![None; arity];
+            unify(&callee.result, ty, &mut found);
+            for (p, a) in callee.params.iter().zip(args) {
+                if let Some(t) = self.checked.type_at(a.span) {
+                    unify(p, &self.ty(t, a.span)?, &mut found);
+                }
+            }
+            found
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or(unsupported(span, "uninferred type argument"))?
+        };
+        Ok(types)
+    }
+
+    fn direct_call(
+        &mut self,
+        id: FnId,
+        n: &ast::Callee,
+        args: &[ast::Expr],
+        ty: &IrTy,
+        span: Span,
+        scope: ScopeId,
+    ) -> Result<H> {
+        let types = self.call_types(id, n, args, ty, span)?;
+        let callee = &self.headers[id.0];
+        let params: Vec<IrTy> = callee.params.iter().map(|p| subst(p, &types)).collect();
+        let effects = callee.effects.clone();
+        Ok(H::Call {
+            target: hir::Dispatch::Direct(id),
+            args: self.args(args, &params, scope)?,
+            types,
+            effects,
+        })
+    }
+
+    // Core jobs store the callee and the already evaluated arguments. A
+    // nested group must not start a child while evaluating its siblings.
+    pub(super) fn js_job(&mut self, task: &ast::Expr, scope: ScopeId) -> Result<Expr> {
+        use ast::ExprKind as A;
+        let span = task.span;
+        let ty = self.ty(&Ty::Resource("$Job"), span)?;
+        let mut values = vec![];
+        let op = match &task.kind {
+            A::Method(base, n, args) if crate::handler_shape(base, n) => {
+                let id = self
+                    .operation_id(base.span)
+                    .ok_or(unsupported(span, "task handler"))?;
+                values.push(Expr::new(
+                    span,
+                    IrTy::Int,
+                    H::Literal(Literal::Int(id.0 as i64)),
+                ));
+                values.push(self.js_job(&args[0], scope)?);
+                values.push(self.expr(&args[1], scope)?);
+                "effect".to_owned()
+            }
+            A::Call(n, args) => {
+                let name = n.text.as_str();
+                // The checker installs synthetic signatures for the sync
+                // API. Those declarations have no executable body.
+                if let Some(def) = self.checked.definition(n.span)
+                    && crate::sync_api::operation(name).is_none()
+                {
+                    let (kind, f) = if let Some(&id) = self.ids.get(&def) {
+                        let types = self.call_types(id, n, args, &IrTy::Never, span)?;
+                        let h = &self.headers[id.0];
+                        let f = IrTy::Function(
+                            h.params.iter().map(|t| subst(t, &types)).collect(),
+                            Box::new(subst(&h.result, &types)),
+                            h.effects.clone(),
+                        );
+                        (self.lift_job(def, id, f.clone(), types)?, f)
+                    } else {
+                        let (id, f) = self.frame.resolve(def)?;
+                        (H::Read(id), f)
+                    };
+                    let IrTy::Function(ps, _, _) = &f else {
+                        return Err(unsupported(span, "task callee"));
+                    };
+                    values.push(Expr::new(n.span, f.clone(), kind));
+                    values.extend(self.args(args, ps, scope)?);
+                    "call".into()
+                } else {
+                    let args = match (name, args.as_slice()) {
+                        (
+                            "Task.join",
+                            [
+                                ast::Expr {
+                                    kind: A::Array(xs), ..
+                                },
+                            ],
+                        ) => xs.as_slice(),
+                        _ => args,
+                    };
+                    for (i, arg) in args.iter().enumerate() {
+                        let nested = match name {
+                            "Task.join" | "Task.select" | "Task.zip" => true,
+                            "Task.timeout" | "Semaphore.with" => i == 1,
+                            "Mutex.with" => {
+                                i == 1
+                                    && !matches!(
+                                        self.checked.type_at(args[0].span),
+                                        Some(Ty::Shared(..))
+                                    )
+                            }
+                            "Console.capture" | "Console.handle" => i == 0,
+                            _ => i == 0 && crate::host_operations(name).is_some(),
+                        };
+                        values.push(
+                            if name == "Task.all"
+                                && i == 2
+                                && let A::Closure(c) = &arg.kind
+                                && !c.effects.async_callback
+                            {
+                                let IrTy::Array(item) = &values[0].ty else {
+                                    return Err(unsupported(span, "Task.all input"));
+                                };
+                                let worker = IrTy::Function(
+                                    vec![(**item).clone()],
+                                    Box::new(ty.clone()),
+                                    self.header.effects.clone(),
+                                );
+                                let kind = self.lift_worker(arg.span, c, worker.clone())?;
+                                Expr::new(arg.span, worker, kind)
+                            } else if nested {
+                                self.js_job(arg, scope)?
+                            } else {
+                                self.expr(arg, scope)?
+                            },
+                        );
+                    }
+                    if name == "Task.all"
+                        && matches!(&args[2].kind, A::Closure(c) if !c.effects.async_callback)
+                    {
+                        "Task.workers".into()
+                    } else {
+                        crate::sync_api::operation(name).unwrap_or_else(|| name.to_owned())
+                    }
+                }
+            }
+            _ => return Err(unsupported(span, "task expression")),
+        };
+        // Database codecs and policy diagnostics are keyed by the callee.
+        let site = match &task.kind {
+            A::Call(n, _) => n.span,
+            _ => span,
+        };
+        let kind = self.js_import(site, &format!("job.{op}"), values, &ty)?;
+        Ok(Expr::new(span, ty, kind))
+    }
+
     fn expr(&mut self, e: &ast::Expr, scope: ScopeId) -> Result<Expr> {
         use ast::{ExprKind as A, Literal as L};
         let span = e.span;
@@ -2450,11 +2756,16 @@ impl<'a> Builder<'a, '_> {
                 let x = self.expr(base, scope)?;
                 return Ok(self.made(span, checked_ty?, H::Intrinsic(N::ValueText, vec![x])));
             }
+            // The checker inserts Display only for arguments that need it.
+            // Debug-only fields must keep the original value and its shape.
             Some(r)
                 if self.extensions.javascript
-                    && matches!(&r.kind,A::Method(_,n,_) if n.text=="@to_string") =>
+                    && let A::Method(base, name, _) = &r.kind
+                    && name.text == "@to_string" =>
             {
-                e
+                let value = self.expr(base, scope)?;
+                let call = self.hook_call(value.ty.clone(), "to_string", vec![value]);
+                return Ok(self.made(span, IrTy::String, call));
             }
             Some(r)
                 if self.extensions.javascript
@@ -2583,6 +2894,39 @@ impl<'a> Builder<'a, '_> {
                     kind
                 }
             }
+            A::Unary(op, x) if op == "yield" && self.extensions.javascript => {
+                let value = self.expr(x, scope)?;
+                self.js_import(span, "generator.yield", vec![value], &ty)?
+            }
+            A::Unary(op, x) if op == "await" && self.extensions.javascript => {
+                if let A::Method(base, n, args) = &x.kind
+                    && !crate::handler_shape(base, n)
+                {
+                    self.method(x.span, base, n, args, scope)?
+                } else if let A::Call(n, args) = &x.kind
+                    && crate::sync_api::operation(&n.text).is_none()
+                    && let Some(def) = self.checked.definition(n.span)
+                    && let Some(&id) = self.ids.get(&def)
+                    && !self.headers[id.0].type_params.is_empty()
+                {
+                    // Direct await has no deferred start. Specialize a generic
+                    // callee using the checked result of await, not a thunk.
+                    self.direct_call(id, n, args, &ty, x.span, scope)?
+                } else {
+                    let job = self.js_job(x, scope)?;
+                    self.js_import(span, "await", vec![job], &ty)?
+                }
+            }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && matches!(n.text.as_str(), "Console.capture" | "Console.handle") =>
+            {
+                let values = args
+                    .iter()
+                    .map(|arg| self.expr(arg, scope))
+                    .collect::<Result<_>>()?;
+                self.js_import(span, "console", values, &ty)?
+            }
             A::Unary(op, x) if op == "-" || op == "!" => {
                 let x = self.expr(x, scope)?;
                 if op == "-" && matches!(x.ty, IrTy::Tensor(..)) {
@@ -2706,7 +3050,8 @@ impl<'a> Builder<'a, '_> {
                 if n.type_args.is_empty()
                     && (n.text == ast::TUPLE
                         || (self.checked.is_complex_constructor(&n.text)
-                            && self.is_complex(&ty))) =>
+                            && (self.is_complex(&ty)
+                                || matches!(&ty, IrTy::Adt(id, _) if self.adts.borrow().adts[id.0].item.name == "@ComplexQuantity")))) =>
             {
                 let fields = args
                     .iter()
@@ -2853,6 +3198,16 @@ impl<'a> Builder<'a, '_> {
                 let arg = self.expr(&args[0], scope)?;
                 self.prelude_call(span, id, vec![arg], scope)?
             }
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && matches!(n.text.as_str(), "Array.filled" | "format") =>
+            {
+                let inputs = args
+                    .iter()
+                    .map(|a| self.expr(a, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                self.js_import(n.span, &n.text, inputs, &ty)?
+            }
             // `Map.new()`, `Char.from_int(n)`, `Array.filled(n, x)`: the
             // prelude's `{kind}_{name}` (ADR 0288).
             A::Call(n, args)
@@ -2957,49 +3312,7 @@ impl<'a> Builder<'a, '_> {
                     let kind = self.call(target, args, scope)?;
                     return Ok(Expr::new(span, checked_ty?, kind));
                 };
-                let callee = &self.headers[id.0];
-                if let Some(e) = &callee.error {
-                    return Err(e.clone());
-                }
-                if args.len() != callee.params.len() {
-                    return Err(unsupported(span, "call arity"));
-                }
-                let arity = callee.type_params.len();
-                let types = if !n.type_args.is_empty() {
-                    if n.type_args.len() != arity {
-                        return Err(unsupported(span, "type arguments"));
-                    }
-                    let scope = self.scope();
-                    n.type_args
-                        .iter()
-                        .map(|a| scope.ast_ty(Some(a), span))
-                        .collect::<Result<Vec<_>>>()?
-                } else if arity == 0 {
-                    vec![]
-                } else {
-                    // Infer from the checked result type, then the arguments:
-                    // `let s: dyn Score = id(true)` instantiates T = dyn Score
-                    // and coerces the argument.
-                    let mut found = vec![None; arity];
-                    unify(&callee.result, &ty, &mut found);
-                    for (p, a) in callee.params.iter().zip(args) {
-                        if let Some(t) = self.checked.type_at(a.span) {
-                            unify(p, &self.ty(t, a.span)?, &mut found);
-                        }
-                    }
-                    found
-                        .into_iter()
-                        .collect::<Option<Vec<_>>>()
-                        .ok_or(unsupported(span, "uninferred type argument"))?
-                };
-                let params: Vec<IrTy> = callee.params.iter().map(|p| subst(p, &types)).collect();
-                let effects = callee.effects.clone();
-                H::Call {
-                    target: hir::Dispatch::Direct(id),
-                    args: self.args(args, &params, scope)?,
-                    types,
-                    effects,
-                }
+                self.direct_call(id, n, args, &ty, span, scope)?
             }
             A::Method(receiver, name, args) => self.method(span, receiver, name, args, scope)?,
             // `Quantity[F64, U](x)`: the parser has scaled `x` to SI units.
@@ -3272,17 +3585,24 @@ impl<'a> Builder<'a, '_> {
         span: Span,
         source: Expr,
     ) -> Result<H> {
-        let at = items.span;
+        // A lazy stage runs at the for statement, not the source expression.
+        let at = if self.extensions.javascript {
+            span
+        } else {
+            items.span
+        };
         let iter = source.ty.clone();
         let element = match &iter {
             IrTy::Adt(_, args) if args.len() == 1 => args[0].clone(),
             _ => return Err(unsupported(at, "for iterable")),
         };
-        let pull = self
-            .prelude
-            .get("iter_pull")
-            .copied()
-            .ok_or(unsupported(at, "for iterable"))?;
+        let pull = self.prelude.get("iter_pull").copied();
+        let source = if pull.is_none() && self.extensions.javascript {
+            let open = self.js_import(at, "cursor.open", vec![source], &iter)?;
+            self.made(at, iter.clone(), open)
+        } else {
+            source
+        };
         let (pair, option) = {
             let mut adts = self.adts.borrow_mut();
             let tuple = adts.tuple(2);
@@ -3311,7 +3631,22 @@ impl<'a> Builder<'a, '_> {
         let inner = self.child_scope(some_scope, span);
         let (id, body) = self.loop_body(label, body, inner)?;
         let read = |this: &Self, id: LocalId| this.made(at, iter.clone(), H::Read(id));
-        let call = self.prelude_typed(at, pull, vec![read(self, cur)], &option, outer)?;
+        let call = if let Some(pull) = pull {
+            self.prelude_typed(at, pull, vec![read(self, cur)], &option, outer)?
+        } else if self.extensions.javascript {
+            self.js_import(at, "cursor.pull", vec![read(self, cur)], &option)?
+        } else {
+            return Err(unsupported(at, "for iterable"));
+        };
+        let cleanup = if pull.is_none() {
+            let drop = self.js_import(at, "cursor.drop", vec![read(self, cur)], &IrTy::Unit)?;
+            Some(hir::Statement {
+                span: at,
+                kind: hir::StatementKind::Defer(Expr::new(at, IrTy::Unit, drop)),
+            })
+        } else {
+            None
+        };
         let call = self.made(at, option.clone(), call);
         let (some, _) = self
             .variant(&option, "Some")
@@ -3390,12 +3725,14 @@ impl<'a> Builder<'a, '_> {
             ty: iter,
             kind: hir::PatternKind::Bind(cur),
         };
+        let mut statements = vec![hir::Statement {
+            span: at,
+            kind: hir::StatementKind::Let(pattern_cur, source),
+        }];
+        statements.extend(cleanup);
         Ok(H::Block(
             outer,
-            vec![hir::Statement {
-                span: at,
-                kind: hir::StatementKind::Let(pattern_cur, source),
-            }],
+            statements,
             Box::new(Expr::new(span, IrTy::Unit, looped)),
         ))
     }
@@ -4393,6 +4730,7 @@ impl<'a> Builder<'a, '_> {
                 let adts = self.adts.borrow();
                 let name = adts.adts[id.0].item.name.as_str();
                 match name {
+                    "$Iterator" => "iter",
                     "Option" => "option",
                     "Result" => "result",
                     _ => match name.strip_prefix(&prelude::name("")) {

@@ -1113,31 +1113,57 @@ pub async fn handle(req: http.Request) -> http.Response effects { Async, Console
     }
 
     #[test]
-    fn js_core_refusal_points_to_the_call() {
+    fn js_typed_command_routes_through_core() {
         if !stage2() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("main.shiki"), EXIT).unwrap();
-        for format in ["text", "json"] {
+        fs::write(dir.path().join("main.shiki"), TOOL).unwrap();
+        for pipeline in ["auto", "core"] {
+            let trace = dir.path().join(format!("{pipeline}.jsonl"));
             let out = driver(dir.path(), "build", "js")
-                .args(["--pipeline", "core", "--format", format, "-o", "tool.mjs"])
+                .env("SHIKI_PIPELINE_TRACE", &trace)
+                .args(["--pipeline", pipeline, "--no-cache", "-o", "tool.mjs"])
                 .output()
                 .unwrap();
-            assert_eq!(out.status.code(), Some(1), "{out:?}");
-            assert!(!dir.path().join("tool.mjs").exists());
-            let err = String::from_utf8(out.stderr).unwrap();
-            assert!(
-                err.contains("SHK-B001") && err.contains("--pipeline auto"),
-                "{err}"
-            );
-            if format == "json" {
-                let d: serde_json::Value = serde_json::from_str(&err).unwrap();
-                let start = EXIT.find("cli.parse()").unwrap();
-                assert_eq!(d["span"]["startByte"], start, "{d}");
-                assert_eq!(d["span"]["endByte"], start + "cli.parse()".len(), "{d}");
-            } else {
-                assert!(err.contains("main.shiki:4:"), "{err}");
+            assert!(out.status.success(), "{out:?}");
+            let row: serde_json::Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+            assert_eq!(row["actualRoute"], "core", "{row}");
+            assert_eq!(row["events"].as_array().unwrap().len(), 1, "{row}");
+            assert_eq!(row["events"][0]["by"], "stage2", "{row}");
+            for args in [
+                &["--help"][..],
+                &["--version"],
+                &["-v", "convert", "1", "2"],
+                &["convert", "--bad"],
+                &["convert", "--jobs", "0", "1"],
+            ] {
+                let actual = Command::new("node")
+                    .current_dir(dir.path())
+                    .args(["tool.mjs", "--"])
+                    .args(args)
+                    .output()
+                    .unwrap();
+                // The portable parser uses two spaces between each label
+                // and description. The evaluator pads to the widest label.
+                if args == ["--help"] {
+                    assert_eq!(
+                        success(actual),
+                        concat!(
+                            "電圧の換算と集計\n\nUsage: voltage [OPTIONS] <COMMAND>\n\nCommands:\n",
+                            "  convert  電圧を指定した単位に変換する\n  stats  \n\nOptions:\n",
+                            "  -v, --verbose...  処理内容を標準エラーに表示する\n",
+                            "  --completions <SHELL>  Generate shell completions [possible values: bash, zsh, fish]\n",
+                            "  -h, --help  Print help\n  -V, --version  Print version\n",
+                        )
+                    );
+                } else if args == ["convert", "--bad"] {
+                    assert_eq!(actual.status.code(), Some(2));
+                    assert!(actual.stdout.is_empty());
+                    assert_eq!(actual.stderr, b"error: unexpected argument '--bad' found\n\nUsage: voltage convert\n\nFor more information, try '--help'.\n");
+                } else {
+                    assert_eq!(actual, run(TOOL, args), "{pipeline} {args:?}");
+                }
             }
         }
     }

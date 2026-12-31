@@ -88,6 +88,7 @@ fn basic(t: &IrTy, adts: &[Adt]) -> bool {
         IrTy::Int
         | IrTy::Bool
         | IrTy::Unit
+        | IrTy::Never
         | IrTy::Tensor(..)
         | IrTy::F32
         | IrTy::F64
@@ -329,11 +330,15 @@ impl<'a> Builder<'a> {
     pub(in crate::ir) fn expr(&mut self, e: &'a Expr) -> Result<Option<ValueId>> {
         let span = e.span;
         let ty = self.ty(&e.ty);
-        if !basic(&ty, self.adts) && ty != IrTy::Never {
+        if !basic(&ty, self.adts) {
             return Err(unsupported(span, "expression type"));
         }
         let op = match &e.kind {
             H::Literal(l) => Op::Literal(*l),
+            H::Read(_) if ty == IrTy::Never => {
+                self.finish(span, Exit::Unreachable);
+                return Ok(None);
+            }
             H::Read(id) => {
                 return self
                     .current
@@ -442,14 +447,14 @@ impl<'a> Builder<'a> {
                     }
                     hir::Dispatch::Closure(_) => unreachable!("lowered above"),
                 };
-                if !types.is_empty() || values.is_empty() || *effects != Effects::default() {
+                if !types.is_empty() || values.is_empty() {
                     return Err(unsupported(span, "method call"));
                 }
                 match self.resolve.method(trait_id, slot, &receiver, span)? {
                     Resolved::Direct(callee) => Op::Call {
                         target: Callee::Direct(callee),
                         args: values,
-                        effects: Effects::default(),
+                        effects: effects.clone(),
                     },
                     Resolved::Dyn(method) => Op::Call {
                         target: Callee::Dyn {
@@ -457,7 +462,7 @@ impl<'a> Builder<'a> {
                             method,
                         },
                         args: values[1..].to_vec(),
-                        effects: Effects::default(),
+                        effects: effects.clone(),
                     },
                 }
             }
@@ -781,7 +786,13 @@ impl<'a> Builder<'a> {
         if op.behavior() != Behavior::Total {
             self.protect(span)?;
         }
-        Ok(self.current.map(|block| self.out.emit(block, span, ty, op)))
+        let diverges = ty == IrTy::Never;
+        let result = self.current.map(|block| self.out.emit(block, span, ty, op));
+        if diverges {
+            self.finish(span, Exit::Unreachable);
+            return Ok(None);
+        }
+        Ok(result)
     }
 
     /// The statements and tail of a block, then its cleanups when control

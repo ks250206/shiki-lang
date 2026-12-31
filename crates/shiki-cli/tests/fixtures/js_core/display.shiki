@@ -1,0 +1,8 @@
+struct L { name: String }
+impl Display for L { fn to_string(self: L) -> String { "<" + self.name + ">" } }
+fn main() effects { Console } {
+  let h: BinaryHeap[Int] = BinaryHeap.min()
+  println(h.push(3).push(1))
+  println(format("{:>5}", L { name: "n" }))
+  println(Some(Complex(Quantity[F64, Ohm](3.0), Quantity[F64, Ohm](-4.0))))
+}

@@ -862,7 +862,13 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
           }
           let mut instructions: Array[Instruction] = []
           for inst in block.instructions {
-            let result = Definition { id: value(ids, inst.result.id), ..inst.result }
+            // An inlined iterator consumer (e.g. first) still pulls its
+            // input at the caller's site, even through a prelude helper.
+            let span = match inst.op {
+              Op.Call(_, _, _) if name.starts_with("<prelude>::iter_") => i.result.span,
+              _ => inst.result.span,
+            }
+            let result = Definition { id: value(ids, inst.result.id), span, ..inst.result }
             instructions = instructions.push(Instruction { result, op: operands(ids, inst.op) })
           }
           let t = block.terminator.unwrap()

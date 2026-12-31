@@ -539,8 +539,20 @@ fn built_module_forgets_dropped_channels() {
         &["build", source, "--target", "js", "-o", "chain.mjs"],
     ));
     let js = fs::read_to_string(dir.join("chain.mjs")).unwrap();
-    // The arguments of an awaited call are cleared before it waits.
-    assert!(js.contains("await promised("), "{js}");
+    // Both Core emitters clear dead registers on the loop edge. Rust
+    // awaits a bound job and Stage 2 awaits the channel adapter directly.
+    if let Some((_, body)) = js.split_once("function $f0(") {
+        assert!(
+            body.contains("await channelTask(")
+                || body.contains("channelTask.bind(") && body.contains("await runJob(")
+        );
+        assert!(
+            body.lines()
+                .any(|line| line.ends_with("=undefined;") && line.matches('=').count() > 1)
+        );
+    } else {
+        assert!(js.contains("await promised("));
+    }
     let out = Command::new("node")
         .current_dir(dir)
         .arg("chain.mjs")
@@ -1357,28 +1369,54 @@ fn main() effects { Console } {
 fn consuming_callbacks_lower_to_in_place_updates() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
-    fs::write(
-        dir.join("fold.shiki"),
-        "fn main() effects { Console, State } {
+    let source = "fn main() effects { Console, State } {
   let xs = (0..<4).fold([], fn(acc: Array[Int], i: Int) { if i > 1 { acc.push(i) } else { acc } })
   let c = Cell.new([0])
   c.update(fn(ys: Array[Int]) { ys.push(1) })
   let twice = (0..<2).fold([1], fn(acc: Array[Int], i: Int) { acc.concat(acc) })
   println(format(\"{} {} {}\", xs, c.get(), twice))
 }
-",
-    )
-    .unwrap();
-    success(cli(
-        dir,
-        &["build", "fold.shiki", "--target", "js", "-o", "fold.mjs"],
-    ));
-    let js = fs::read_to_string(dir.join("fold.mjs")).unwrap();
+";
+    let js = emitted(dir, source, "legacy");
     let main = &js[js.rfind("function f0(").unwrap()..];
     assert_eq!(main.matches("consuming(").count(), 2, "{main}");
     assert_eq!(main.matches("ownedMethod($ctx, ").count(), 2, "{main}");
     // A callback that reads its parameter twice copies as before.
     assert!(main.contains(", \"concat\", ["), "{main}");
+
+    // Stage 2 inlines the fold and transfers the Cell payload through
+    // takeOwned/setOwned. The self-concat still has two live arguments.
+    let js = emitted(dir, source, "auto");
+    if let Some((_, body)) = js.split_once("function $f0(") {
+        assert!(
+            body.lines()
+                .any(|l| l.contains("=corePush(") && l.contains(",$owned["))
+        );
+        assert!(body.contains("\"takeOwned\"") && body.contains("\"setOwned\""));
+        assert!(
+            body.lines()
+                .any(|l| l.contains("=corePush(") && l.contains("[OWNED]"))
+        );
+        assert!(body.lines().any(|line| {
+            let Some((_, args)) = line.split_once("(ctx,") else {
+                return false;
+            };
+            let Some(args) = args.strip_suffix(",false);") else {
+                return false;
+            };
+            args.split_once(',').is_some_and(|(a, b)| a == b)
+        }));
+    }
+    assert_eq!(
+        success(
+            Command::new("node")
+                .current_dir(dir)
+                .arg("program.mjs")
+                .output()
+                .unwrap()
+        ),
+        "[2, 3] [0, 1] [1, 1, 1, 1]\n"
+    );
 }
 
 /// 200k pushes through `fold` and `Cell.update` took minutes on Node.js
@@ -5459,7 +5497,8 @@ assert.throws(() => lib.f("{}"), e => e.code === "SHK-R003" && e.message.include
                 ),
             );
         }
-        // A package goes through the same steps.
+        // TypeScript packages use the host emitter. Both emitters must
+        // meet the same budgets and expose the same executable API.
         success(cli(
             dir,
             &[
@@ -5474,11 +5513,30 @@ assert.throws(() => lib.f("{}"), e => e.code === "SHK-R003" && e.message.include
                 "pkg",
             ],
         ));
-        assert_eq!(
-            fs::metadata(dir.join("pkg/index.js")).unwrap().len(),
-            fs::metadata(dir.join("lib.mjs")).unwrap().len() - "lib.mjs".len() as u64
-                + "index.js".len() as u64
+        let package = fs::read_to_string(dir.join("pkg/index.js")).unwrap();
+        assert!(
+            package.len() < minified,
+            "{} bytes: {source}",
+            package.len()
         );
+        for name in absent {
+            assert!(!package.contains(name), "{name}: {source}");
+        }
+        assert!(!package.contains("\n  // "));
+        node(
+            dir,
+            &format!(
+                "import assert from 'node:assert/strict';\nimport * as lib from './pkg/index.js';\n{call}"
+            ),
+        );
+        if !has_stage2() {
+            assert_eq!(
+                package,
+                fs::read_to_string(dir.join("lib.mjs"))
+                    .unwrap()
+                    .replace("lib.mjs.map", "index.js.map")
+            );
+        }
         fs::remove_dir_all(dir.join("pkg")).unwrap();
     }
 }

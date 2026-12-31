@@ -442,6 +442,8 @@ pub fn redirects(g: resolve.Globals) -> Bool {
 // Operations that return one answer to the current JS invocation. The
 // scheduler and scoped replacements are separate from these adapters.
 pub const JS_HOST: Array[String] = [
+  "Cli.args", "Cli.read_line", "Cli.is_terminal", "Cli.stderr", "Cli.exit", "Http.get", "Http.request",
+  "Db.begin", "Db.query_in", "Db.execute_in", "Db.commit", "Db.rollback",
   "Fs.read_text", "Fs.read_bytes", "Fs.exists", "Fs.list", "Fs.create_dir",
   "Fs.write_text", "Fs.write_bytes", "Fs.replace_text", "Fs.replace_bytes",
   "Env.get", "Env.list", "Clock.now_millis", "Clock.monotonic_nanos",
@@ -470,6 +472,11 @@ pub fn provided(table: Table) -> Array[(String, String)] {
     }
   }
   let mut out = user_operations().iter().filter(selected).collect()
+  if table.host.javascript {
+    for name in ["effect", "Console.handle", "Console.capture", "Clock.handle", "Random.handle", "Fs.handle_read", "Fs.handle_read_bytes", "Http.handle", "Http.handle_request", "Db.handle", "Mutex.with", "Semaphore.with", "update"] {
+      out = out.push(("Async", "$scope." + name))
+    }
+  }
   if table.host.routes {
     for name in CONSOLE_ROUTES { out = out.push(("Console", name)) }
   }

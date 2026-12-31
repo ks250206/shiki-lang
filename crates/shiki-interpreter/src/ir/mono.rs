@@ -88,6 +88,19 @@ pub(super) fn specialize(
     roots: &[FnId],
     deferred: &super::lower::Deferred,
 ) -> Result<Program<core::Function>> {
+    // JS imports can mention a wrapper's type parameters (e.g. Channel.send).
+    // Only a concrete signature belongs in the verified Core operation table.
+    let mut operations = p.operations.clone();
+    let mut generic_imports = false;
+    for op in &mut operations {
+        if op.item.name.starts_with("$js.")
+            && let Some((args, ret)) = &op.signature
+            && (!closed(ret) || !args.iter().all(closed))
+        {
+            op.signature = None;
+            generic_imports = true;
+        }
+    }
     let mut m = Mono {
         hir: p,
         traits,
@@ -114,6 +127,24 @@ pub(super) fn specialize(
         let name = m.name(source, &types);
         let mut lowered = lower_function(f, &p.adts, id, &types, name, &mut m)?;
         if !types.is_empty() {
+            if generic_imports {
+                for i in lowered.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+                    if let core::Op::Intrinsic(super::intrinsic::Intrinsic::Js(op), _) = &mut i.op
+                        && operations[op.0].signature.is_none()
+                    {
+                        let mut instance = p.operations[op.0].clone();
+                        let (params, ret) = instance
+                            .signature
+                            .as_mut()
+                            .ok_or(unsupported(i.result.span, "JS import signature"))?;
+                        for t in params.iter_mut().chain([ret]) {
+                            *t = subst(t, &types);
+                        }
+                        op.0 = operations.len();
+                        operations.push(instance);
+                    }
+                }
+            }
             lowered.instance = Some(core::Instance { source, types });
         }
         m.out[id.0] = Some(lowered);
@@ -122,7 +153,7 @@ pub(super) fn specialize(
         source_file_count: p.source_file_count,
         modules: p.modules.clone(),
         traits: p.traits.clone(),
-        operations: p.operations.clone(),
+        operations,
         adts: p.adts.clone(),
         functions: m
             .out

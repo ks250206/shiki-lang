@@ -1,0 +1,11 @@
+effect Ask(n: Int) -> Int
+
+async fn read() -> Int effects { Async, Ask, Console } {
+  defer { println("leaving read") }
+  Ask(0)
+}
+
+async fn main() effects { Console, Async } {
+  defer { println("leaving main") }
+  println(await Ask.handle(read(), fn(n: Int) { 1 / n }))
+}

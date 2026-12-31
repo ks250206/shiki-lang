@@ -1,4 +1,4 @@
-//! Verified Core to synchronous ESM (ADR 0271).
+//! Verified Core to ESM (ADR 0271).
 use super::*;
 use shiki_interpreter::ir::{
     self, IrTy, Literal, Shape, Unsupported, ValueId, core::*, intrinsic::Intrinsic, seq::Write,
@@ -11,18 +11,6 @@ pub(super) fn generate(
     optimize: bool,
     package: bool,
 ) -> Result<Fallible<Module>, Unsupported> {
-    // Async entry points need the Promise and host bindings of the JS lowerer.
-    let asynchronous = ast
-        .functions
-        .iter()
-        .find(|f| f.asynchronous && bindings::public_name(f).is_some())
-        .map(|f| f.name.span);
-    if let Some(span) = asynchronous {
-        return Err(Unsupported {
-            span,
-            feature: "async function",
-        });
-    }
     let roots = ast
         .functions
         .iter()
@@ -230,6 +218,34 @@ pub(super) fn emit(
     for (id, adt) in p.adts.iter().enumerate() {
         m.line(adt.item.span, debug_adt(id, adt));
     }
+    // Keep synchronous exports synchronous. A scoped task instead calls a
+    // cooperative copy of each looping helper and its direct callers.
+    let mut mirrors = vec![false; p.functions.len()];
+    if p.operations
+        .iter()
+        .any(|op| op.item.name.starts_with("$js.job."))
+    {
+        for (id, f) in p.functions.iter().enumerate() {
+            mirrors[id] = f
+                .blocks
+                .iter()
+                .enumerate()
+                .any(|(i, b)| ir::seq::successors(b).iter().any(|n| n.0 <= i));
+        }
+        loop {
+            let mut changed = false;
+            for (id, f) in p.functions.iter().enumerate() {
+                if !mirrors[id] && f.blocks.iter().flat_map(|b| &b.instructions).any(|i|
+                    matches!(i.op, Op::Call { target: Callee::Direct(t), .. } if mirrors[t.0])) {
+                    mirrors[id] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
     for (id, f) in p.functions.iter().enumerate() {
         if f.declaration.is_some() {
             continue;
@@ -244,7 +260,10 @@ pub(super) fn emit(
             })
             .map(|d| (d.id, &d.ty))
             .collect();
-        Emitter {
+        let mut emitter = Emitter {
+            scoped: mirrors[id],
+            mirrors: &mirrors,
+            cooperative: false,
             checked,
             tracked,
             p,
@@ -252,8 +271,17 @@ pub(super) fn emit(
             types,
             arrays: ir::seq::array_writes(f),
             package,
+        };
+        let generator = ast
+            .functions
+            .iter()
+            .any(|a| a.generator && a.name.span == f.signature.item.span);
+        emitter.function(&mut m, id, generator)?;
+        if mirrors[id] && !generator && !emitter.asynchronous(&f.signature.effects) {
+            emitter.cooperative = true;
+            emitter.function(&mut m, id, false)?;
+            m.line(f.signature.item.span, format!("$f{id}.$task=$a{id};"));
         }
-        .function(&mut m, id)?;
     }
     for f in &ast.functions {
         let Some(name) = bindings::public_name(f) else {
@@ -278,7 +306,16 @@ pub(super) fn emit(
                     && g.lifted.is_none()
             })
             .ok_or_else(|| unsupported.clone())?;
-        if let Err(d) = bindings::export(&mut m, checked, f, &format!("$f{id}"), name, false) {
+        let typed = name == "main"
+            && ast
+                .functions
+                .iter()
+                .any(|f| f.name.text.rsplit("::").next() == Some("shikiCliScan"))
+            && ast
+                .functions
+                .iter()
+                .any(|f| f.name.text.rsplit("::").next() == Some("shikiCliCall0"));
+        if let Err(d) = bindings::export(&mut m, checked, f, &format!("$f{id}"), name, typed) {
             if d.code == "SHK-B001" {
                 return Err(unsupported);
             }
@@ -316,6 +353,9 @@ fn reference(p: &ir::Program<Function>, name: &str, missing: &mut bool) -> Strin
 }
 
 struct Emitter<'a> {
+    scoped: bool,
+    mirrors: &'a [bool],
+    cooperative: bool,
     checked: &'a Checked<'a>,
     tracked: bool,
     p: &'a ir::Program<Function>,
@@ -361,11 +401,26 @@ fn parallel_moves(mut moves: Vec<(ValueId, Option<ValueId>, String)>) -> String 
     }
 }
 impl Emitter<'_> {
-    fn function(&self, m: &mut Module, id: usize) -> Result<(), Unsupported> {
+    fn asynchronous(&self, row: &ir::Effects) -> bool {
+        row.operations
+            .iter()
+            .any(|op| self.p.operations[op.0].item.name == "Async")
+    }
+    fn function(&self, m: &mut Module, id: usize, generator: bool) -> Result<(), Unsupported> {
         let item = &self.f.signature.item;
         let s = item.span;
         let name = quote(&shiki_interpreter::display_name(&item.name));
-        m.line(s, format!("function $f{id}(parent,...args) {{"));
+        let prefix = if self.cooperative {
+            "async function $a"
+        } else if self.asynchronous(&self.f.signature.effects) {
+            "async function $f"
+        } else {
+            "function $f"
+        };
+        m.line(s, format!("{prefix}{id}(parent,...args) {{"));
+        if generator {
+            m.line(s, "return aggregate({ *iterate(parent) { const close={};");
+        }
         m.line(
             s,
             "let ctx, pc=0, handler, pending, trapped=false; const r=[];",
@@ -387,18 +442,70 @@ impl Emitter<'_> {
         if !entry.is_empty() {
             m.line(s, entry);
         }
+        let internal = if self.p.modules[self.f.signature.module.0].name == ir::prelude::PATH {
+            ",true"
+        } else {
+            ""
+        };
         m.line(s, "for (;;) { try {");
         m.line(
             s,
             format!(
-                "if (!ctx) {{ ctx=enter(parent,{}); ctx.name={name}; }}",
+                "if (!ctx) {{ ctx=enter(parent,{}{internal}); ctx.name={name}; }}",
                 site(s)
             ),
         );
         m.line(s, "switch (pc) {");
+        // An unused SSA register can keep a whole chain of otherwise
+        // unreachable channels alive. Clear stale owners at loop headers,
+        // retaining all values needed on either ordinary or cleanup edges.
+        let mut headers = vec![false; self.f.blocks.len()];
+        if self.asynchronous(&self.f.signature.effects)
+            && self
+                .p
+                .operations
+                .iter()
+                .any(|o| o.item.name.starts_with("$js.job.Channel."))
+        {
+            for (i, b) in self.f.blocks.iter().enumerate() {
+                for next in ir::seq::successors(b) {
+                    if next.0 <= i {
+                        headers[next.0] = true;
+                    }
+                }
+            }
+        }
+        let live = headers
+            .contains(&true)
+            .then(|| ir::seq::live_in(self.f, |_| true));
         for (n, b) in self.f.blocks.iter().enumerate() {
             let handler = b.unwind.map_or(-1, |h| h.0 as isize);
             m.line(b.span, format!("case {n}: handler={handler};"));
+            if headers[n]
+                && let Some(live) = &live
+            {
+                let mut names = self
+                    .types
+                    .iter()
+                    .filter(|(id, ty)| {
+                        !live[n].contains(id)
+                            && !b.params.iter().any(|d| d.id == **id)
+                            && matches!(
+                                ty,
+                                IrTy::Adt(..)
+                                    | IrTy::Array(_)
+                                    | IrTy::Environment(_)
+                                    | IrTy::Function(..)
+                                    | IrTy::Dyn(..)
+                            )
+                    })
+                    .map(|(&id, _)| v(id))
+                    .collect::<Vec<_>>();
+                names.sort();
+                if !names.is_empty() {
+                    m.line(b.span, format!("{}=undefined;", names.join("=")));
+                }
+            }
             for d in b
                 .params
                 .iter()
@@ -413,14 +520,15 @@ impl Emitter<'_> {
                         m.line(span, format!("ctx.call={};", site(span)));
                         // Indirect calls check depth before entering the closure.
                         if matches!(target, Callee::Closure(_)) {
-                            m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.call,'SHK-R005','call depth limit exceeded');");
+                            m.line(span,"if (ctx.depth>=CALL_LIMIT) fail(ctx.cursorSite??ctx.call,'SHK-R005','call depth limit exceeded');");
                         }
                     }
                     // Runtime adapters can re-enter a Core frame through a callback.
-                    Op::Intrinsic(Intrinsic::Js(_), args)
-                        if args
-                            .iter()
-                            .any(|x| matches!(self.types[x], IrTy::Function(..))) =>
+                    Op::Intrinsic(Intrinsic::Js(op), args)
+                        if self.p.operations[op.0].item.name == "$js.await"
+                            || args
+                                .iter()
+                                .any(|x| matches!(self.types[x], IrTy::Function(..))) =>
                     {
                         m.line(span, format!("ctx.call={};", site(span)));
                     }
@@ -451,7 +559,15 @@ impl Emitter<'_> {
                 m.line(s, format!("disown({});", v(*x)));
             }
             match &t.kind {
-                Exit::Return(x) => m.line(s, format!("return leave(parent,{});", v(*x))),
+                Exit::Return(x) => {
+                    if matches!(
+                        item.name.strip_prefix(ir::prelude::PATH),
+                        Some("::map_keys" | "::map_values")
+                    ) {
+                        m.line(s, format!("{}[depth]=args[0][depth];", v(*x)));
+                    }
+                    m.line(s, format!("return leave(parent,{});", v(*x)));
+                }
                 Exit::Jump(e) => self.edge(m, s, e, None),
                 Exit::Branch {
                     condition,
@@ -511,6 +627,11 @@ impl Emitter<'_> {
             }
         }
         m.line(s, "} } catch (e) {");
+        if generator {
+            // Generator.return() normally skips catch. A suspended yield
+            // converts it to a private unwind, replaced by any real trap.
+            m.line(s, "if(e===close) { if(!(handler>=0)) return leave(parent); pending=e; pc=handler; continue; }");
+        }
         m.line(
             s,
             format!("if (!trapped) {{ pending=$trap(e,parent,{name}); trapped=true; }}"),
@@ -519,8 +640,14 @@ impl Emitter<'_> {
             s,
             "if (!(handler>=0)) { if (ctx) leave(parent); throw pending; }",
         );
+        if self.mirrors[id] || self.asynchronous(&self.f.signature.effects) {
+            m.line(s, "if (e?.code==='SHK-R009') ctx=cleaning(ctx);");
+        }
         m.line(s, "pc=handler;");
         m.line(s, "} } }");
+        if generator {
+            m.line(s, format!("}},args,{}); }}", site(s)));
+        }
         Ok(())
     }
     /// The first parameters take the fields of the enum `payload`.
@@ -540,6 +667,26 @@ impl Emitter<'_> {
         }
     }
     fn edge(&self, m: &mut Module, s: Span, e: &Edge, payload: Option<ValueId>) {
+        if self.cooperative || self.asynchronous(&self.f.signature.effects) {
+            m.line(
+                s,
+                format!(
+                    "if (ctx.scope && {1}<=pc && loopTick(ctx,{0})) await pause(ctx,{0});",
+                    site(s),
+                    e.target.0
+                ),
+            );
+        } else if self.scoped {
+            // A synchronous callback can run inside a scoped task.
+            m.line(
+                s,
+                format!(
+                    "if (ctx.scope && {}<=pc) tick(ctx,{});",
+                    e.target.0,
+                    site(s)
+                ),
+            );
+        }
         self.copy(m, s, e.target.0, payload, &e.args);
         m.line(s, format!("pc={}; continue;", e.target.0));
     }
@@ -574,6 +721,135 @@ impl Emitter<'_> {
             span,
             feature: "JS runtime adapter",
         };
+        match name {
+            "format" => {
+                let values = args
+                    .iter()
+                    .map(|&x| {
+                        let shape = debug_shape(self.types[&x]);
+                        if shape == "0" {
+                            v(x)
+                        } else {
+                            format!("{{shaped:{},shape:{shape}}}", v(x))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                return Ok(format!("formatValues([{values}],{s})"));
+            }
+            "Array.filled" => return Ok(format!("arrayFilled({a},{s})")),
+            "generator.end" => return Ok("undefined".into()),
+            "generator.yield" => return Ok(format!("yield* coreYield({a},close)")),
+            "cursor.open" => {
+                return Ok(format!(
+                    "iterable({a},{{...ctx,cursorSite:{s}}},{s})[Symbol.iterator]()"
+                ));
+            }
+            "cursor.pull" => return Ok(format!("corePull({a},{s})")),
+            "cursor.drop" => return Ok(format!("void {a}.return?.()")),
+            _ => {}
+        }
+        if name == "await" {
+            return Ok(format!("await runJob(ctx,{a},{s})"));
+        }
+        if name == "console" {
+            return Ok(format!("withConsole(ctx,{s},{a})"));
+        }
+        if let Some(op) = name.strip_prefix("job.") {
+            let s = site(location);
+            let first = || v(args[0]);
+            let rest = || list(&args[1..]);
+            let job = match op {
+                "call" => format!("[{},[{}]]", first(), rest()),
+                "effect" => format!("[coreHandle,[Number({}),{s},{}]]", first(), rest()),
+                "Console.capture" | "Console.handle" => format!("[withConsoleAsync,[{s},{a}]]"),
+                "Task.join" | "Task.select" => {
+                    format!("[join,[[{a}],{s},{}]]", op == "Task.select")
+                }
+                "Task.zip" => format!("[zip,[[{a}],{s}]]"),
+                "Task.timeout" => format!("[timeout,[{a},{s}]]"),
+                "Task.workers" => format!("[coreWorkers,[{a},{s}]]"),
+                "Task.all" => format!(
+                    "[taskAll,[{},{},((f)=>x=>[f,[x]])({}),{s}]]",
+                    first(),
+                    v(args[1]),
+                    v(args[2])
+                ),
+                "Semaphore.with" | "Mutex.with"
+                    if matches!(self.types[&args[1]], IrTy::Function(..)) =>
+                {
+                    format!("[updateCell,[{a},0,{s}]]")
+                }
+                "Semaphore.with" | "Mutex.with" => format!("[guarded,[{a},{s}]]"),
+                op if let Some(ops) = shiki_interpreter::host_operations(op) => {
+                    let pairs = ops
+                        .iter()
+                        .zip(&args[1..])
+                        .map(|(op, arg)| format!("[{},{}]", quote(op), v(*arg)))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("[handleHost,[{s},{},[{pairs}]]]", first())
+                }
+                op if op.starts_with("Channel.")
+                    || op.starts_with("Watch.")
+                    || op.starts_with("Broadcast.")
+                    || op.starts_with("Mutex.")
+                    || op.starts_with("Atomic.")
+                    || op == "Semaphore.new" =>
+                {
+                    let helper = if op.starts_with("Channel.")
+                        || op.starts_with("Watch.")
+                        || op.starts_with("Broadcast.")
+                    {
+                        "channelTask"
+                    } else {
+                        "lockTask"
+                    };
+                    let item = match op {
+                        "Channel.send" | "Channel.try_send" | "Watch.send" | "Broadcast.send" => {
+                            args.get(1)
+                        }
+                        "Mutex.new" | "Watch.new" => args.first(),
+                        _ => None,
+                    };
+                    let shape = item.map_or_else(|| "0".into(), |x| debug_shape(self.types[x]));
+                    format!("[{helper}.bind(null,{},{s},{shape}),[{a}]]", quote(op))
+                }
+                "Db.query" | "Db.query_in" | "Db.execute" | "Db.execute_in" | "Db.begin"
+                | "Db.commit" | "Db.rollback" => {
+                    let shape = self
+                        .checked
+                        .codec_javascript(location, &mut |_| "undefined".into())
+                        .unwrap_or_else(|| "null".into());
+                    format!("[dbTask.bind(null,{},{shape},{s}),[{a}]]", quote(op))
+                }
+                "Fs.read_text"
+                | "Fs.read_bytes"
+                | "Fs.exists"
+                | "Fs.list"
+                | "Fs.create_dir"
+                | "Fs.write_text"
+                | "Fs.write_bytes"
+                | "Fs.replace_text"
+                | "Fs.replace_bytes"
+                | "Http.get"
+                | "Http.request"
+                | "Random.bytes"
+                | "Uuid.v4"
+                | "Env.get"
+                | "Env.list"
+                | "Clock.now_millis"
+                | "Clock.monotonic_nanos"
+                | "Task.sleep"
+                | "Cli.args"
+                | "Cli.read_line"
+                | "Cli.stderr"
+                | "Cli.is_terminal"
+                | "Cli.exit" => format!("[hostTask.bind(null,{},{s}),[{a}]]", quote(op)),
+                _ => return Err(unsupported()),
+            };
+            return Ok(job);
+        }
         if let Some(op) = name.strip_prefix("method.") {
             return Ok(format!(
                 "method(ctx,{},{},[{}],0,{s})",
@@ -686,7 +962,17 @@ impl Emitter<'_> {
         Ok(match &i.op {
             Op::Intrinsic(Intrinsic::Js(id), args) => {
                 let item = &self.p.operations[id.0].item;
-                self.adapter(&item.name[4..], item.span, args, span)?
+                let name = &item.name[4..];
+                if let Some(op @ ("sum" | "product")) = name.strip_prefix("method.") {
+                    let bits = if *t == IrTy::Int { -64 } else { 0 };
+                    let dtype = if *t == IrTy::F32 { "F32" } else { "F64" };
+                    format!(
+                        "reduceNumbers(ctx,{},'{op}',{bits},'{dtype}',{s})",
+                        v(args[0])
+                    )
+                } else {
+                    self.adapter(name, item.span, args, span)?
+                }
             }
             Op::Intrinsic(op, args) if op.name() == "ad.stop_gradient" => {
                 format!("method(ctx,{},'stop_gradient',[],0,{s})", v(args[0]))
@@ -829,7 +1115,11 @@ impl Emitter<'_> {
                 *b,
             ),
             Op::Not(a) => format!("!{}", v(*a)),
-            Op::Call { target, args, .. } => {
+            Op::Call {
+                target,
+                args,
+                effects,
+            } => {
                 // Read the typed lanes directly, without reconstructing one
                 // complex object per scalar in the portable FFT prelude.
                 if let Callee::Direct(f) = target
@@ -857,6 +1147,14 @@ impl Emitter<'_> {
                     }
                 }
                 let call = match target {
+                    Callee::Direct(f)
+                        if self.mirrors[f.0]
+                            && (self.cooperative
+                                || self.asynchronous(&self.f.signature.effects))
+                            && !self.asynchronous(effects) =>
+                    {
+                        format!("await ($f{0}.$task??$f{0})(ctx", f.0)
+                    }
                     Callee::Direct(f) => format!("$f{}(ctx", f.0),
                     Callee::Closure(x) => format!("{}(ctx", v(*x)),
                     Callee::Dyn { receiver, method } => {
@@ -868,7 +1166,12 @@ impl Emitter<'_> {
                         )
                     }
                 };
-                format!("{call},{})", list(args))
+                let wait = if self.asynchronous(effects) {
+                    "await "
+                } else {
+                    ""
+                };
+                format!("{wait}{call},{})", list(args))
             }
             Op::Perform(id, args) if self.p.operations[id.0].item.name == "$dbg" => {
                 let shape = args
@@ -1025,6 +1328,21 @@ impl Emitter<'_> {
             // The environment is internal: count exactly one value layer.
             Op::Closure(f, x) => match self.p.functions[f.0].item_target() {
                 Some(target) => format!("aggregate($f{},[],{s})", target.0),
+                None if matches!(
+                    self.f.signature.item.name.strip_prefix(ir::prelude::PATH),
+                    Some("::iter_from" | "::range_walk" | "::iter_empty")
+                ) =>
+                {
+                    format!("coreSource($f{},{},{s})", f.0, v(*x))
+                }
+                None if matches!(
+                    self.f.signature.item.name.strip_prefix(ir::prelude::PATH),
+                    Some("::iter_chain" | "::flat_from" | "::zip_from")
+                ) =>
+                {
+                    format!("coreBranch($f{},{},{s})", f.0, v(*x))
+                }
+                None if self.mirrors[f.0] => format!("coreClosure($f{},{},{s})", f.0, v(*x)),
                 None => format!(
                     "((e)=>aggregate((c,...a)=>$f{}(c,e,...a),e,{s}))({})",
                     f.0,

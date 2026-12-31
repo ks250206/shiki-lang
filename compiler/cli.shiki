@@ -824,7 +824,6 @@ fn js_prelude(c: infer.Checked) -> String {
       }
   }
   if c.g.records.contains_key("std.exact.BigInt") { text += compute_std.EXACT }
-  if shapes.redirects(c.g) { text += "\n" + lower.CONSOLE_PRELUDE }
   text
 }
 
@@ -1787,9 +1786,8 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
   if report { await incremental.phase("route") }
   let typed = if cli_action && !bootstrap && !default_interpreter && cli_target != "interpreter" && stage2_req.typed_cli(pkg.sources) {
     let legacy = pipeline == "legacy" || for_host.contains("--pipeline legacy")
-    let core_only = pipeline == "core" || pkg.stage2_reason != ""
     if report { await incremental.phase("typecheck") }
-    match cli_schema.expand(pkg.sources, pkg.files, await Fs.read_text("\0version")?, await Fs.read_text("\0cli-parser")?, entry, cli_target, legacy, core_only) {
+    match cli_schema.expand(pkg.sources, pkg.files, await Fs.read_text("\0version")?, await Fs.read_text("\0cli-parser")?, entry, cli_target, legacy) {
       Ok(x) => x,
       Err(d) => return Err(await refused(d, pkg, entry, json)),
     }
@@ -1798,16 +1796,6 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     return Err("error: target does not accept arguments")
   }
   let pkg = if let Some(expanded) = typed {
-    if cli_target == "js" {
-      if let Err(d) = check.check_package(expanded.files) {
-        return Err(await refused(origins.problem(origins.from_adapted(expanded.origins), d), pkg, entry, json))
-      }
-      let _ = await prepare_host(pkg.sources, expanded, [])?
-      if action == "check" || (await Fs.read_text("\0host-backend")).is_ok() {
-        return Ok(())
-      }
-      return Err("SHK-B001 typed CLI requires the Node.js command driver")
-    }
     Package { sources: expanded.files, parsed: Map.new(), stage2_reason: "typed CLI", ..pkg }
   } else { pkg }
   if report { await incremental.phase("route") }
@@ -1917,7 +1905,7 @@ pub async fn command(raw: Array[String]) -> Result[Unit, String] effects { Async
     }
   }
   // JIT consumes the same synchronous iterator frames as Native.
-  let coroutines = wasi || backend == "wasm-gc" || backend == "jit"
+  let coroutines = wasi || backend == "js" || backend == "wasm-gc" || backend == "jit"
   let mut required: Option[resolve.Problem] = None
   if !native && !device && !bootstrap {
     if let Some(msg) = await host_conflict(pkg, coroutines, false, entry, json) {

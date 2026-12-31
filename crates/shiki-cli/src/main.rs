@@ -3344,6 +3344,7 @@ fn adapt_text(
 #[derive(Default)]
 struct LoadReport {
     native: bool,
+    javascript_core: bool,
     // Whether to link the prelude with the limits of Wasm.
     wasm: bool,
     wasi: bool,
@@ -3779,6 +3780,12 @@ fn load_snapshot(
         || pipeline::native_core()
             && matches!(current_command(), "run" | "build")
             && mentions("flat_map");
+    // The Rust JS Core emitter needs the same collection representations as Stage 2.
+    let prelude = prelude
+        || report.as_ref().is_some_and(|r| r.javascript_core)
+            && ["Map", "Set", "BinaryHeap"]
+                .iter()
+                .any(|name| mentions(name));
     let mut extra = project.extra.clone();
     if dense && !modules.contains_key(&(0, octets::MODULE.to_owned())) {
         extra.push(octets::MODULE.into());
@@ -4007,6 +4014,7 @@ fn execute(
     let mut diagnostics = LoadReport {
         native: matches!(target, Some("native" | "jit"))
             && pipeline::requested() != pipeline::Requested::Legacy,
+        javascript_core: target == Some("js") && pipeline::requested() == pipeline::Requested::Core,
         wasm: wasmgc,
         iterator_only: matches!(target, Some("jit" | "wasm-gc" | "wasip2")),
         #[cfg(not(target_family = "wasm"))]

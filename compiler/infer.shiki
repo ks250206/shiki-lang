@@ -5343,6 +5343,19 @@ fn unary(st: St, e: Expr, op: String, v: Int, hint: Option[Ty]) -> Out {
 }
 
 // The calls that run the task in their first argument with other operations.
+pub fn host_handlers(name: String) -> Array[String] {
+  match name {
+    "Db.handle" => ["Db"],
+    "Clock.handle" => ["Clock.now_millis", "Clock.monotonic_nanos", "Task.sleep"],
+    "Random.handle" => ["Uuid.v4", "Random.bytes"],
+    "Fs.handle_read" => ["Fs.read_text"],
+    "Fs.handle_read_bytes" => ["Fs.read_bytes"],
+    "Http.handle" => ["Http.get"],
+    "Http.handle_request" => ["Http.request"],
+    _ => [],
+  }
+}
+
 pub const WRAPPERS: Array[String] = ["Db.handle", "Clock.handle", "Random.handle", "Fs.handle_read", "Fs.handle_read_bytes", "Http.handle", "Http.handle_request", "Console.handle", "Console.capture"]
 
 // A child of a task group runs on any thread, so the arguments and the result
@@ -5617,16 +5630,7 @@ fn task(st: St, v: Int) -> Out {
         let next = if shared { St { messages: next.messages.push((n.span, payload, "Send")), ..next } } else { next }
         return Ok((next, result))
       }
-      let handlers = match n.text {
-        "Db.handle" => ["Db"],
-        "Clock.handle" => ["Clock.now_millis", "Clock.monotonic_nanos", "Task.sleep"],
-        "Random.handle" => ["Uuid.v4", "Random.bytes"],
-        "Fs.handle_read" => ["Fs.read_text"],
-        "Fs.handle_read_bytes" => ["Fs.read_bytes"],
-        "Http.handle" => ["Http.get"],
-        "Http.handle_request" => ["Http.request"],
-        _ => [],
-      }
+      let handlers = host_handlers(n.text)
       if !handlers.is_empty() {
         arity(st, n, handlers.len() + 1, args.len())?
         let mut st = st

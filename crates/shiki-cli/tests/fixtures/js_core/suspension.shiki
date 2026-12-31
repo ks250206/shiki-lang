@@ -1,0 +1,33 @@
+effect Rate() -> Int
+
+async fn quote(n: Int) -> Int effects { Async, Rate } {
+  n * Rate()
+}
+
+async fn reader(q: Channel[Int]) -> Int effects { Async, Console } {
+  defer { println("reader closed") }
+  let value = (await Channel.recv(q)).unwrap().unwrap()
+  println(await Channel.recv(q))
+  value
+}
+
+async fn writer(q: Channel[Int]) -> Int effects { Async } {
+  (await Channel.send(q, 21)).unwrap()
+  (await Channel.close(q)).unwrap()
+  7
+}
+
+async fn forward[T: Send](q: Channel[T], item: T) -> Result[Unit, String] effects { Async } {
+  await Channel.send(q, item)
+}
+
+async fn main() effects { Async, Console } {
+  let q = (await Channel.new[Int](1)).unwrap()
+  println(await Task.join(reader(q), writer(q)))
+  println(await Rate.handle(Rate.handle(quote(7), fn() effects { Rate } { Rate() + 1 }), fn() { 5 }))
+  println(await Fs.handle_read(Fs.read_text("virtual"), fn(path: String) { Ok(path) }))
+  let a = (await Channel.new[Int](1)).unwrap()
+  let b = (await Channel.new[String](1)).unwrap()
+  println(await Task.zip(forward(a, 17), forward(b, "hi")))
+  println(await Task.zip(Channel.recv(a), Channel.recv(b)))
+}
