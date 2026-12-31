@@ -887,7 +887,7 @@ prelude Option[T].is_some_and: fn(fn(T) -> Bool) -> Bool
 prelude Option[T].iter: fn() -> Iterator[T]
 prelude Option[T].map: fn(fn(T) -> U effects { | e }) -> Option[U] effects { | e }
 prelude Option[T].map_or: fn(U, fn(T) -> U) -> U
-prelude Option[T].map_or_else: fn(fn() -> U, fn(T) -> U) -> U
+prelude Option[T].map_or_else: fn(fn() -> U effects { | e }, fn(T) -> U effects { | e }) -> U effects { | e }
 prelude Option[T].ok_or: fn(U) -> Result[T, U]
 prelude Option[T].ok_or_else: fn(fn() -> U) -> Result[T, U]
 prelude Option[T].or: fn(Option[T]) -> Option[T]
@@ -912,7 +912,7 @@ prelude Result[T, E].iter: fn() -> Iterator[T]
 prelude Result[T, E].map: fn(fn(T) -> U effects { | e }) -> Result[U, E] effects { | e }
 prelude Result[T, E].map_err: fn(fn(E) -> U effects { | e }) -> Result[T, U] effects { | e }
 prelude Result[T, E].map_or: fn(U, fn(T) -> U) -> U
-prelude Result[T, E].map_or_else: fn(fn(E) -> U, fn(T) -> U) -> U
+prelude Result[T, E].map_or_else: fn(fn(E) -> U effects { | e }, fn(T) -> U effects { | e }) -> U effects { | e }
 prelude Result[T, E].ok: fn() -> Option[T]
 prelude Result[T, E].or: fn(Result[T, U]) -> Result[T, U]
 prelude Result[T, E].or_else: fn(fn(E) -> Result[T, U] effects { | e }) -> Result[T, U] effects { | e }

@@ -10507,8 +10507,10 @@ fn await_direct(cx: Context, initial: State, id: Int, name: String, output: type
   if cx.p.table.wasi && (wasi_host.OPERATIONS.contains(n.text) || wasi_host.unavailable(n.text) != "") {
     return hosted(cx, s, id, n.text, vs, ty, at)
   }
-  // The operation owns the diagnostic, excluding the enclosing await.
-  match perform(cx, s, site(cx, id), n.text, vs, ty) {
+  // Invalid exit codes are reported at Cli.exit itself, as in the evaluator.
+  // Other host operations retain the span of the awaited expression.
+  let operation = if n.text == "Cli.exit" { site(cx, id) } else { at }
+  match perform(cx, s, operation, n.text, vs, ty) {
     Err(_) if cx.p.table.host.javascript => Err(hir.reject(site(cx, id), "async operation " + n.text)),
     other => other,
   }
