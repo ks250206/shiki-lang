@@ -459,28 +459,44 @@ fn stranded(f: Function) -> Bool {
 
 fn resumes(b: Block) -> Bool { b.terminator.unwrap().kind == Exit.Resume }
 
-// The reference counts include dynamic tables and closure constructors.
-// Peel four levels of callers from roots. Cycles, indirect entries and
-// their descendants stay in the set, so inlining cannot bypass a depth
-// check on a recursive path.
+// The functions that a recursive path or an indirect entry can reach. They
+// keep every call, so inlining cannot bypass a depth check there. Peel the
+// others from the roots: four levels of callers, or on Wasm as many as a
+// program can have without coming near the depth limit.
 pub fn referenced(p: Program) -> Set[Int] {
-  let mut used: Set[Int] = Set.new()
-  for level in 0..<4 {
-    let mut deep: Set[Int] = Set.new()
-    for (id, f) in p.functions.iter().enumerate() {
-      for b in f.blocks {
-        for i in b.instructions {
-          match i.op {
-            Op.Call(Callee.Direct(g), _, _) if level == 0 || used.contains(id) => { deep = deep.insert(g) },
-            Op.Environment(g, _) | Op.Closure(g, _) => { deep = deep.insert(g) },
-            Op.MakeDyn(_, ms) => for g in ms { deep = deep.insert(g) },
-            _ => {},
-          }
+  let mut calls = Array.filled(p.functions.len(), 0)
+  let mut callees: Array[Array[Int]] = []
+  for f in p.functions {
+    let mut direct: Array[Int] = []
+    for b in f.blocks {
+      for i in b.instructions {
+        match i.op {
+          Op.Call(Callee.Direct(g), _, _) => { direct = direct.push(g) },
+          // These references never go away.
+          Op.Environment(g, _) | Op.Closure(g, _) => { calls[g] += 1 },
+          Op.MakeDyn(_, ms) => for g in ms { calls[g] += 1 },
+          _ => {},
         }
       }
     }
-    used = deep
+    for g in direct { calls[g] += 1 }
+    callees = callees.push(direct)
   }
+  let mut roots: Array[Int] = []
+  for (id, n) in calls.iter().enumerate() { if n == 0 { roots = roots.push(id) } }
+  for _ in 1..<(if p.wasm { 256 } else { 4 }) {
+    let mut next: Array[Int] = []
+    for id in roots {
+      for g in callees[id] {
+        calls[g] -= 1
+        if calls[g] == 0 { next = next.push(g) }
+      }
+    }
+    if next.is_empty() { break }
+    roots = next
+  }
+  let mut used: Set[Int] = Set.new()
+  for (id, n) in calls.iter().enumerate() { if n > 0 { used = used.insert(id) } }
   used
 }
 
@@ -630,12 +646,15 @@ fn inline_leaves(p: Program, f: Function, only: Set[Int], room: Int) -> Function
           if let Some(result) = if open { leaf(callee) } else { None } {
             let body = callee.blocks[0]
             let price = if wide { work(body) + 1 } else { body.instructions.len() }
-            if price > budget || wasm && size(callee) > left {
-              instructions = instructions.push(i)
-              continue
+            // One operation in place of the call adds nothing.
+            if !wide || price > 2 || body.instructions.len() > 1 {
+              if price > budget || wasm && size(callee) > left {
+                instructions = instructions.push(i)
+                continue
+              }
+              budget -= price
+              left -= size(callee)
             }
-            budget -= price
-            left -= size(callee)
             let mut ids: Ids = Map.new()
             for (k, param) in body.params.iter().enumerate() { ids = ids.insert(param.id, args[k]) }
             for inst in body.instructions {
@@ -770,6 +789,7 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
   let mut blocks = f.blocks
   let mut next = size(f)
   let mut left = room.min(96)
+  let mut library_left = room.min(256)
   let mut n = 0
   while n < blocks.len() && left > 0 {
     let b = blocks[n]
@@ -779,9 +799,10 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
       if let Op.Call(Callee.Direct(g), args, row) = i.op {
         let callee = p.functions[g]
         let name = callee.signature.item.name
+        let library = builders.is_empty() && library_shell(p.adts, callee)
         if !builders.is_empty() {
           if !builders.contains(g) { continue }
-        } else {
+        } else if !library {
           let small = name.starts_with("<prelude>::") && SMALL.contains(name.split("::")[1]) && (p.wasm || !name.contains("::char_"))
           let producer = match i.result.ty {
             ir.Ty.Adt(a, _) => p.wasm && p.adts[a].item.name == "Result",
@@ -797,7 +818,8 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
           }
         }
         if used.contains(g) { continue }
-        if row != ir.pure() || !plain(callee) || callee.signature.row != ir.pure() || barrier(name) || callee.blocks.is_empty() || callee.blocks.len() > 12 || size(callee) > left || size(callee) > 48 { continue }
+        if row != ir.pure() || !plain(callee) || callee.signature.row != ir.pure() || barrier(name) || callee.blocks.is_empty() { continue }
+        if library { if callee.blocks.len() > 24 || size(callee) > library_left || size(callee) > 64 { continue } } else if callee.blocks.len() > 12 || size(callee) > left || size(callee) > 48 { continue }
         let mut ok = true
         for block in callee.blocks {
           if block.unwind.is_some() { ok = false }
@@ -812,12 +834,18 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
         for j in 0..<size(callee) { ids = ids.insert(j, next + j) }
         for (j, d) in callee.blocks[0].params.iter().enumerate() { ids = ids.insert(d.id, args[j]) }
         next += size(callee)
-        left -= size(callee) + 1
+        if library { library_left -= size(callee) + 1 } else { left -= size(callee) + 1 }
         // Literal defaults of unwrap_or can precede the producer.
         let mut end = k + 1
         while end < b.instructions.len() {
           if let Op.Literal(_) = b.instructions[end].op { end += 1 } else { break }
         }
+        // Other literals would only keep this block from being empty.
+        let mut taken = false
+        if end < b.instructions.len() {
+          if let Op.Call(_, xs, _) = b.instructions[end].op { taken = xs.first() == Some(i.result.id) }
+        }
+        if !taken { end = k + 1 }
         let start = b.instructions[0..<k].concat(b.instructions[k + 1..<end])
         let jump = ir.Terminator { span: i.result.span, kind: Exit.Jump(Edge { target: base, args: [] }) }
         blocks[n - 1] = Block { instructions: start, terminator: Some(jump), ..b }
@@ -851,8 +879,34 @@ fn inline_small(p: Program, f: Function, room: Int, used: Set[Int], builders: Se
     return out
   }
   // Strip dead Result and WgOr shells now. The normal escape pass
-  // can then split records previously referenced by those shells.
-  scalarize(thread_results(out), p.adts, true)
+  // can then split records previously referenced by those shells. One round
+  // exposes the constructor of the next: Option.unwrap gives a WgOr.
+  let mut plainer = scalarize(thread_results(out), p.adts, true)
+  while library_left < room.min(256) {
+    let next = scalarize(thread_results(plainer), p.adts, true)
+    if size(next) == size(plainer) && next.blocks.len() == plainer.blocks.len() { break }
+    plainer = next
+  }
+  plainer
+}
+
+// A library function that returns an Option or a WgOr, or takes one apart.
+// The caller usually does the reverse at once, so the shell never has to be
+// an object. `Map.insert` returns the Map, whose own constructor has already
+// checked its depth. The call of `Array.filled` stays, because it proves the
+// length and the only owner of the new array (`wasm_opt.sized`).
+fn library_shell(adts: Array[ir.Adt], f: Function) -> Bool {
+  let name = f.signature.item.name
+  if !name.starts_with("<prelude>::") || name == "<prelude>::array_filled" {
+    return false
+  }
+  let opened = name == "<prelude>::option_unwrap" || name == "<prelude>::option_unwrap_or"
+  let shell = if opened { f.signature.params[0].ty } else { f.signature.result }
+  match shell {
+    ir.Ty.Adt(a, [t]) if adts[a].item.name == "Option" => shallow(t),
+    ir.Ty.Adt(a, [t]) if adts[a].item.name == "<prelude>::WgOr" => shallow(t) || (match t { ir.Ty.Adt(m, _) => adts[m].item.name == "<prelude>::WgMap", _ => false }),
+    _ => false,
+  }
 }
 
 // Bypass only single-use, empty forwarding blocks. Pass the selected
@@ -1388,8 +1442,10 @@ fn scalarize(f: Function, adts: Array[ir.Adt], retry: Bool) -> Function {
       if blocked.contains(v) { ok = false }
       if let Some(pair) = constructors.get(v) {
         if pair.0 != first.0 { ok = false }
+        // The library checks the depth of no WgOr.
+        let free = match ts.get(v) { Some(ir.Ty.Adt(a, _)) => adts[a].item.name == "<prelude>::WgOr", _ => false }
         // One level of known constructors also covers Ok(record).
-        for x in pair.1 { if !leaves.contains(x) && !flat_payload(ts.get(x).unwrap(), adts) { ok = false } }
+        for x in pair.1 { if !free && !leaves.contains(x) && !flat_payload(ts.get(x).unwrap(), adts) { ok = false } }
       }
       for x in links.get(v).unwrap_or([]) {
         if !seen.contains(x) {
@@ -2161,6 +2217,22 @@ pub fn optimize_with_exports(input: Program, spec: String, exports: Set[String])
         }
         }
         functions = functions.push(next)
+      }
+      if p.wasm && pass == "inline" {
+        // A guard on a literal is gone only now, so more functions are leaves.
+        let mut leaves: Set[Int] = Set.new()
+        for (id, f) in functions.iter().enumerate() {
+          if leaf(f).is_some() && leaf(p.functions[id]).is_none() { leaves = leaves.insert(id) }
+        }
+        p = Program { functions, ..p }
+        if !leaves.is_empty() {
+          for (id, f) in p.functions.iter().enumerate() {
+            if f.blocks.is_empty() || !plain(f) || used.contains(id) { continue }
+            let grown = inline_leaves(p, f, leaves, room)
+            room += size(f) - size(grown)
+            functions[id] = grown
+          }
+        }
       }
       p = Program { functions, ..p }
     }

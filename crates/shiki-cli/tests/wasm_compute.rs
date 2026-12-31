@@ -173,7 +173,10 @@ macro_rules! shared {
         }
     })* };
 }
-shared! { sparse_direct zstd formats pde_operators safetensors_files ranges_and_text library_snapshots column_scale row_updates }
+shared! {
+    sparse_direct zstd formats pde_operators safetensors_files ranges_and_text library_snapshots
+    map_versions bigint_words column_scale row_updates
+}
 
 /// Numbers beyond 32 bits, for which the WASI provider has a message of its own,
 /// and one byte too many for zstd, which the packed codec of Native takes.
@@ -1325,6 +1328,22 @@ fn main() effects { Console } {
             "-1\n-10\n10\n2\n9\n-1\n-10\n10\n2\n9\n(Some(10), true, true)\n",
             "{target}"
         );
+    }
+}
+
+// Beyond 64 bits the order follows the packed bytes that Native stores.
+#[test]
+fn wasi_bigint_keys_keep_the_native_order() {
+    if !available() {
+        return;
+    }
+    let path = root().join("crates/shiki-cli/tests/fixtures/wasm_compute/bigint_keys.shiki");
+    let native = run(&path, "native");
+    assert!(native.status.success(), "{}", text(&native.stderr));
+    for target in ["wasm", "wasip2"] {
+        let out = run(&path, target);
+        assert!(out.status.success(), "{target}: {}", text(&out.stderr));
+        assert_eq!(text(&out.stdout), text(&native.stdout), "{target}");
     }
 }
 

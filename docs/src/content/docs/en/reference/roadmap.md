@@ -29,6 +29,8 @@ This release is planned to improve the core of scientific computing ([ADR 0471](
 - `--target js` supports methods with a `Codec` bound, tells same-named types of different modules apart, and skips generic `pub fn`s with a warning.
 - On Native, `mul_add` and `c[i][j] += x` in a loop become tens of times faster or more, and `exp2` about three times faster.
 - On Native, updating an array taken out of a record copies less often. `--explain` also reports copies caused by a shared array element.
+- Updates of a `Map` with text keys become 4 times faster on Native, and 4 to 15 times faster on WASI and Wasm-GC ([ADR 0477](https://github.com/ks250206/shiki-lang/blob/main/specification/0477-wasm-map-tree-and-hash-table.md), [ADR 0480](https://github.com/ks250206/shiki-lang/blob/main/specification/0480-native-packed-map-rows-and-small-prelude-calls.md)).
+- On WASI, `std.exact.BigInt` adds, subtracts, and multiplies or divides by one word without a call to the provider ([ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-wasi-bigint-guest-words.md)).
 
 ### Next Milestone: `0.15.0` ([ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md))
 

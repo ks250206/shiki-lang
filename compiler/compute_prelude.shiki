@@ -54,6 +54,15 @@ pub fn intrinsic_compute_sub(a: Int, b: Int) -> Int { 0 }
 pub fn intrinsic_compute_mul(a: Int, b: Int) -> Int { 0 }
 pub fn intrinsic_compute_bits(x: F64) -> Int { 0 }
 pub fn intrinsic_compute_from_bits(n: Int) -> F64 { 0.0 }
+// 31 bits, or -1 for a key without a hash. The next is whether every value of
+// the type has the same depth. The last two have no guard and skip the types
+// that `level` refuses.
+pub fn intrinsic_compute_hash[K](k: K) -> Int { 0 }
+pub fn intrinsic_compute_level[V](v: V) -> Bool { false }
+// Whether an array holds such a value as one element.
+pub fn intrinsic_compute_single[T](x: T) -> Bool { false }
+pub fn intrinsic_compute_peek[T](xs: Array[T], i: Int) -> T { xs[i] }
+pub fn intrinsic_compute_poke[T](xs: Array[T], i: Int, x: T) -> Unit { }
 
 pub fn converted[T](x: Option[T]) -> WgOr[T] {
   match x { Some(v) => WgOk(v), None => WgFail("SHK-R001 integer overflow") }
@@ -282,6 +291,19 @@ pub fn int_ilog10(n: Int) -> Option[Int] { some_natural(intrinsic_compute_ilog10
 pub fn int_abs_diff(a: Int, b: Int) -> Option[Int] { some_natural(intrinsic_compute_abs_diff(a, b)) }
 pub fn int_gcd(a: Int, b: Int) -> Option[Int] { some_natural(intrinsic_compute_gcd(a, b)) }
 pub fn int_lcm(a: Int, b: Int) -> Option[Int] { some_natural(intrinsic_compute_lcm(a, b)) }
+pub fn int_wrapping_add(a: Int, b: Int) -> Int { intrinsic_compute_add(a, b) }
+pub fn int_wrapping_sub(a: Int, b: Int) -> Int { intrinsic_compute_sub(a, b) }
+pub fn int_wrapping_mul(a: Int, b: Int) -> Int { intrinsic_compute_mul(a, b) }
+pub fn int_wrapping_neg(a: Int) -> Int { intrinsic_compute_sub(0, a) }
+// The sum has the sign of neither operand only when it does not fit.
+pub fn int_checked_add(a: Int, b: Int) -> Option[Int] {
+  let sum = intrinsic_compute_add(a, b)
+  if ((a ^ sum) & (b ^ sum)) < 0 { None } else { Some(sum) }
+}
+pub fn int_checked_sub(a: Int, b: Int) -> Option[Int] {
+  let rest = intrinsic_compute_sub(a, b)
+  if ((a ^ b) & (a ^ rest)) < 0 { None } else { Some(rest) }
+}
 pub fn int_is_power_of_two(n: Int) -> Bool { n > 0 && n & (n - 1) == 0 }
 pub fn int_checked_neg(n: Int) -> Option[Int] { if n == Int.MIN { None } else { Some(0 - n) } }
 pub fn int_checked_abs(n: Int) -> Option[Int] { if n == Int.MIN { None } else { Some(int_abs(n)) } }

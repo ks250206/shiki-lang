@@ -477,7 +477,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 638440
+      "binary_bytes": 646400
      }
     },
     "native/baseline/arrays": {
@@ -498,7 +498,7 @@
       "copy_bytes": 8192,
       "cow_bytes": 8192,
       "frame_init_bytes": 288,
-      "binary_bytes": 642496
+      "binary_bytes": 646368
      }
     },
     "native/baseline/parallel": {
@@ -509,7 +509,7 @@
       "reload_count": 0,
       "core_functions": 3,
       "cow_bytes": 0,
-      "binary_bytes": 664048
+      "binary_bytes": 676224
      }
     },
     "native/baseline/slots": {
@@ -530,7 +530,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 650904
+      "binary_bytes": 646400
      }
     },
     "native/direct_calls/options": {
@@ -551,7 +551,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 240,
-      "binary_bytes": 646704
+      "binary_bytes": 654664
      }
     },
     "native/direct_calls/presence": {
@@ -572,7 +572,7 @@
       "copy_bytes": 9,
       "cow_bytes": 6,
       "frame_init_bytes": 384,
-      "binary_bytes": 646664
+      "binary_bytes": 654632
      }
     },
     "native/direct_calls/scalars": {
@@ -593,7 +593,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 144,
-      "binary_bytes": 638400
+      "binary_bytes": 646360
      }
     },
     "native/fixed_adt/trees": {
@@ -614,7 +614,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 240,
-      "binary_bytes": 646704
+      "binary_bytes": 654664
      }
     },
     "native/reuse/ast": {
@@ -635,7 +635,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 75280992,
-      "binary_bytes": 654896
+      "binary_bytes": 658760
      }
     },
     "native/reuse/red_black": {
@@ -656,7 +656,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 317638368,
-      "binary_bytes": 663120
+      "binary_bytes": 666984
      }
     },
     "native/reuse/tree_shared": {
@@ -677,7 +677,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 314611392,
-      "binary_bytes": 646704
+      "binary_bytes": 654664
      }
     },
     "native/reuse/tree_unique": {
@@ -698,7 +698,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 314611392,
-      "binary_bytes": 646704
+      "binary_bytes": 654664
      }
     },
     "native/sroa/adt": {
@@ -719,7 +719,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 96,
-      "binary_bytes": 638440
+      "binary_bytes": 646400
      }
     },
     "native/sroa/codec": {
@@ -740,7 +740,7 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 96,
-      "binary_bytes": 638440
+      "binary_bytes": 646400
      }
     },
     "native/value_adt": {
@@ -761,7 +761,7 @@
       "copy_bytes": 8897408,
       "cow_bytes": 2723904,
       "frame_init_bytes": 384,
-      "binary_bytes": 691864
+      "binary_bytes": 699824
      }
     },
     "native/value_text": {
@@ -769,20 +769,20 @@
      "metrics": {
       "alloc_count": 56814,
       "requests": 60054,
-      "retain_count": 4456,
-      "release_count": 61270,
+      "retain_count": 4436,
+      "release_count": 61250,
       "cow_count": 11,
-      "frame_count": 42804,
+      "frame_count": 21604,
       "opcode_count": 233248,
-      "sync_count": 122413,
-      "reload_count": 113600,
+      "sync_count": 101213,
+      "reload_count": 92400,
       "core_functions": 22,
-      "requested_bytes": 12291528,
-      "payload_bytes": 3726832,
+      "requested_bytes": 12291536,
+      "payload_bytes": 3726840,
       "copy_bytes": 77819,
       "cow_bytes": 47,
-      "frame_init_bytes": 8276448,
-      "binary_bytes": 737976
+      "frame_init_bytes": 5223648,
+      "binary_bytes": 745720
      }
     },
     "regression/containers": {
@@ -790,20 +790,20 @@
      "metrics": {
       "alloc_count": 60317,
       "requests": 81654,
-      "retain_count": 20280,
-      "release_count": 80597,
+      "retain_count": 20182,
+      "release_count": 80499,
       "cow_count": 20000,
       "frame_count": 40133,
       "opcode_count": 201522,
       "sync_count": 124713,
       "reload_count": 84131,
       "core_functions": 34,
-      "requested_bytes": 8220360,
-      "payload_bytes": 958536,
+      "requested_bytes": 8220032,
+      "payload_bytes": 958208,
       "copy_bytes": 61208,
       "cow_bytes": 20000,
       "frame_init_bytes": 11552112,
-      "binary_bytes": 750520
+      "binary_bytes": 758440
      }
     },
     "regression/iterators": {
@@ -824,49 +824,49 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 1632,
-      "binary_bytes": 696368
+      "binary_bytes": 704328
      }
     },
     "regression/json": {
      "inputSha256": "09973a162a3e5b1b13848ecd37ab27428da42b9d17336b2f7b134d7102a46e29",
      "metrics": {
-      "alloc_count": 79343,
-      "requests": 102069,
+      "alloc_count": 77343,
+      "requests": 96069,
       "retain_count": 119011,
-      "release_count": 198354,
+      "release_count": 196354,
       "cow_count": 20001,
-      "frame_count": 91339,
-      "opcode_count": 284686,
+      "frame_count": 88006,
+      "opcode_count": 280686,
       "sync_count": 102345,
-      "reload_count": 75670,
+      "reload_count": 72337,
       "core_functions": 127,
-      "requested_bytes": 12387382,
-      "payload_bytes": 4606884,
-      "copy_bytes": 892063,
+      "requested_bytes": 11877602,
+      "payload_bytes": 4558884,
+      "copy_bytes": 878283,
       "cow_bytes": 28001,
-      "frame_init_bytes": 21298224,
-      "binary_bytes": 1274048
+      "frame_init_bytes": 20882256,
+      "binary_bytes": 1290240
      }
     },
     "regression/text": {
      "inputSha256": "adff570597c829cf5550b9c18f5134c0b9180b94b9d291bfffba5c15e5bb07f7",
      "metrics": {
-      "alloc_count": 45785,
-      "requests": 45806,
-      "retain_count": 68673,
-      "release_count": 114458,
+      "alloc_count": 22894,
+      "requests": 22915,
+      "retain_count": 45782,
+      "release_count": 68676,
       "cow_count": 1,
-      "frame_count": 22892,
-      "opcode_count": 195136,
-      "sync_count": 53788,
-      "reload_count": 45786,
+      "frame_count": 3,
+      "opcode_count": 172245,
+      "sync_count": 53786,
+      "reload_count": 45788,
       "core_functions": 3,
-      "requested_bytes": 5647064,
-      "payload_bytes": 1685056,
+      "requested_bytes": 3083272,
+      "payload_bytes": 586288,
       "copy_bytes": 53834,
       "cow_bytes": 3,
-      "frame_init_bytes": 4395648,
-      "binary_bytes": 675640
+      "frame_init_bytes": 1104,
+      "binary_bytes": 671320
      }
     },
     "simd/dot_scalar": {
@@ -887,11 +887,11 @@
       "copy_bytes": 0,
       "cow_bytes": 0,
       "frame_init_bytes": 288240,
-      "binary_bytes": 646664
+      "binary_bytes": 654632
      }
     }
    },
-   "revision": "8a6dee6c30429cc224c91155e6b168c1b5fd6889",
+   "revision": "54cf3797aeecacc6e7c5ae13d9049eb6deb1e84e",
    "cc": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)"
   }

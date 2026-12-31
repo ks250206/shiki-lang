@@ -28,11 +28,10 @@ struct Slot {
   U kind, borrowed, inner;
   Header *owner;
   const void *ptr;
-  union {
-    size_t len;
-    int64_t payload;
-    struct EndIndex *ends; // only in Table.trie
-  } u;
+  // Not a union: GCC then splits a Slot into registers. It copies a structure
+  // that holds a union in blocks of 16 bytes, and such a load has to wait if
+  // the fields were just written one by one.
+  struct { size_t len; } u;
 };
 enum {
   UNIT,
@@ -97,7 +96,24 @@ typedef struct {
   Header *index;
 } Buffer;
 typedef struct { Header h; Desc desc; Slot slots[]; } FixedObject;
-static Buffer *buffer(const Header *h) { return (Buffer *)(void *)h; }
+// A Slot has six words. Passed by value through a call it goes to memory and
+// back, and GCC keeps even the smallest helper out of line in a large caller.
+// RT_HOT is for functions whose many cases each look rare: GCC compiles rare
+// code for size, with string instructions for every copy of a Slot.
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_INLINE inline __attribute__((always_inline))
+#define RT_NOINLINE __attribute__((noinline))
+#define RT_HOT __attribute__((hot))
+#elif defined(_MSC_VER)
+#define RT_INLINE __forceinline
+#define RT_NOINLINE __declspec(noinline)
+#define RT_HOT
+#else
+#define RT_INLINE inline
+#define RT_NOINLINE
+#define RT_HOT
+#endif
+static RT_INLINE Buffer *buffer(const Header *h) { return (Buffer *)(void *)h; }
 // Read-only literals have no relocations. Their descriptor follows Header.
 static const Desc *description(const Header *h) {
   if (!h) return NULL;
@@ -224,6 +240,8 @@ typedef struct {
   size_t count;
   Order *order;
 } Table;
+// The trie link has no length. The word holds an EndIndex, or zero.
+static EndIndex *ends_of(const Table *t) { return (EndIndex *)t->trie.u.len; }
 static int hashed(Slot t) {
   return t.owner && storage(t.owner) == hash_tree;
 }
@@ -435,18 +453,18 @@ static const Rank *tree_order(Slot root) {
 }
 static Slot ordered_field(Slot root, Rank rank, size_t field);
 
-static Slot take(Slot *src) {
+static RT_INLINE Slot take(Slot *src) {
   Slot v = *src;
   memset(src, 0, sizeof(*src));
   return v;
 }
 // ADR 0444. Only a proven live parent may back this Slot. All ordinary
 // publication paths call retain, which also clears the borrow marker.
-static Slot borrow_slot(Slot v) {
+static RT_INLINE Slot borrow_slot(Slot v) {
   v.borrowed = 1;
   return v;
 }
-static Slot retain(Frame *f, Slot v) {
+static RT_INLINE Slot retain(Frame *f, Slot v) {
   v.borrowed = 0;
   if (v.owner && !immortal(v.owner)) {
     inc_ref(v.owner);
@@ -567,7 +585,7 @@ static void pack_fields(Frame *f, Header *h, Slot *slots, const U *ids,
     ++h->len;
   }
 }
-static int compact(Storage k) { return k == ROWS || k == STRINGS || k == OPTIONS; }
+static RT_INLINE int compact(Storage k) { return k == ROWS || k == STRINGS || k == OPTIONS; }
 static Slot unpack_item(const Desc *d, Header *h, const void *p) {
   if (enum_rows(d)) {
     int64_t tag;
@@ -587,7 +605,7 @@ static Slot unpack_item(const Desc *d, Header *h, const void *p) {
     const OptionalWord *x = p;
     if (!x->present) return (Slot){.kind = TAG, .ptr = "None"};
     return (Slot){.kind = INLINE, .word = 1, .inner = x->kind,
-                  .u.payload = x->word, .ptr = "Some"};
+                  .u.len = (size_t)x->word, .ptr = "Some"};
   }
   const OptionalView *x = p;
   return (Slot){.kind = NICHE_OPT, .inner = x->inner, .owner = x->view.owner,
@@ -733,6 +751,9 @@ static void release(Frame *f, Slot *v) {
     Storage k = h->desc ? (Storage)h->desc->storage : SLOT_STORAGE;
     if (k == TYPED) {
       next = queue_row(f, next, h, h->fields, h->len);
+    } else if (k == STRINGS) {
+      const View *views = (const View *)h->fields;
+      for (size_t i = h->len; i; --i) next = queue_child(f, next, views[i - 1].owner);
     } else if (compact(k)) {
       if (h->desc->refs) for (size_t i = h->len; i; --i)
         next = queue_row(f, next, h, (char *)h->fields + (i - 1) * h->desc->stride,
@@ -761,7 +782,7 @@ static void release(Frame *f, Slot *v) {
     case PAYLOAD_TABLE:
       next = release_flat(f, (Table *)h, next);
       drop_order(((Table *)h)->order);
-      free(((Table *)h)->trie.u.ends);
+      free(ends_of((Table *)h));
       break;
     default: break; // PAYLOAD_INLINE: released with h itself
     }
@@ -815,7 +836,7 @@ static Header *allocate_lanes(Frame *f, size_t n, size_t stride) {
 // One block: the header, then `n` units of `stride` bytes at the
 // aligned offset `base`. Both the product and the sum are checked. The
 // caller either initializes every published child or requests zeroed storage.
-static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride, int zero) {
+static RT_INLINE Header *allocate_payload(Frame *f, size_t base, size_t n, size_t stride, int zero) {
   if (stride && n > SIZE_MAX / stride) return NULL;
   size_t payload = n * stride;
   if (payload > SIZE_MAX - base) return NULL;
@@ -839,6 +860,9 @@ static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride, i
     buffer(h)->text_len = n;
   }
   return h;
+}
+static Header *allocate_inline(Frame *f, size_t base, size_t n, size_t stride, int zero) {
+  return allocate_payload(f, base, n, stride, zero);
 }
 static Header *allocate_fixed(Frame *f, size_t n) {
   return allocate_inline(f, offsetof(FixedObject, slots), n, sizeof(Slot), 0);
@@ -935,11 +959,11 @@ static Header *allocate_text(Frame *f, size_t n) {
   buffer(h)->text_len = n;
   return h;
 }
-static int is_niche(U kind) {
+static RT_INLINE int is_niche(U kind) {
   return kind == NICHE_OK || kind == NICHE_ERR;
 }
 // UNIT is never a niche payload.
-static int niche_some(Slot v) { return v.kind == NICHE_OPT && v.inner; }
+static RT_INLINE int niche_some(Slot v) { return v.kind == NICHE_OPT && v.inner; }
 // Packed owners have no child slots. Keep ARRAY as the logical kind so
 // projections, comparisons and niche wrappers see exactly the same value.
 // ADR 0329. Numeric options own words followed by a validity bitmap. The
@@ -968,9 +992,9 @@ static Slot option_word(Slot v, size_t i) {
   Storage d = storage(v.owner);
   return (Slot){.word = 1, .kind = INLINE, .ptr = "Some",
                 .inner = d == opt_int ? INTEGER : d == opt_float ? FLOAT64 : BOOLEAN,
-                .u.payload = ((const int64_t *)v.ptr)[i]};
+                .u.len = (size_t)((const int64_t *)v.ptr)[i]};
 }
-static size_t lane_width(Slot v);
+static RT_INLINE size_t lane_width(Slot v);
 static Slot array_item(Slot a, size_t i) {
   if (a.kind == ARRAY && compact(storage(a.owner))) {
     const Desc *d = a.owner->desc;
@@ -1030,7 +1054,7 @@ static int real_storage(Slot v) {
   return (v.kind == ARRAY || v.kind == TENSOR) && v.owner &&
          (single_lanes(v.owner) || storage(v.owner) == wide_lanes);
 }
-static size_t lane_width(Slot v) {
+static RT_INLINE size_t lane_width(Slot v) {
   return description(v.owner)->stride;
 }
 static Storage integer_lanes(U kind) {
@@ -1168,7 +1192,7 @@ static Slot project(Slot v, size_t i) {
   Slot out = {0};
   if (v.kind == INLINE) {
     out.kind = v.inner;
-    out.word = v.u.payload;
+    out.word = (int64_t)v.u.len;
     return out;
   }
   if (v.kind == NICHE_OPT) {
@@ -1221,15 +1245,15 @@ static Slot project(Slot v, size_t i) {
 // other case, and every layout without child Slots, retains the child.
 #define TAKE_VALUE 1024u
 #define BORROW_VALUE 32768u
-static int sole(const Slot *v) {
+static RT_INLINE int sole(const Slot *v) {
   return v->owner && !v->borrowed && unique(v->owner);
 }
-static Slot vacate(Slot *child) {
+static RT_INLINE Slot vacate(Slot *child) {
   Slot v = *child;
   *child = (Slot){.kind = VACANT, .word = (int64_t)depth(v)};
   return v;
 }
-static int fixed_slots(const Slot *v) {
+static RT_INLINE int fixed_slots(const Slot *v) {
   const Header *h = v->owner;
   return (v->kind == RECORD || v->kind == VARIANT) && h &&
          h->layout == PAYLOAD_INLINE && storage(h) == SLOT_STORAGE && description(h)->stride == sizeof(Slot) &&

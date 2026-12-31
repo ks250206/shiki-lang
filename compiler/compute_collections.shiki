@@ -587,6 +587,14 @@ pub fn array_retain[T](xs: Array[T], f: fn(T) -> Bool effects { | e }) -> Array[
   std_taken(out, n)
 }
 
+pub fn array_filled[T](n: Int, x: T) -> WgOr[Array[T]] {
+  if n < 0 || n > 16777216 { return WgFail("SHK-R007 invalid array length: expected 0..=16777216") }
+  if n == 0 { return WgOk([]) }
+  let mut out = std_filled(n, x)
+  if !intrinsic_compute_single(x) { for i in 0..<n { out = std_write(out, i, x) } }
+  nested(x, out)
+}
+
 pub fn array_from_fn[T](n: Int, f: fn(Int) -> T) -> WgOr[Array[T]] {
   if n < 0 || n > 16777216 { return WgFail("SHK-R007 invalid array length: expected 0..=16777216") }
   if n == 0 { return WgOk([]) }
@@ -657,10 +665,21 @@ fn tree_fill_items[K, V](t: WgTree[K, V], out: Array[(K, V)], at: Int) -> Array[
 fn tree_all_keys[K, V](t: WgTree[K, V]) -> Array[K] {
   match t { WgEmpty => [], WgNode(_, n, k, _, _, _) => tree_fill_keys(t, std_filled(n, k), 0) }
 }
-pub fn map_items[K, V](m: WgMap[K, V]) -> Array[(K, V)] {
-  match m.root { WgEmpty => [], WgNode(_, n, k, v, _, _) => tree_fill_items(m.root, std_filled(n, (k, v)), 0) }
+fn tree_all_items[K, V](t: WgTree[K, V]) -> Array[(K, V)] {
+  match t { WgEmpty => [], WgNode(_, n, k, v, _, _) => tree_fill_items(t, std_filled(n, (k, v)), 0) }
 }
-pub fn map_for_items[K, V](m: WgMap[K, V]) -> Array[K] { tree_all_keys(m.root) }
+fn tree_fill_values[K, V](t: WgTree[K, V], out: Array[V], at: Int) -> Array[V] {
+  match t {
+    WgEmpty => out,
+    WgNode(_, _, _, v, l, r) => {
+      let i = at + size(l)
+      tree_fill_values(r, std_write(tree_fill_values(l, out, at), i, v), i + 1)
+    },
+  }
+}
+fn tree_all_values[K, V](t: WgTree[K, V]) -> Array[V] {
+  match t { WgEmpty => [], WgNode(_, n, _, v, _, _) => tree_fill_values(t, std_filled(n, v), 0) }
+}
 pub fn set_items[T](s: WgSet[T]) -> Array[T] { tree_all_keys(s.root) }
 
 // Merge canonical keys and build one balanced tree. Keep the left key on
@@ -1272,11 +1291,282 @@ pub fn iter_collect_string_text(it: WgIter[String]) -> String {
   out
 }
 
+// ---- Wasm: Map as a tree and a hash table -----------------------------------
+//
+// ADR 0477. A Map starts as the tree of the shared prelude, with `cell`
+// empty. One that grows to 16 entries moves to a hash table, which `insert`
+// changes in place. The Map before an insert may still be in use, so its
+// `cell` then holds the edit that leads back from the next one (Baker's
+// persistent arrays). The first operation that needs the order of the keys,
+// removes one or reads an older Map turns every version into a tree, and the
+// Maps made from those stay trees. So a table is sorted at most once, and no
+// sequence of operations costs more than on trees.
+//
+// Only std_write, std_filled and intrinsic_compute_poke change a value here,
+// and intrinsic_compute_peek reads what they change.
+struct WgTable[K, V] {
+  places: Array[F64],
+  keys: Array[K],
+  items: Array[V],
+}
+
+enum WgVersion[K, V] {
+  WgLive(WgTable[K, V]),
+  WgPrior(K, V, Bool, Array[WgVersion[K, V]]),
+  WgSettled(WgTree[K, V]),
+  WgOrdered,
+}
+
+// While a table is live, `root` is one entry, for the depth of the value.
+pub struct WgMap[K, V] {
+  root: WgTree[K, V],
+  count: Int,
+  cell: Array[WgVersion[K, V]],
+}
+
+pub fn map_new[K, V]() -> WgMap[K, V] { WgMap { root: WgEmpty, count: 0, cell: [] } }
+pub fn map_len[K, V](m: WgMap[K, V]) -> Int { m.count }
+
+// The Map of a tree, which stays one if `m` was more than that.
+fn map_next[K, V](m: WgMap[K, V], root: WgTree[K, V]) -> WgMap[K, V] {
+  WgMap { root, count: size(root), cell: if m.cell.len() == 0 { m.cell } else { [WgOrdered] } }
+}
+
+// A place holds 31 bits of the hash and the row plus one, or 0. The result is
+// the row of `k`, or -1 - i for the free place `i` where it belongs. The probe
+// is bounded: keys that all collide have no free place, and i is the length.
+fn table_row[K, V](t: WgTable[K, V], k: K, h: Int) -> Int {
+  let places = t.places
+  let mask = intrinsic_compute_sub(places.len(), 1)
+  let mut i = h & mask
+  let mut left = 128
+  while left > 0 {
+    let word = intrinsic_compute_bits(intrinsic_compute_peek(places, i))
+    if word == 0 { return intrinsic_compute_sub(-1, i) }
+    if intrinsic_compute_ushr(word, 32) == h {
+      let row = intrinsic_compute_sub(word & 4294967295, 1)
+      if intrinsic_value_eq(intrinsic_compute_peek(t.keys, row), k) { return row }
+    }
+    i = intrinsic_compute_add(i, 1) & mask
+    left = intrinsic_compute_sub(left, 1)
+  }
+  -1 - places.len()
+}
+fn table_word(h: Int, row: Int) -> F64 { intrinsic_compute_from_bits(intrinsic_compute_add(h << 32, row + 1)) }
+
+// The first `n` rows with room for `size`, a power of two. No places if a key
+// has too many collisions.
+fn table_of[K, V](keys: Array[K], items: Array[V], n: Int, size: Int) -> WgTable[K, V] {
+  let places = std_filled(2 * size, 0.0)
+  let mask = 2 * size - 1
+  let wide = std_filled(size, keys[0])
+  let rest = std_filled(size, items[0])
+  for row in 0..<n {
+    let k = intrinsic_compute_peek(keys, row)
+    intrinsic_compute_poke(wide, row, k)
+    intrinsic_compute_poke(rest, row, intrinsic_compute_peek(items, row))
+    let h = intrinsic_compute_hash(k)
+    let mut i = h & mask
+    let mut left = 128
+    while left > 0 && intrinsic_compute_bits(intrinsic_compute_peek(places, i)) != 0 {
+      i = intrinsic_compute_add(i, 1) & mask
+      left = intrinsic_compute_sub(left, 1)
+    }
+    if left == 0 { return WgTable { places: [], keys: wide, items: rest } }
+    intrinsic_compute_poke(places, i, table_word(h, row))
+  }
+  WgTable { places, keys: wide, items: rest }
+}
+
+fn table_branch[K, V](t: WgTable[K, V], rows: Array[Int], lo: Int, hi: Int) -> WgTree[K, V] {
+  if lo == hi { return WgEmpty }
+  let mid = lo + (hi - lo) / 2
+  let row = rows[mid]
+  node(intrinsic_compute_peek(t.keys, row), intrinsic_compute_peek(t.items, row), table_branch(t, rows, lo, mid), table_branch(t, rows, mid + 1, hi))
+}
+fn table_tree[K, V](t: WgTable[K, V]) -> WgTree[K, V] {
+  let mut n = 0
+  for i in 0..<t.places.len() {
+    if intrinsic_compute_bits(intrinsic_compute_peek(t.places, i)) != 0 { n += 1 }
+  }
+  let mut rows = std_filled(n, 0)
+  for i in 0..<n { rows = std_write(rows, i, i) }
+  let keys = t.keys
+  table_branch(t, merge_sort(rows, fn(a: Int, b: Int) { intrinsic_value_key(intrinsic_compute_peek(keys, a), intrinsic_compute_peek(keys, b)) }), 0, n)
+}
+
+// Settle the versions from `first` to the newest one. Each edit is undone
+// once, from the newest version back.
+fn versions_settled[K, V](first: Array[WgVersion[K, V]]) -> WgTree[K, V] {
+  let mut chain = std_filled(8, first)
+  let mut n = 0
+  let mut at = first
+  let mut tree: WgTree[K, V] = WgEmpty
+  let mut more = true
+  while more {
+    match intrinsic_compute_peek(at, 0) {
+      WgPrior(_, _, _, next) => {
+        chain = std_append(chain, n, at)
+        n += 1
+        at = next
+      },
+      WgLive(t) => {
+        tree = table_tree(t)
+        intrinsic_compute_poke(at, 0, WgSettled(tree))
+        more = false
+      },
+      WgSettled(t) => {
+        tree = t
+        more = false
+      },
+      WgOrdered => { more = false },
+    }
+  }
+  while n > 0 {
+    n -= 1
+    let cell = chain[n]
+    if let WgPrior(k, v, had, _) = intrinsic_compute_peek(cell, 0) {
+      tree = if had { tree_put(tree, k, v) } else { tree_remove(tree, k) }
+      intrinsic_compute_poke(cell, 0, WgSettled(tree))
+    }
+  }
+  tree
+}
+
+fn map_tree[K, V](m: WgMap[K, V]) -> WgTree[K, V] {
+  if m.cell.len() == 0 { return m.root }
+  match intrinsic_compute_peek(m.cell, 0) {
+    WgOrdered => m.root,
+    WgSettled(t) => t,
+    _ => versions_settled(m.cell),
+  }
+}
+
+// The emitter calls this before it compares, prints or measures a Map. Only
+// `map_put` starts a table, so it also calls this and keeps it in the program.
+fn map_settled[K, V](m: WgMap[K, V]) -> WgMap[K, V] {
+  if m.cell.len() == 0 { return m }
+  WgMap { root: map_tree(m), count: m.count, cell: [WgOrdered] }
+}
+
+// The newest version `cell` becomes the edit `prior` that leads back to it.
+fn map_edited[K, V](m: WgMap[K, V], live: WgVersion[K, V], count: Int, k: K, v: V, had: Bool) -> WgMap[K, V] {
+  let next = std_filled(1, live)
+  let prior: WgVersion[K, V] = WgPrior(k, v, had, next)
+  intrinsic_compute_poke(m.cell, 0, prior)
+  WgMap { root: m.root, count, cell: next }
+}
+
+fn map_put[K, V](m: WgMap[K, V], k: K, v: V) -> WgMap[K, V] {
+  if m.cell.len() == 0 {
+    let root = tree_put(m.root, k, v)
+    let count = size(root)
+    if count != 16 || m.count != 15 || !intrinsic_compute_level(v) || intrinsic_compute_hash(k) < 0 {
+      return WgMap { root, count, cell: m.cell }
+    }
+    let t = table_of(tree_all_keys(root), tree_all_values(root), count, 32)
+    if t.places.len() == 0 { return WgMap { root, count, cell: m.cell } }
+    return WgMap { root: node(k, v, WgEmpty, WgEmpty), count, cell: std_filled(1, WgLive(t)) }
+  }
+  let live = intrinsic_compute_peek(m.cell, 0)
+  if let WgLive(t) = live {
+    let h = intrinsic_compute_hash(k)
+    let at = table_row(t, k, h)
+    if at >= 0 {
+      let out = map_edited(m, live, m.count, k, intrinsic_compute_peek(t.items, at), true)
+      intrinsic_compute_poke(t.items, at, v)
+      return out
+    }
+    let n = m.count
+    let place = intrinsic_compute_sub(-1, at)
+    if place < t.places.len() {
+      let room = if n < t.keys.len() { t } else { table_of(t.keys, t.items, n, 2 * n) }
+      let free = if n < t.keys.len() { place } else if room.places.len() == 0 { -1 } else { -1 - table_row(room, k, h) }
+      if free >= 0 && free < room.places.len() {
+        let out = map_edited(m, if n < t.keys.len() { live } else { WgLive(room) }, n + 1, k, v, false)
+        intrinsic_compute_poke(room.keys, n, k)
+        intrinsic_compute_poke(room.items, n, v)
+        intrinsic_compute_poke(room.places, free, table_word(h, n))
+        return out
+      }
+    }
+  }
+  let old = map_settled(m)
+  map_next(old, tree_put(old.root, k, v))
+}
+
+pub fn map_get[K, V](m: WgMap[K, V], k: K) -> Option[V] {
+  if m.cell.len() == 0 { tree_get(m.root, k) } else { map_find(m, k) }
+}
+fn map_find[K, V](m: WgMap[K, V], k: K) -> Option[V] {
+  if let WgLive(t) = intrinsic_compute_peek(m.cell, 0) {
+    let at = table_row(t, k, intrinsic_compute_hash(k))
+    return if at >= 0 { Some(intrinsic_compute_peek(t.items, at)) } else { None }
+  }
+  tree_get(map_tree(m), k)
+}
+pub fn map_remove[K, V](m: WgMap[K, V], k: K) -> WgMap[K, V] {
+  if m.cell.len() > 0 {
+    if let WgLive(_) = intrinsic_compute_peek(m.cell, 0) { if option_is_none(map_find(m, k)) { return m } }
+  }
+  map_next(m, tree_remove(map_tree(m), k))
+}
+
+pub fn map_items[K, V](m: WgMap[K, V]) -> Array[(K, V)] { tree_all_items(map_tree(m)) }
+pub fn map_for_items[K, V](m: WgMap[K, V]) -> Array[K] { tree_all_keys(map_tree(m)) }
+pub fn map_value_items[K, V](m: WgMap[K, V]) -> Array[V] { tree_all_values(map_tree(m)) }
+pub fn map_map_values[K, V, U](m: WgMap[K, V], f: fn(V) -> U effects { | e }) -> WgOr[WgMap[K, U]] effects { | e } {
+  let root = tree_map_values(map_tree(m), f)
+  if intrinsic_value_nests(root) { WgOk(WgMap { root, count: size(root), cell: [] }) } else { WgFail("SHK-R005 value depth limit exceeded") }
+}
+pub fn map_min_key[K, V](m: WgMap[K, V]) -> Option[K] { extreme_key(map_tree(m), true) }
+pub fn map_max_key[K, V](m: WgMap[K, V]) -> Option[K] { extreme_key(map_tree(m), false) }
+pub fn map_min[K, V](m: WgMap[K, V]) -> Option[(K, V)] { extreme_item(map_tree(m), true) }
+pub fn map_max[K, V](m: WgMap[K, V]) -> Option[(K, V)] { extreme_item(map_tree(m), false) }
+
+pub fn iter_counts[T](it: WgIter[T]) -> WgMap[T, Int] {
+  let mut out: WgMap[T, Int] = map_new()
+  for x in iter_collect(it) { out = map_put(out, x, map_get_or(out, x, 0) + 1) }
+  out
+}
+// The last value of a repeated key wins.
+pub fn map_from[K, V](pairs: Array[(K, V)]) -> WgOr[WgMap[K, V]] {
+  let mut out: WgMap[K, V] = map_new()
+  for (k, v) in pairs {
+    if !intrinsic_value_nests(v) {
+      return nested(v, out)
+    }
+    out = map_put(out, k, v)
+  }
+  WgOk(out)
+}
+
+// The sort is stable and brings equal keys together, so that each group
+// grows in one unshared array and keeps the order of its elements.
+fn group_pairs[K, T](pairs: Array[(K, T)]) -> WgOr[WgMap[K, Array[T]]] {
+  let sorted = merge_sort(pairs, fn(a: (K, T), b: (K, T)) { intrinsic_value_key(a.0, b.0) })
+  let n = sorted.len()
+  let mut out: WgMap[K, Array[T]] = map_new()
+  let mut i = 0
+  while i < n {
+    let key = sorted[i].0
+    let mut group: Array[T] = []
+    while i < n && intrinsic_value_key(sorted[i].0, key) == 0 {
+      group = group.push(sorted[i].1)
+      i += 1
+    }
+    if !intrinsic_value_nests(group) {
+      return nested(group, out)
+    }
+    out = map_put(out, key, group)
+  }
+  WgOk(out)
+}
+
 // ---- Wasm: more Map, Set, Option and Result methods ------------------------
 
 fn tree_between[K, V](t: WgTree[K, V], lo: K, hi: K, last: Bool) -> Array[(K, V)] {
-  let all: WgMap[K, V] = WgMap { root: t }
-  array_retain(map_items(all), fn(p: (K, V)) {
+  array_retain(tree_all_items(t), fn(p: (K, V)) {
     let d = tree_order(p.0, hi)
     tree_order(p.0, lo) >= 0 && (d < 0 || last && d == 0)
   })
@@ -1285,8 +1575,8 @@ fn tree_order[K](a: K, b: K) -> Int { intrinsic_value_key(a, b) }
 fn iter_bounded[T](xs: Array[T], n: Int) -> WgIter[T] {
   WgIter { bound: if xs.len() == 0 { 0 } else { n }, back: 0, ..array_iter(xs) }
 }
-pub fn map_range[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] { iter_bounded(tree_between(m.root, lo, hi, false), map_len(m)) }
-pub fn map_range_inclusive[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] { iter_bounded(tree_between(m.root, lo, hi, true), map_len(m)) }
+pub fn map_range[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] { iter_bounded(tree_between(map_tree(m), lo, hi, false), map_len(m)) }
+pub fn map_range_inclusive[K, V](m: WgMap[K, V], lo: K, hi: K) -> WgIter[(K, V)] { iter_bounded(tree_between(map_tree(m), lo, hi, true), map_len(m)) }
 fn set_between[T](s: WgSet[T], lo: T, hi: T, last: Bool) -> WgIter[T] {
   let mut out: Array[T] = []
   let mut n = 0

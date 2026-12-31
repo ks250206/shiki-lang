@@ -262,7 +262,7 @@ int main(void) {
       arrays(f, some, none, OPTIONS);
     }
   }
-  arrays(f, (Slot){.kind = INLINE, .ptr = "Some", .inner = INTEGER, .word = 1, .u.payload = 7},
+  arrays(f, (Slot){.kind = INLINE, .ptr = "Some", .inner = INTEGER, .word = 1, .u.len = 7},
          (Slot){.kind = TAG, .ptr = "None"}, OPTIONS);
   Header *bytes = allocate_text(f, 3);
   memcpy(bytes->fields, "abc", 3);

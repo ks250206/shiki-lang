@@ -36,6 +36,7 @@ fn mode(rounding: Rounding) -> String {
   }
 }
 
+// Begin BigInt. The WASI targets replace this section by exact_wasi.shiki.
 // Int-sized values are canonical decimal. Larger magnitudes stay packed
 // between operations and are rendered only when their text is requested.
 pub struct BigInt {
@@ -46,22 +47,9 @@ pub fn bigint(text: String) -> Result[BigInt, String] {
   Ok(BigInt { encoded: exchange("parse", [Bytes.from_utf8("bigint-le"), Bytes.from_utf8(text)])? })
 }
 
-// Every Int is a canonical BigInt, Rational and Decimal: no parse, no failure.
+// Every Int is canonical: no parse, no failure.
 pub fn bigint_from_int(n: Int) -> BigInt {
   BigInt { encoded: Bytes.from_utf8(n.to_string()) }
-}
-
-pub fn rational_from_int(n: Int) -> Rational {
-  Rational { canonical: n.to_string() }
-}
-
-pub fn decimal_from_int(n: Int) -> Decimal {
-  Decimal { canonical: n.to_string() }
-}
-
-// numerator / denominator, reduced to lowest terms with a positive denominator.
-pub fn ratio(numerator: Int, denominator: Int) -> Result[Rational, String] {
-  rational(numerator.to_string() + "/" + denominator.to_string())
 }
 
 // Native and JIT lower this leaf to a borrowed binary call. WASI uses
@@ -151,8 +139,24 @@ impl BigInt {
   }
 }
 
+// End BigInt.
+
 pub struct Rational {
   canonical: String,
+}
+
+// Every Int is a canonical Rational and Decimal: no parse, no failure.
+pub fn rational_from_int(n: Int) -> Rational {
+  Rational { canonical: n.to_string() }
+}
+
+pub fn decimal_from_int(n: Int) -> Decimal {
+  Decimal { canonical: n.to_string() }
+}
+
+// numerator / denominator, reduced to lowest terms with a positive denominator.
+pub fn ratio(numerator: Int, denominator: Int) -> Result[Rational, String] {
+  rational(numerator.to_string() + "/" + denominator.to_string())
 }
 
 pub fn rational(text: String) -> Result[Rational, String] {

@@ -394,10 +394,29 @@ pub(super) fn combinator(f: &Function) -> bool {
 // Other functions of the standard library expand like those of a program.
 fn reserved(p: &Program<Function>, f: &Function) -> bool {
     let name = &f.signature.item.name;
+    // Expand only the prelude's small accessors and conversions (issue #1140).
+    // The size limits below still apply. Keep the caller's WgOr failure
+    // handling (including its diagnostic span) intact.
+    let small = combinator(f)
+        || f.prelude_item().is_some_and(|(_, name)| {
+            ["option_", "result_", "int_", "f64_", "char_"]
+                .iter()
+                .any(|kind| name.starts_with(kind))
+                || matches!(
+                    name,
+                    "checked"
+                        | "array_slice"
+                        | "array_get"
+                        | "array_first"
+                        | "array_last"
+                        | "array_is_empty"
+                        | "string_is_empty"
+                )
+        });
     f.blocks.is_empty()
         || f.lifted == Some(LiftedKind::FunctionItem)
         || f.signature.params.iter().any(|p| p.local)
-        || (!combinator(f)
+        || (!small
             && !control(f)
             && (name.starts_with("<prelude>::")
                 || name.starts_with("std::")

@@ -70,7 +70,7 @@ server from running.
 ## Verification
 
 The dedicated `windows-host-net` job runs on Windows Server 2025 outside
-the `platform-native` matrix. Both use `platform_native` scope
+the 60-minute `platform-native` matrix. Both use `platform_native` scope
 and the draft guard. Changes confined to the runtime or host provider
 sources and headers select this gate. `ci-required` checks its result.
 The bootstrap job publishes a Linux Stage 1 executable. `windows-stage1` builds

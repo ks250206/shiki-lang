@@ -1229,8 +1229,8 @@ fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: 
       return prelude_apply(cx, s, at, "exact_unwrap", [wrapped], [r], operand)
     }
     // Only the text facade implements negation in the portable prelude.
-    // Both synchronous and asynchronous WASI use the packed facade.
-    if cx.p.table.fixed && !has_field(cx, types.Ty.TyNamed("std.exact.BigInt", []), "encoded") {
+    // Both synchronous and asynchronous WASI have a facade with numbers.
+    if cx.p.table.fixed && has_field(cx, types.Ty.TyNamed("std.exact.BigInt", []), "canonical") {
       let (s, text) = cfg.emit(s, at, Ty.String, Op.Field(value, 0))
       let (s, v) = prelude_apply(cx, s, at, "exact_neg", [types.Ty.TyString], [text], types.Ty.TyString)?
       return emit(cx, s, at, t, Op.Record([(0, v)]))
@@ -7183,8 +7183,8 @@ fn value_text(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int) -> Ou
 fn text_of(cx: Context, s: State, at: ir.Span, t: types.Ty, value: Int, nested: Bool, how: Style) -> Out {
   if how.canonical {
     // ADR 0440. A BigInt field hashes as the canonical decimal record
-    // even when the target's exact-number facade stores packed bytes.
-    if t == types.Ty.TyNamed("std.exact.BigInt", []) && has_field(cx, t, "encoded") {
+    // even when the target's exact-number facade stores words.
+    if t == types.Ty.TyNamed("std.exact.BigInt", []) && !has_field(cx, t, "canonical") {
       let (s, number) = dispatch(cx, s, t, "format", [value], Ty.String, at)?
       let (s, text) = prelude_apply(cx, s, at, "string_hash_text", [types.Ty.TyString], [number], types.Ty.TyString)?
       let (s, head) = cfg.emit(s, at, Ty.String, Op.Text("rBigInt{canonical="))
@@ -7843,6 +7843,19 @@ fn invoke(cx: Context, s: State, id: Int, n: ast.Name, vs: Array[Int]) -> Out {
   }
   if cx.p.g.modules[cx.file].path == "std.octets" && n.text.starts_with("dense_") {
     return emit(cx, s, at, ty, Op.Intrinsic("dense." + n.text.substring(6, n.text.len()).unwrap(), vs))
+  }
+  // ADR 0479. The words of a BigInt on WASI.
+  if cx.p.table.fixed && cx.p.g.modules[cx.file].path == "std.exact" && n.text.starts_with("limb_") {
+    let leaf = n.text.substring(5, n.text.len()).unwrap()
+    if leaf == "take" {
+      let (s, reply) = emit(cx, s, at, Ty.Octets, Op.Intrinsic("limb.take", vs))?
+      return emit(cx, s, at, ty, Op.Record([(0, reply)]))
+    }
+    if leaf == "high" {
+      let (s, half) = cfg.emit(s, at, Ty.Int, Op.Literal(Literal.Int(32)))
+      return emit(cx, s, at, ty, Op.Intrinsic("compute.ushr", [vs[0], half]))
+    }
+    return emit(cx, s, at, ty, Op.Intrinsic(if leaf == "below" { "compute.below" } else { "limb." + leaf }, vs))
   }
   // ADR 0431. Only the bundled facade can request this native leaf.
   // WASI uses the portable body with the same packed representation.

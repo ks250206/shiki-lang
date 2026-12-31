@@ -439,7 +439,7 @@ pub fn behavior(op: Op) -> Behavior {
       if name.starts_with("component.") || name == "str.upper" || name == "str.lower" {
         return Behavior.Trap
       }
-      if name == "trap.text" || iterator(name).is_some() || scientific(name).is_some() {
+      if name == "trap.text" || name == "compute.poke" || limb(name).is_some() || iterator(name).is_some() || scientific(name).is_some() {
         return Behavior.Effect
       }
       match intrinsic(name) {
@@ -722,8 +722,21 @@ fn compute_intrinsic(op: String) -> Option[(Array[String], String, Bool)] {
     "bits" => Some((["F64"], "Int", false)),
     "from_bits" => Some((["Int"], "F64", false)),
     "isqrt" | "ilog2" | "ilog10" | "clz" => Some((["Int"], "Int", false)),
-    "abs_diff" | "gcd" | "lcm" | "ushr" | "add" | "sub" | "mul" => Some((["Int", "Int"], "Int", false)),
+    "abs_diff" | "gcd" | "lcm" | "ushr" | "add" | "sub" | "mul" | "below" => Some((["Int", "Int"], "Int", false)),
     "eq_ignore_case" => Some((["String", "String"], "Bool", false)),
+    _ => None,
+  }
+}
+
+// ADR 0479. Private to std.exact on WASI, like the rest of `limb_` there. The
+// numbers are addresses in the memory of the provider.
+fn limb(name: String) -> Option[(Array[String], String)] {
+  match name {
+    "limb.room" | "limb.release" => Some((["Int"], "Unit")),
+    "limb.set_byte" | "limb.set_word" => Some((["Int", "Int"], "Unit")),
+    "limb.alloc" | "limb.byte" | "limb.word" => Some((["Int"], "Int")),
+    "limb.exchange" => Some((["Int", "Int"], "Int")),
+    "limb.take" => Some((["Int"], "Octets")),
     _ => None,
   }
 }
@@ -744,6 +757,9 @@ pub fn intrinsic(name: String) -> Option[(Array[String], String, Bool)] {
   }
   if let Some(op) = name.strip_prefix("compute.") {
     return compute_intrinsic(op)
+  }
+  if let Some((params, result)) = limb(name) {
+    return Some((params, result, true))
   }
   // A host capability of `wasm-gc` (compute_std.shiki): packet in, reply out.
   if name.starts_with("host.") {

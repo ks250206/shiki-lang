@@ -290,7 +290,7 @@ static int valid_utf8(const unsigned char *p, size_t n) {
 // as string_substring, including end == length and an empty suffix. Only
 // the probe may keep a short view of a large buffer; upsert_view applies
 // text_part before publishing a new key.
-static Slot substring_key(Frame *f, Slot text, int64_t start, int64_t end) {
+static RT_INLINE Slot substring_key(Frame *f, Slot text, int64_t start, int64_t end) {
   size_t lo, hi, count;
   if (!text_range(text, start, end, &lo, &hi, &count)) return (Slot){.kind = NICHE_OPT};
   Slot v = f ? retain(f, text) : borrow_slot(text);

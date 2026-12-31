@@ -45,7 +45,7 @@ static void host_result(Slot *out, Slot v, U failed) {
     out->kind = failed ? NICHE_ERR : NICHE_OK;
   } else {
     out->kind = INLINE;
-    out->u.payload = v.word;
+    out->u.len = (size_t)v.word;
     out->ptr = "Ok";
   }
   out->word = failed;

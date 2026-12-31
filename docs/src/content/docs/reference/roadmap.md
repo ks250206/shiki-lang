@@ -29,6 +29,8 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 - `--target js` で、`Codec` 制約を持つメソッドを使え、別のモジュールの同名の型を区別し、ジェネリックな `pub fn` を警告付きで除きます。
 - Native で、`mul_add` と、ループの中の `c[i][j] += x` が数十倍以上速くなり、`exp2` も約 3 倍速くなります。
 - Native で、レコードから取り出した配列を更新するときのコピーが減ります。`--explain` は、配列の要素の共有によるコピーも報告します。
+- 文字列をキーとする `Map` の更新が、Native で 4 倍、WASI と WasmGC で 4〜15 倍速くなります（[ADR 0477](https://github.com/ks250206/shiki-lang/blob/main/specification/0477-wasm-map-tree-and-hash-table.md)、[ADR 0480](https://github.com/ks250206/shiki-lang/blob/main/specification/0480-native-packed-map-rows-and-small-prelude-calls.md)）。
+- WASI の `std.exact.BigInt` が、和差と 1 語の積商を provider なしで計算します（[ADR 0479](https://github.com/ks250206/shiki-lang/blob/main/specification/0479-wasi-bigint-guest-words.md)）。
 
 ### 次のマイルストーン: `0.15.0`（[ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md)）
 

@@ -146,7 +146,7 @@ static void deques(Context *ctx) {
   int64_t cmp;
   uint64_t x, y;
   assert(value_compare(&counts, snapshot, q[1], 0, &cmp) && !cmp);
-  assert(hash_key(&counts, snapshot, &x) && hash_key(&counts, q[1], &y) && x == y);
+  assert(hash_key(&counts, &snapshot, &x) && hash_key(&counts, &q[1], &y) && x == y);
   Sink sink = {.counts = &counts};
   const char expected[] = "Deque[0, 1, 2, 3, 4, 5, 6, 7, 8]";
   assert(show(&sink, snapshot) && sink.used == sizeof(expected) - 1);
@@ -335,7 +335,7 @@ static void nan_keys(Frame *f) {
   Slot sum = {.kind = FLOAT64, .word = rt_number(f->counts, 66, raw.word, 0, 0, NULL, 0)};
   assert(sum.word == INT64_C(0x7ff8000000000000));
   uint64_t a, b;
-  assert(hash_key(NULL, raw, &a) && hash_key(NULL, sum, &b) && a == b);
+  assert(hash_key(NULL, &raw, &a) && hash_key(NULL, &sum, &b) && a == b);
   for (int set = 0; set <= 1; ++set) {
     Slot root = {0}, v, value = set ? (Slot){.kind = BOOLEAN, .word = 1} : number(42);
     change(f, &root, raw, value, 0);
@@ -368,7 +368,7 @@ static uint64_t option_key(Frame *f, int some, double value) {
   assert(value_compare(f->counts, immediate, boxed, 1, &cmp) && !cmp);
   assert(value_compare(f->counts, boxed, immediate, 1, &cmp) && !cmp);
   uint64_t a, b;
-  assert(hash_key(f->counts, immediate, &a) && hash_key(f->counts, boxed, &b) && a == b);
+  assert(hash_key(f->counts, &immediate, &a) && hash_key(f->counts, &boxed, &b) && a == b);
   // Deep keys may exhaust the budget just before the payload.
   for (size_t n = 1; n <= 2; ++n) {
     for (int checked = 0; checked <= 1; ++checked) {
@@ -481,7 +481,7 @@ static void map_collisions(Frame *f) {
     static Desc ints = {.storage = int_lanes, .stride = 8};
     owners[i] = (Header){.strong = 1, .depth = SHIKI_VALUE_DEPTH, .desc = &ints};
     keys[i] = (Slot){.kind = ARRAY, .owner = &owners[i], .ptr = words[i], .u.len = 65};
-    assert(hash_key(NULL, keys[i], &hashes[i]) && hashes[i] == hashes[0]);
+    assert(hash_key(NULL, &keys[i], &hashes[i]) && hashes[i] == hashes[0]);
     change(f, &root, keys[i], number(i), 0);
   }
   Slot endpoint;
@@ -645,7 +645,7 @@ static void maps(Frame *f) {
   assert(value_compare(NULL, m, n, 0, &cmp) && !cmp);
   assert(value_compare(NULL, m, n, 1, &cmp) && !cmp);
   uint64_t x, y;
-  assert(hash_key(NULL, m, &x) && hash_key(NULL, n, &y) && x == y);
+  assert(hash_key(NULL, &m, &x) && hash_key(NULL, &n, &y) && x == y);
   // The two logical maps also represent one composite key, even though
   // one has a flat table and the other has a trie.
   a.strong = b.strong = 1;
@@ -1408,7 +1408,7 @@ static void substring_probes(Frame *f) {
     assert(key.owner == src.owner && key.u.len == (i ? 7u : 2u));
     assert(!memcmp(key.ptr, i ? "雪🙂" : "AA", key.u.len));
     assert(buffer(src.owner)->ascii_prefix <= 5);
-    assert(get_probed(f, &root, 0, key, 32, &probe, &got) == 1 && !got.word);
+    assert(get_probed(f, &root, 0, &key, 32, &probe, &got) == 1 && !got.word);
     assert(f->counts->alloc_count == before);
     assert(edit_probed(f, root, 1, key, number(i), 0, &probe, &out) == 1);
     release(f, &root);
@@ -1416,7 +1416,7 @@ static void substring_probes(Frame *f) {
     assert(prepare_order(f->counts, root));
     assert(ordered_field(root, tree_order(root)[i], 0).owner != src.owner);
     before = f->counts->alloc_count;
-    assert(get_probed(f, &root, 0, key, 32, &probe, &got) == 1 && got.word);
+    assert(get_probed(f, &root, 0, &key, 32, &probe, &got) == 1 && got.word);
     assert(edit_probed(f, root, 1, key, number(i+1), 0, &probe, &out) == 1);
     assert(out.owner == root.owner && f->counts->alloc_count == before);
     release(f, &out);
@@ -1425,6 +1425,151 @@ static void substring_probes(Frame *f) {
   }
   release(f, &src);
   release(f, &root);
+}
+
+// `xs.push(x)`. The short path for a String and for an option of a word must
+// leave the array, its depth and every count as the general path does. A run
+// with counters always takes the general one.
+static void push_one(Context *ctx, Frame *f, Site *s, Slot item, int move) {
+  unsigned char *moves = (unsigned char *)(s->ids + s->n);
+  moves[0] = 1;
+  moves[1] = (unsigned char)move;
+  f->slots[1] = item;
+  assert(!shiki_rt_value(ctx, f, s, 18 | 128 | TYPED_VALUE));
+  assert(!move || !f->slots[1].owner);
+  // The next edge drops an operand that did not move.
+  release(f, &f->slots[0]);
+  release(f, &f->slots[1]);
+  f->slots[0] = take(&f->slots[2]);
+}
+static void packed_pushes(Context *ctx, Frame *f) {
+  enum { N = 90, WORDS = 60 };
+  Counts counts = {0}, *saved = f->counts;
+  Slot arrays[2][2] = {{{0}}}, kept[2], old[2];
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s);
+  *s = (Site){.n = 2, .dst = 2, .imm = 1};
+  s->ids[1] = 1;
+  for (int general = 0; general < 2; ++general) {
+    f->counts = general ? &counts : NULL;
+    kept[general] = text(f, "kept by the caller");
+    f->slots[0] = (Slot){.kind = ARRAY};
+    for (int i = 0; i < N; ++i) {
+      char word[16];
+      snprintf(word, sizeof word, "w%d", i);
+      if (i % 5 == 3) push_one(ctx, f, s, retain(f, kept[general]), 0);
+      else if (i % 5 == 4) push_one(ctx, f, s, borrow_slot(kept[general]), 1);
+      else push_one(ctx, f, s, i % 7 ? text(f, word) : (Slot){.kind = TEXT, .ptr = "", .u.len = 0}, 1);
+      // A second owner forbids the update in place.
+      if (i == N / 2) old[general] = retain(f, f->slots[0]);
+    }
+    assert(old[general].u.len == N / 2 + 1 && old[general].owner->strong == 1);
+    arrays[general][0] = take(&f->slots[0]);
+    f->slots[0] = (Slot){.kind = ARRAY};
+    for (int i = 0; i < WORDS; ++i) {
+      Slot some = {.kind = INLINE, .word = 1, .inner = FLOAT64, .ptr = "Some", .u.len = (size_t)i};
+      push_one(ctx, f, s, i % 4 ? some : (Slot){.kind = TAG, .ptr = "None"}, i & 1);
+    }
+    assert(storage(f->slots[0].owner) == OPTIONS);
+    // Another enum may share the name None, but not the layout.
+    push_one(ctx, f, s, (Slot){.kind = INLINE, .word = 2, .inner = INTEGER, .ptr = "Other", .u.len = 7}, 1);
+    assert(storage(f->slots[0].owner) != OPTIONS);
+    arrays[general][1] = take(&f->slots[0]);
+  }
+  assert(kept[0].owner->strong == kept[1].owner->strong);
+  assert(kept[0].owner->strong > N / 5);
+  for (int k = 0; k < 2; ++k) {
+    Slot x = arrays[0][k], y = arrays[1][k];
+    assert(x.u.len == y.u.len && x.u.len == (size_t)(k ? WORDS + 1 : N));
+    assert(x.owner->len == y.owner->len && x.owner->depth == y.owner->depth);
+    for (size_t i = 0; i < x.u.len; ++i) {
+      Slot a = array_item(x, i), b = array_item(y, i);
+      assert(a.kind == b.kind && a.word == b.word && a.inner == b.inner && a.u.len == b.u.len);
+      if (a.kind == TEXT) assert(!memcmp(a.ptr, b.ptr, a.u.len));
+      else assert(!strcmp(a.ptr, b.ptr));
+    }
+  }
+  for (int general = 0; general < 2; ++general) {
+    f->counts = general ? &counts : NULL;
+    release(f, &old[general]);
+    release(f, &arrays[general][0]);
+    release(f, &arrays[general][1]);
+    assert(kept[general].owner->strong == 1);
+    release(f, &kept[general]);
+  }
+  f->counts = saved;
+  free(s);
+}
+
+// ADR 0480. Short keys cut from a long text share blocks. An append to a key
+// and a second table that holds the block must leave the other keys alone, and
+// a removed row must be ready for a new key.
+static void packed_keys(Context *ctx, Frame *f) {
+  enum { N = 400 };
+  char data[8192], want[N][8];
+  for (size_t i = 0; i < sizeof data; ++i) data[i] = (char)('a' + i * i / 7 % 26);
+  Slot src = bytes(f, data, sizeof data), one = number(1);
+  Header *h = allocate_fixed(f, 1);
+  assert(h);
+  h->desc->name = "WgMap";
+  h->len = 1;
+  h->depth = 1;
+  Slot map = {.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 1}, out;
+  h->fields[0] = (Slot){0};
+  size_t blocks = 0;
+  Slot last = {0};
+  for (int i = 0; i < N; ++i) {
+    memcpy(data, "00000", 5);
+    for (int d = 4, v = i; v; v /= 10) data[d--] = (char)('0' + v % 10);
+    memcpy(((char *)src.owner->fields) + 5 * i, data, 5);
+    memcpy(want[i], data, 5);
+    Slot key = {.kind = TEXT, .owner = src.owner, .ptr = (char *)src.owner->fields + 5 * i, .u.len = 5};
+    assert(text_detached(key));
+    assert(edit_collection(f, &map, 1, &key, &one, 6, NULL, &out) == 1);
+    map = out;
+    assert(unique(src.owner));
+    const Flat *a = flat_of((Table *)map.owner->fields[0].owner);
+    Slot stored = flat_read(a->keys, a->used - 1);
+    assert(stored.owner != src.owner && buffer(stored.owner)->capacity <= PACKED_BLOCK);
+    if (!last.owner || last.owner != stored.owner) ++blocks;
+    release(f, &last);
+    last = retain(f, stored);
+  }
+  assert(blocks < N / 40);
+  // `last` ends the open block, but its neighbours forbid an append in place.
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s);
+  *s = (Site){.n = 2, .dst = 2, .imm = 1};
+  s->ids[1] = 1;
+  f->slots[0] = take(&last);
+  f->slots[1] = text(f, "tail");
+  assert(!shiki_rt_value(ctx, f, s, 20));
+  Slot longer = take(&f->slots[2]);
+  assert(longer.u.len == 9 && !memcmp(longer.ptr, "00399tail", 9));
+  Table *t = (Table *)map.owner->fields[0].owner;
+  size_t cap = flat_of(t)->capacity;
+  for (int round = 0; round < 4 * N; ++round) {
+    int i = round * 7 % N;
+    Slot key = {.kind = TEXT, .owner = src.owner, .ptr = (char *)src.owner->fields + 5 * i, .u.len = 5};
+    assert(edit_collection(f, &map, 1, &key, &one, 8, NULL, &out) == 1);
+    map = out;
+    assert(t->count == N - 1);
+    assert(edit_collection(f, &map, 1, &key, &one, 6, NULL, &out) == 1);
+    map = out;
+    assert(t->count == N && flat_of(t)->capacity == cap);
+  }
+  assert(longer.u.len == 9 && !memcmp(longer.ptr, "00399tail", 9));
+  assert(prepare_order(f->counts, map.owner->fields[0]));
+  for (int i = 0; i < N; ++i) {
+    Slot root = map.owner->fields[0], key = ordered_field(root, tree_order(root)[i], 0);
+    assert(key.u.len == 5 && !memcmp(key.ptr, want[i], 5));
+  }
+  release(f, &f->slots[0]);
+  release(f, &f->slots[1]);
+  release(f, &longer);
+  release(f, &map);
+  release(f, &src);
+  free(s);
 }
 
 // ADR 0444: the key and the niche result have different parents. Releasing
@@ -1459,7 +1604,7 @@ static void static_borrows(Context *ctx, Frame *f) {
     }
     Slot root = {0}, got, probe = {0};
     assert(r[3].borrowed && r[3].owner == r[0].owner && r[3].u.len == 3);
-    assert(get_probed(f, &root, 0, r[3], 34, &probe, &got) == 1 && !got.inner);
+    assert(get_probed(f, &root, 0, &r[3], 34, &probe, &got) == 1 && !got.inner);
     release(f, &got);
     assert(start.alloc_count == f->counts->alloc_count && start.retain_count == f->counts->retain_count);
     Slot val = text(f, "value");
@@ -1469,7 +1614,7 @@ static void static_borrows(Context *ctx, Frame *f) {
     same.kind = r[3].kind;
     start = *f->counts;
     assert(get_tree(f, &root, 0, same, 35, &got) == 1 && got.word);
-    assert(get_probed(f, &root, 0, r[3], 34, &probe, &got) == 1 && got.inner);
+    assert(get_probed(f, &root, 0, &r[3], 34, &probe, &got) == 1 && got.inner);
     assert(got.borrowed && got.owner && !memcmp(got.ptr, "value", 5));
     assert(start.alloc_count == f->counts->alloc_count && start.retain_count == f->counts->retain_count);
     Slot published = retain(f, project(got, 0));
@@ -1499,7 +1644,7 @@ static void hash_views(void) {
     Slot a = {.kind = TEXT, .ptr = data + sizeof data - n, .u.len = n};
     Slot b = {.kind = OCTETS, .ptr = copy, .u.len = n};
     uint64_t x, y;
-    assert(hash_key(NULL, a, &x) && hash_key(NULL, b, &y) && x == y);
+    assert(hash_key(NULL, &a, &x) && hash_key(NULL, &b, &y) && x == y);
   }
 }
 
@@ -1617,6 +1762,43 @@ static void byte_concat(Context *ctx, Frame *f) {
   free(s);
 }
 
+// Records and variants as keys of a Map with one owner. The probe of the
+// single-owner path is read again when the general path takes over.
+static void record_keys(Frame *f) {
+  Counts before = *f->counts;
+  enum { N = 40 };
+  Header *h = allocate_fixed(f, 1);
+  assert(h);
+  h->desc->name = "WgMap";
+  h->len = 1;
+  h->depth = 1;
+  h->fields[0] = (Slot){0};
+  Slot map = {.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 1}, out, v;
+  for (int step = 0; step < 4 * N; ++step) {
+    int i = step * 7 % N, remove = step / N % 2;
+    Slot key = {.kind = TAG, .word = 1}, value = number(step);
+    if (i) {
+      Header *k = allocate_fixed(f, 1);
+      assert(k);
+      k->desc->name = "Key";
+      k->len = 1;
+      k->depth = 1;
+      k->fields[0] = number(i);
+      key = (Slot){.kind = i % 2 ? RECORD : VARIANT, .word = i % 2 ? 0 : 2, .owner = k,
+                   .ptr = k->fields, .u.len = 1};
+    }
+    assert(edit_collection(f, &map, 1, &key, &value, remove ? 8 : 6, NULL, &out) == 1);
+    map = out;
+    assert(tree_size(map.owner->fields[0]) == (size_t)(remove ? N - 1 - step % N : step % N + 1));
+    assert(get_tree(f, &map.owner->fields[0], 0, key, 32, &v) == 1);
+    assert(remove ? !v.word : project(v, 0).word == step);
+    release(f, &v);
+    release(f, &key);
+  }
+  release(f, &map);
+  assert(f->counts->alloc_count - before.alloc_count == f->counts->free_count - before.free_count);
+}
+
 // Issue #1122. A key that holds a collection hashes and compares by content,
 // whether the hash meets the collection or stops before it. A flat key runs no
 // comparison with itself, so it reads no order.
@@ -1649,10 +1831,10 @@ static void nested_keys(Frame *f) {
     }
     uint64_t a, b;
     for (int k = 0; k < 2; ++k) assert(!sorted_buckets((Table *)maps[k].owner));
-    assert(hash_key(f->counts, keys[0], &a) && hash_key(f->counts, keys[1], &b) && a == b);
+    assert(hash_key(f->counts, &keys[0], &a) && hash_key(f->counts, &keys[1], &b) && a == b);
     for (int k = 0; k < 2; ++k) assert(sorted_buckets((Table *)maps[k].owner));
     // The hash reads the collection if it gets that far.
-    assert(hash_key(f->counts, keys[2], &b) && (a != b) == !far);
+    assert(hash_key(f->counts, &keys[2], &b) && (a != b) == !far);
     Slot root = {0}, v;
     change(f, &root, keys[0], number(5), 0);
     assert(get_tree(f, &root, 0, keys[1], 32, &v) == 1 && project(v, 0).word == 5);
@@ -1713,10 +1895,17 @@ static void tree_ranges(Frame *f) {
   release(f, &root);
 }
 
+// A function without a frame reports its static trap through the same entry.
+static void frameless_trap(Context *ctx) {
+  Site trap = {.imm = 8};
+  expected_trap = 8;
+  assert(shiki_rt_value(ctx, NULL, &trap, 30) && !expected_trap);
+}
+
 int main(void) {
   hash_views();
   Slot crc = seq_crc32((Slot){.kind = BYTE_ARRAY, .ptr = "123456789", .u.len = 9});
-  assert(crc.kind == INLINE && crc.inner == INTEGER && crc.u.payload == 0xcbf43926);
+  assert(crc.kind == INLINE && crc.inner == INTEGER && crc.u.len == 0xcbf43926);
   crc = seq_crc32((Slot){.kind = ARRAY, .u.len = 16777217});
   assert(crc.kind == NICHE_ERR && !strcmp(crc.ptr, "byte limit exceeded"));
   // Direct Core formatting can exceed the public to_fixed limit of 18.
@@ -1731,6 +1920,7 @@ int main(void) {
   Context ctx = {0};
   Counts counts = {0};
   Site params = {.imm = 4};
+  frameless_trap(&ctx);
   Frame *root = shiki_rt_frame(&ctx, NULL, NULL, &counts, &params);
   byte_concat(&ctx, root);
   deques(&ctx);
@@ -1738,6 +1928,8 @@ int main(void) {
   maps(root);
   bounded_probes(root);
   substring_probes(root);
+  packed_keys(&ctx, root);
+  packed_pushes(&ctx, root);
   static_borrows(&ctx, root);
   map_ends(root);
   flat_cycles(root);
@@ -1753,6 +1945,7 @@ int main(void) {
   persistent_maps(root);
   map_collisions(root);
   map_views(root);
+  record_keys(root);
   nested_keys(root);
   tree_ranges(root);
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
