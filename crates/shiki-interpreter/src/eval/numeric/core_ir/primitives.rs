@@ -318,6 +318,10 @@ pub(super) fn run(
         F64Floor | F64Ceil | F64Round | F64Trunc | F64Min | F64Max | F64Pow | F64Powi
         | F64Atan2 | F64Hypot | F64Tan | F64Asin | F64Acos | F64Atan | F64Log10 | F64Log2
         | F64Sinh | F64Cosh | F64Cbrt => crate::basics::number(a, x(), member, &args[1..], span)?,
+        F64MulAdd => {
+            let factor = |k: usize| args[k].float().ok_or_else(bad);
+            float(crate::fmath::fma(x(), factor(1)?, factor(2)?))
+        }
         F64IsFinite => boolean(x().is_finite()),
         F64IsNan => boolean(x().is_nan()),
         F64IsInfinite => boolean(x().is_infinite()),

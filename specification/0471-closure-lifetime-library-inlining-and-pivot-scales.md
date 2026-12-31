@@ -55,4 +55,4 @@ x86_64 Linux の native リリースビルドでの変化は次のとおり。
 - しきい値は従来の値を超えない。従来受け付けた行列は、すべて同じ数値の結果になる。
 - 行や列が従属する行列は、単位が混在していても特異と判定する。`det` は従来どおり 0 を返す。
 
-`Tensor` の `solve` と `lu` は [ADR 0023](0023-linear-systems.md) の規則のままとする。
+`Tensor` の `solve` と `lu` は [ADR 0023](0023-linear-systems.md) の規則に従う。どちらも [ADR 0477](0477-native-fma-row-updates-and-scale-free-rank.md) で列の尺度に依存しない判定に改めた。

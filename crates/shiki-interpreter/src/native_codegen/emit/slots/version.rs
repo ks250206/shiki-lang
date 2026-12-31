@@ -245,8 +245,13 @@ pub(super) fn analyze(
             continue;
         }
         *budget -= cost;
+        let accesses = chain
+            .iter()
+            .flat_map(|&b| &f.blocks[b].instructions)
+            .filter(|i| matches!(i.op, Op::Index(..) | Op::Update { .. }))
+            .count();
         let axpy = if vectorize
-            && arrays.guarded.len() == 4
+            && arrays.guarded.len() == accesses
             && arrays.lanes.values().all(|lane| matches!(lane, Lane::F64))
         {
             simd::axpy(f, &chain)

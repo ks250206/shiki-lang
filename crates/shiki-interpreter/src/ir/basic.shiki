@@ -1750,7 +1750,8 @@ pub fn f64_mul_add(x: F64, y: F64, z: F64) -> F64 {
   let rest = main - product + cross + xl * yl
   let (hi, lo) = exact_sum(product, zs)
   if hi == 0.0 {
-    return product + zs + scaled(rest, scale)
+    // A rest that underflows keeps its sign. Adding it to +0.0 loses it.
+    return if rest == 0.0 { hi } else { scaled(rest, scale) }
   }
   let (sum, error) = exact_sum(lo, rest)
   let odd = if error != 0.0 && intrinsic_f64_bits(sum) & 1 == 0 { nudged(sum, error) } else { sum }

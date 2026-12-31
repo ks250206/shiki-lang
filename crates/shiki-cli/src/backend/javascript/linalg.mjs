@@ -101,15 +101,25 @@ function linalgDeterminant(values, n) {
   }
   return linalgValue(product);
 }
-// Partial row pivoting, P A = L U, with L stored below U.
-function linalgLu(a, n, scale, tol) {
+// Partial row pivoting, P A = L U, with L stored below U. Compare each
+// pivot with the largest entry of its original column (ADR 0477). A column
+// that would underflow at the common scale gets its own.
+function linalgLu(values, n, scale, tol) {
+  const a = values.slice(), scales = [], limits = [];
+  for (let j = 0; j < n; j++) {
+    let peak = 0;
+    for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(a[i * n + j]));
+    scales[j] = peak !== 0 && peak / scale < 2 ** -512 ? peak : scale;
+    limits[j] = tol * (peak / scales[j]);
+    for (let i = 0; i < n; i++) a[i * n + j] /= scales[j];
+  }
   const order = Array.from({ length: n }, (_, i) => i);
   for (let k = 0; k < n; k++) {
     let pivot = k;
     for (let i = k + 1; i < n; i++) if (Math.abs(a[i * n + k]) > Math.abs(a[pivot * n + k])) pivot = i;
     const size = Math.abs(a[pivot * n + k]);
     if (!Number.isFinite(size)) return LINALG_NONFINITE;
-    if (size <= tol) return "rank-deficient matrix";
+    if (size <= limits[k]) return "rank-deficient matrix";
     if (pivot !== k) {
       for (let j = 0; j < n; j++) [a[k * n + j], a[pivot * n + j]] = [a[pivot * n + j], a[k * n + j]];
       [order[pivot], order[k]] = [order[k], order[pivot]];
@@ -124,7 +134,7 @@ function linalgLu(a, n, scale, tol) {
     p[i * n + order[i]] = 1;
     for (let j = 0; j < n; j++) {
       if (j < i) { l[i * n + j] = a[i * n + j]; a[i * n + j] = 0; }
-      else a[i * n + j] *= scale;
+      else a[i * n + j] *= scales[j];
     }
   }
   return [p, l, a];
@@ -257,7 +267,7 @@ function tensorFactor(v, op, span) {
   const epsilon = { F16: 2 ** -10, BF16: 2 ** -7, F32: 2 ** -23, F64: Number.EPSILON }[dtype];
   const tol = epsilon * n;
   let result;
-  if (op === "lu") result = linalgLu(a, n, scale, tol);
+  if (op === "lu") result = linalgLu(data, n, scale, tol);
   else if (op === "svd") result = linalgSvd(a, m, n, scale);
   else {
     for (let i = 0; i < n; i++) {

@@ -6,6 +6,7 @@ mod frame;
 #[path = "backend/javascript/output.rs"]
 pub mod js_output;
 pub mod native;
+pub(crate) mod pins;
 pub mod route;
 mod test_process;
 pub(crate) mod test_runner;
@@ -240,6 +241,15 @@ pub fn finish_stage2() -> bool {
     STAGE2_STALE_WASM.with(|slot| *slot.borrow_mut() = None);
     STAGE2_NO_HANDOFF.set(false);
     HOST_REQUIRED.replace(false)
+}
+
+/// Whether the current command is a build with `--explain`.
+fn explains() -> bool {
+    let args = STAGE2_ARGS
+        .with_borrow(Clone::clone)
+        .unwrap_or_else(|| std::env::args().skip(1).collect());
+    let mut own = args.iter().take_while(|s| *s != "--");
+    own.any(|s| s == "--explain")
 }
 
 fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -2444,7 +2454,7 @@ fn execute_core(request: &str, json: bool, jit: bool) -> io::Result<Vec<String>>
     }
     fold_float_text(&mut input.core);
     let config = shiki_interpreter::ir::opt::OptConfig::from_env().map_err(io::Error::other)?;
-    let verified = match crate::ir::opt::verify_native(&mut input.core, &config) {
+    let verified = match crate::ir::opt::verify_jit(&mut input.core, &config) {
         Ok(verified) => verified,
         Err(errors) => {
             return Ok(failed(&crate::ir::internal(&errors), &input.sources, json));

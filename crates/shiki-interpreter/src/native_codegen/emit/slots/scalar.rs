@@ -246,6 +246,7 @@ pub(super) fn inline_intrinsic(op: Intrinsic) -> bool {
             | F64Sub
             | F64Mul
             | F64Div
+            | F64MulAdd
     )
 }
 
@@ -645,6 +646,33 @@ impl<M: Module> Slots<'_, '_, M> {
         b.ins().uextend(I64, bit)
     }
 
+    /// One rounding, as in `fmath::fma`. Cranelift calls `fma` of the C
+    /// library where the target has no such instruction.
+    fn fused(&mut self, x: Value, y: Value, z: Value) -> Value {
+        let b = &mut self.body.b;
+        let value = b.ins().fma(x, y, z);
+        let nan = b.ins().fcmp(FloatCC::Unordered, value, value);
+        let cold = b.create_block();
+        b.set_cold_block(cold);
+        let done = b.create_block();
+        let result = b.append_block_param(done, F64);
+        b.ins().brif(nan, cold, &[], done, &[value.into()]);
+        b.switch_to_block(cold);
+        // With finite factors only the addend can be a NaN, and it passes
+        // through with its payload. Every other NaN is arithmetic.
+        let infinity = b.ins().f64const(Ieee64::with_bits(f64::INFINITY.to_bits()));
+        let finite = [x, y].map(|v| {
+            let magnitude = b.ins().fabs(v);
+            b.ins().fcmp(FloatCC::LessThan, magnitude, infinity)
+        });
+        let finite = b.ins().band(finite[0], finite[1]);
+        let canonical = b.ins().f64const(Ieee64::with_bits(f64::NAN.to_bits()));
+        let payload = b.ins().select(finite, z, canonical);
+        b.ins().jump(done, &[payload.into()]);
+        b.switch_to_block(done);
+        result
+    }
+
     fn intrinsic(&mut self, op: Intrinsic, args: &[ValueId]) -> Option<Value> {
         use Intrinsic::*;
         if !inline_intrinsic(op) {
@@ -653,6 +681,11 @@ impl<M: Module> Slots<'_, '_, M> {
         let (&first, rest) = args.split_first()?;
         if !self.regs.contains_key(&first) {
             return None;
+        }
+        if op == F64MulAdd {
+            let &[x, y, z] = args else { return None };
+            let (x, y, z) = (self.raw(x), self.raw(y), self.read(z));
+            return Some(self.fused(x, y, z));
         }
         // Classification ignores the sign and payload of arithmetic NaNs.
         let x = if arithmetic(op) || matches!(op, F64IsFinite | F64IsInfinite) {

@@ -279,6 +279,9 @@ fn emit_input_at(
         location(d.span);
         (INVALID, d.message)
     })?;
+    if host.is_none() {
+        compiler_host::pins::record(&verified, &input.sources);
+    }
     let mut clif = dir.join("emit-clif").is_file().then(String::new);
     let bytes = native_codegen::bridge_object(
         &verified,

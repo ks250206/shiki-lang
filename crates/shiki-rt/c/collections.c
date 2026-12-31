@@ -1534,7 +1534,9 @@ static void pin_row(Frame *f, const Desc *d, const void *p) {
 }
 // A row returned by Index may outlive, or be written back into, its source.
 // Copy the payload only, excluding stride padding and cached dynamic depth.
-static int detach_row(Frame *f, Slot *out, Slot row) {
+// `vacant` moves the references out and leaves NULL owners, which dropping
+// the row skips, for the update that writes the row back (#1123).
+static int detach_row(Frame *f, Slot *out, Slot row, int vacant) {
   const Desc *d = row.owner->desc;
   if (enum_rows(d)) {
     const char *entry = enum_case(d->name, (size_t)row.word);
@@ -1557,7 +1559,11 @@ static int detach_row(Frame *f, Slot *out, Slot row) {
   if (!h) return 0;
   h->len = d->arity;
   rt_copy(f->counts, h->fields, row.ptr, stride);
-  pin_row(f, d, row.ptr);
+  if (vacant) {
+    Header *none = NULL;
+    for (size_t j = 0; j < d->arity; ++j)
+      if (d->refs & (1u << j)) memcpy((char *)row.ptr + 8 * j, &none, sizeof none);
+  } else pin_row(f, d, row.ptr);
   *out = (Slot){.kind = row.kind, .ptr = h->fields, .owner = h, .u.len = h->len};
   return 1;
 }
@@ -2179,12 +2185,14 @@ U shiki_rt_value(Context *ctx, Frame *f, const Site *s, U op) {
       const Desc *d = array->owner->desc;
       const char *p = (const char *)array->ptr + at * d->stride;
       Slot child = unpack_item(d, array->owner, p);
+      // Nobody else can see a hole, and the update writes to this buffer.
+      int whole = sole(array) && array->ptr == array->owner->fields &&
+                  array->u.len == array->owner->len;
       if (loan) {
         *out = borrow_slot(child);
       } else if (d->storage == ROWS) {
-        if (!detach_row(f, out, child)) goto oom;
-      } else if (taken && d->storage == STRINGS && child.owner && sole(array) &&
-          array->ptr == array->owner->fields && array->u.len == array->owner->len) {
+        if (!detach_row(f, out, child, taken && whole)) goto oom;
+      } else if (taken && d->storage == STRINGS && child.owner && whole) {
         // The consuming update fills this hole. A trap drops an empty view.
         ((View *)array->ptr)[at] = (View){0};
         *out = child;

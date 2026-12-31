@@ -262,6 +262,7 @@ fn draft(b: &core::BasicBlock) -> Result<Draft, Unsupported> {
                         | "f64.cosh"
                         | "f64.tanh"
                         | "f64.cbrt"
+                        | "f64.mul_add"
                         | "f64.pow"
                         | "f64.is_finite"
                         | "f64.parse"

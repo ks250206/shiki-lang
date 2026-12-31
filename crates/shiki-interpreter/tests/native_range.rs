@@ -240,7 +240,7 @@ fn main() { assert f([4, 5, 6], INDEX) >= 0 }
 ";
     let run = passes(&step.replace("INDEX", "1"));
     assert_eq!(run.checks, (0, 2));
-    // The second read is the first one, not another access.
+    // The second read is the first one (ADR 0477), so no check of it is left.
     assert_eq!(run.elided, (0, 2));
     for i in ["3", "-1", "Int.MAX", "Int.MIN"] {
         traps(&step.replace("INDEX", i), "SHK-R007", "i");

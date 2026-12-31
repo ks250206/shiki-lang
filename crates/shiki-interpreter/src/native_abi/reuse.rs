@@ -44,6 +44,8 @@ pub(super) struct Shapes<'a> {
 
 /// Compiler-private representations, never an ordinary record or variant.
 fn private(name: &str) -> bool {
+    // The package frontend qualifies types in the root module as `@::T`.
+    let name = name.strip_prefix("@::").unwrap_or(name);
     let prelude = name
         .strip_prefix("<prelude>::")
         .or_else(|| name.strip_prefix("std::wasmgc_prelude::"));

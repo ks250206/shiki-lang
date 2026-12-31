@@ -1,0 +1,39 @@
+// The unit of an unknown scales a column of the matrix. It decides neither the
+// numerical rank nor whether the answer is representable (ADR 0023).
+fn show(name: String, r: Result[Array[F64], String]) effects { Console } {
+  match r {
+    Ok(xs) => println(name + " " + xs.iter().map(fn(x: F64) { x.to_string() + "/" + x.to_bits().to_string() }).collect().join(" ")),
+    Err(e) => println(name + " Err " + e),
+  }
+}
+fn two(name: String, a: Array[F64], b: Array[F64]) effects { Console } {
+  let m = Tensor[F64, 2, 2](a)
+  show(name + " solve", match m.solve(Tensor[F64, 2](b)) { Ok(x) => Ok(x.data()), Err(e) => Err(e) })
+  show(name + " inverse", match m.inverse() { Ok(x) => Ok(x.data()), Err(e) => Err(e) })
+  match m.lu() { Ok((p, l, u)) => { show(name + " P", Ok(p.data()));
+    show(name + " L", Ok(l.data()));
+    show(name + " U", Ok(u.data()))
+  }, Err(e) => println(name + " lu Err " + e)
+  }
+}
+fn main() effects { Console } {
+  two("mixed", [1.0e10, 0.0, 0.0, 1.0e-10], [1.0e10, 1.0e-10])
+  two("extreme", [1.0e308, 0.0, 0.0, 1.0e-308], [1.0e308, 1.0e-308])
+  two("subnormal", [1.0e308, 0.0, 0.0, 1.0e-310], [1.0e308, 1.0e-310])
+  two("both tiny", [1.0e-310, 1.0e-310, 1.0e-310, -1.0e-310], [2.0e-310, 0.0])
+  two("both huge", [1.0e308, 1.0e308, 1.0e308, -1.0e308], [1.7e308, 1.7e308])
+  two("units", [1.0e200, 2.0e-200, 3.0e200, 4.0e-200], [5.0e200, 6.0e200])
+  two("deficient units", [1.0e200, 2.0e-200, 2.0e200, 4.0e-200], [5.0, 6.0])
+  two("deficient tiny", [1.0, 3.0e-310, 2.0, 6.0e-310], [5.0, 6.0])
+  two("zero column", [1.0, 0.0, 2.0, 0.0], [5.0, 6.0])
+  two("zero", [0.0, 0.0, 0.0, 0.0], [5.0, 6.0])
+  two("rows", [1.0e10, 1.0e10, 1.0e-10, 2.0e-10], [2.0e10, 3.0e-10])
+  let a3 = Tensor[F64, 3, 3]([1.0e20, 1.0e20, 0.0, 0.0, 1.0e10, 1.0, 1.0e20, 1.0e20, 0.0])
+  show("deficient order", match a3.solve(Tensor[F64, 3]([1.0, 2.0, 3.0])) { Ok(x) => Ok(x.data()), Err(e) => Err(e) })
+  let t = Tensor[F64, 3, 2]([1.0e12, 1.0e-12, 2.0e12, 1.0e-12, 3.0e12, 1.0e-12])
+  show("fit", match t.least_squares(Tensor[F64, 3]([3.0, 5.0, 7.0])) { Ok(x) => Ok(x.data()), Err(e) => Err(e) })
+  let w = Tensor[F64, 2, 2]([1.0, 0.5, -0.5, 1.0])
+  show("two sides", match w.solve(Tensor[F64, 2, 2]([1.0e308, 1.0e-310, -1.0e308, 3.0e-310])) { Ok(x) => Ok(x.data()), Err(e) => Err(e) })
+  let f = Tensor[F32, 2, 2]([1.0e10, 0.0, 0.0, 1.0e-10])
+  show("F32", match f.solve(Tensor[F32, 2]([1.0e10, 1.0e-10])) { Ok(x) => Ok(x.data()), Err(e) => Err(e) })
+}

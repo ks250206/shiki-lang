@@ -4,7 +4,7 @@ mod plan;
 mod reuse;
 mod simulate;
 mod verify;
-pub use moves::plan_moves;
+pub use moves::{Pin, pins, plan_moves};
 pub use plan::*;
 pub use reuse::{Token, plan_reuse};
 pub use simulate::*;

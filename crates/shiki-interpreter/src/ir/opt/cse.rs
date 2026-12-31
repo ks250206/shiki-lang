@@ -5,12 +5,13 @@
 //! owner of the child until its block ends, so the write below them would copy
 //! a buffer that only the program's own temporaries share.
 //!
-//! Only reads with a heap result merge. The source outlives the second read in
-//! any case, so the first result does not keep a child alive any longer. A
-//! repeated `Index` cannot fail where the first one succeeded.
+//! Reads with a heap result merge, and so do repeated reads of a scalar element
+//! in one block. The source outlives the second read in any case, so the first
+//! result does not keep a child alive any longer. A repeated `Index` cannot
+//! fail where the first one succeeded.
 //!
-//! Scalars merge wherever the first operation has completed on every path to
-//! the second (#1148). The second check could never fire, so the first trap,
+//! Scalars also merge wherever the first operation has completed on every path
+//! to the second (#1148). The second check could never fire, so the first trap,
 //! its span and its handler stay the same.
 use super::*;
 use crate::ir::{
@@ -75,7 +76,7 @@ pub(crate) fn pure(op: &Op) -> Option<Pure> {
     })
 }
 
-fn heap(ty: &IrTy) -> bool {
+pub(super) fn heap(ty: &IrTy) -> bool {
     !matches!(
         ty,
         IrTy::Unit | IrTy::Bool | IrTy::Int | IrTy::Char | IrTy::F64 | IrTy::F32
@@ -208,11 +209,9 @@ pub(super) fn forward_matching(f: &mut Function, eligible: impl Fn(&IrTy) -> boo
 type Table = HashMap<(Pure, Vec<ValueId>), ValueId>;
 
 fn merge(f: &mut Function) {
-    let reads = f
-        .blocks
-        .iter()
-        .flat_map(|b| &b.instructions)
-        .filter(|i| matches!(i.op, Op::Field(..) | Op::Index(..)) && heap(&i.result.ty));
+    let reads = f.blocks.iter().flat_map(|b| &b.instructions).filter(|i| {
+        matches!(i.op, Op::Index(..)) || matches!(i.op, Op::Field(..)) && heap(&i.result.ty)
+    });
     if reads.take(2).count() < 2 {
         return;
     }
@@ -293,7 +292,10 @@ fn merge(f: &mut Function) {
                 };
                 same.insert(i.result.id, v);
                 // Other operations stay. They only show that indices are equal.
-                if matches!(i.op, Op::Field(..) | Op::Index(..)) && heap(&i.result.ty) {
+                // `xs[i] += v` checks its target by reading it, so a scalar
+                // element repeats as well, but only within one block.
+                let element = matches!(i.op, Op::Index(..)) && table.contains_key(&key);
+                if element || matches!(i.op, Op::Field(..) | Op::Index(..)) && heap(&i.result.ty) {
                     gone.insert(i.result.id);
                 }
             }

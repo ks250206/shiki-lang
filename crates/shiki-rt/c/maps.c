@@ -1170,7 +1170,7 @@ static int find_hashed(Counts *counts, const Slot *root, uint64_t hash, const Sl
   return 0;
 }
 
-static int detach_row(Frame *f, Slot *out, Slot row); // collections.c
+static int detach_row(Frame *f, Slot *out, Slot row, int vacant); // collections.c
 
 // A hit keeps the original stored key. On a miss, detach before editing
 // either table representation so allocation failure leaves the source intact.
@@ -1189,7 +1189,7 @@ static int upsert_view(Frame *f, Slot root, int consume, uint64_t hash,
   if (probe->inner) return edit_hashed(f, root, consume, hash, view, value, 0, probe, out);
   Slot owned;
   if (view.kind == RECORD || view.kind == VARIANT) {
-    if (!detach_row(f, &owned, view)) return 0;
+    if (!detach_row(f, &owned, view, 0)) return 0;
   } else if (view.owner) {
     if (!text_part(f, view, 0, view.u.len, &owned)) return 0;
   } else if (!copy_text_part(f, view, &owned)) return 0;

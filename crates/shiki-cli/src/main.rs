@@ -4468,7 +4468,7 @@ fn execute(
     let (specialized, core_sources) = if let Some(package) = &mut numeric {
         let config = shiki_interpreter::ir::opt::OptConfig::from_env()
             .map_err(|e| Diagnostic::new("SHK-B001", Span::default(), e.to_string()))?;
-        let verified = shiki_interpreter::ir::opt::verify_native(&mut package.core, &config)
+        let verified = shiki_interpreter::ir::opt::verify_jit(&mut package.core, &config)
             .map_err(|errors| shiki_interpreter::ir::internal(&errors))?;
         (Some(verified), package.sources.as_slice())
     } else {

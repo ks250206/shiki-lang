@@ -99,45 +99,50 @@ fn norm(a: Array[F64], start: Int, end: Int) -> F64 {
 
 fn sign(x: F64) -> F64 { if x < 0.0 || 1.0 / x < 0.0 { -1.0 } else { 1.0 } }
 
-// Pivoted Householder QR. Keep columns contiguous, including every RHS,
-// and store the permutation separately. Never form the normal equations.
-fn solve(a: Array[F64], b: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
-  let largest = magnitude(a)?
-  let _ = magnitude(b)?
-  if largest == 0.0 {
-    return Err("rank-deficient linear system")
+// An exact factor that moves a column away from the exponent limits.
+fn guard(a: Array[F64], start: Int, end: Int, high: F64) -> F64 {
+  let mut peak = 0.0
+  for i in start..<end {
+    if a[i].abs() > peak { peak = a[i].abs() }
   }
+  if peak < 2.0.powi(-768) { 2.0.powi(512) } else if peak > 2.0.powi(768) { high } else { 1.0 }
+}
+
+// Pivoted Householder QR. Keep columns contiguous and store the permutation
+// separately. Never form the normal equations. Pivot on the independent
+// fraction of each column, which does not depend on its unit (ADR 0477).
+fn solve(a: Array[F64], b: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
+  let _ = magnitude(a)?
+  let _ = magnitude(b)?
   let width = b.len() / m
   let mut r = transpose(a, m, n)
-  let mut rhs = transpose(b, m, width)
-  if largest < 2.0.powi(-768) || largest > 2.0.powi(768) {
-    let scale = if largest < 1.0 { 2.0.powi(256) } else { 2.0.powi(-256) }
-    for i in 0..<r.len() { r[i] = r[i] * scale }
-    for i in 0..<rhs.len() {
-      rhs[i] = rhs[i] * scale
-      if !rhs[i].is_finite() {
-        return Err("non-finite linear system or solution")
-      }
-    }
+  let rhs = transpose(b, m, width)
+  let mut scales: Array[F64] = []
+  let mut full: Array[F64] = []
+  for j in 0..<n {
+    let scale = guard(r, j * m, (j + 1) * m, 2.0.powi(-512))
+    for i in (j * m)..<((j + 1) * m) { r[i] = r[i] * scale }
+    scales = scales.push(scale)
+    full = full.push(norm(r, j * m, (j + 1) * m))
   }
   let mut order = indices(n)
-  let mut leading = 0.0
+  let mut coefficients = zeros(n)
   for k in 0..<n {
     let mut best = k
     let mut size = 0.0
+    let mut share = 0.0
     for j in k..<n {
       let start = order[j] * m
       let length = norm(r, start + k, start + m)
-      if !length.is_finite() {
-        return Err("non-finite linear system or solution")
-      }
-      if length > size {
+      // A zero column gives NaN, which is never larger.
+      let part = length / full[order[j]]
+      if part > share {
         best = j
         size = length
+        share = part
       }
     }
-    if k == 0 { leading = size }
-    if size == 0.0 || size / leading <= epsilon(dtype) * m.to_f64() {
+    if share <= epsilon(dtype) * m.to_f64() {
       return Err("rank-deficient linear system")
     }
     let pivot = order[best]
@@ -146,37 +151,61 @@ fn solve(a: Array[F64], b: Array[F64], dtype: String, m: Int, n: Int) -> Result[
     let base = pivot * m
     let s = sign(r[base + k])
     let c = r[base + k].abs() / size
+    coefficients[k] = c
     r[base + k] = -s * size
     for i in (k + 1)..<m { r[base + i] = r[base + i] / size * s / (1.0 + c) }
     // The split update avoids an overflow in first - next.
-    for j in (k + 1)..<(n + width) {
-      let col = if j < n { order[j] * m } else { (j - n) * m }
-      let first = if j < n { r[col + k] } else { rhs[col + k] }
+    for j in (k + 1)..<n {
+      let col = order[j] * m
+      let first = r[col + k]
       let mut dot = -0.0
-      for i in (k + 1)..<m {
-        let y = if j < n { r[col + i] } else { rhs[col + i] }
-        dot = dot + r[base + i] * y
-      }
+      for i in (k + 1)..<m { dot = dot + r[base + i] * r[col + i] }
       let next = -c * first - (1.0 + c) * dot
       for i in (k + 1)..<m {
         let v = r[base + i]
-        if j < n { r[col + i] = (r[col + i] - v * first) + v * next }
-        else { rhs[col + i] = (rhs[col + i] - v * first) + v * next }
+        r[col + i] = (r[col + i] - v * first) + v * next
       }
-      if j < n { r[col + k] = next } else { rhs[col + k] = next }
+      r[col + k] = next
     }
   }
   let mut out = zeros(n * width)
+  let mut y = zeros(m)
   for j in 0..<width {
-    for k in 0..<n {
-      let i = n - 1 - k
-      let mut y = rhs[j * m + i]
-      for t in (i + 1)..<n { y = y - r[order[t] * m + i] * out[order[t] * width + j] }
-      let x = y / r[order[i] * m + i]
-      if !finite(dtype, x) {
-        return Err("non-finite linear system or solution")
+    // Scale down only after an overflow. It can erase a tiny entry.
+    let mut shift = guard(rhs, j * m, (j + 1) * m, 1.0)
+    let mut done = false
+    while !done {
+      for i in 0..<m { y[i] = rhs[j * m + i] * shift }
+      for k in 0..<n {
+        let base = order[k] * m
+        let c = coefficients[k]
+        let first = y[k]
+        let mut dot = -0.0
+        for i in (k + 1)..<m { dot = dot + r[base + i] * y[i] }
+        let next = -c * first - (1.0 + c) * dot
+        for i in (k + 1)..<m {
+          let v = r[base + i]
+          y[i] = (y[i] - v * first) + v * next
+        }
+        y[k] = next
       }
-      out[order[i] * width + j] = x
+      done = true
+      for k in 0..<n {
+        let i = n - 1 - k
+        let mut z = y[i]
+        for t in (i + 1)..<n { z = z - r[order[t] * m + i] * y[t] }
+        z = z / r[order[i] * m + i]
+        y[i] = z
+        let x = z * (scales[order[i]] / shift)
+        if !finite(dtype, x) { done = false }
+        out[order[i] * width + j] = x
+      }
+      if !done {
+        if shift != 1.0 {
+          return Err("non-finite linear system or solution")
+        }
+        shift = 2.0.powi(-128)
+      }
     }
   }
   Ok([out])
@@ -298,9 +327,23 @@ fn normalized(values: Array[F64], n: Int, symmetric: Bool, tol: F64) -> Result[(
 }
 
 fn lu(values: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F64]], String] {
-  let tol = epsilon(dtype) * n.to_f64()
-  let (data, scale) = normalized(values, n, false, tol)?
-  let mut a = data
+  let largest = magnitude(values)?
+  let scale = if largest == 0.0 { 1.0 } else { largest }
+  let mut a = values
+  let mut scales: Array[F64] = []
+  let mut limits: Array[F64] = []
+  // Compare each pivot with the largest entry of its original column. A
+  // column that would underflow at the common scale gets its own (ADR 0477).
+  for j in 0..<n {
+    let mut peak = 0.0
+    for i in 0..<n {
+      if a[i * n + j].abs() > peak { peak = a[i * n + j].abs() }
+    }
+    let own = if peak != 0.0 && peak / scale < 2.0.powi(-512) { peak } else { scale }
+    for i in 0..<n { a[i * n + j] = a[i * n + j] / own }
+    scales = scales.push(own)
+    limits = limits.push(epsilon(dtype) * n.to_f64() * (peak / own))
+  }
   let mut order = indices(n)
   for k in 0..<n {
     let mut pivot = k
@@ -311,7 +354,7 @@ fn lu(values: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F
     if !size.is_finite() {
       return Err("non-finite linear system or solution")
     }
-    if size <= tol {
+    if size <= limits[k] {
       return Err("rank-deficient matrix")
     }
     if pivot != k {
@@ -337,7 +380,7 @@ fn lu(values: Array[F64], dtype: String, m: Int, n: Int) -> Result[Array[Array[F
       if j < i {
         l[i * n + j] = a[i * n + j]
         a[i * n + j] = 0.0
-      } else { a[i * n + j] = a[i * n + j] * scale }
+      } else { a[i * n + j] = a[i * n + j] * scales[j] }
     }
   }
   checked(dtype, [p, l, a])

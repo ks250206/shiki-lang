@@ -123,7 +123,7 @@ pub fn compile(
         unsupported.then(|| refused(&d.message, span)).flatten()
     })?;
     let config = opt::OptConfig::from_env().map_err(|_| None)?;
-    let verified = opt::verify_native(&mut package.core, &config).map_err(|_| None)?;
+    let verified = opt::verify_jit(&mut package.core, &config).map_err(|_| None)?;
     let places = Places::new(&package.sources, &sources, written, &keys[1]);
     let spans: Option<HashSet<_>> = tests.iter().map(|(span, _)| places.core(*span)).collect();
     let jit = jit::compile_verified_tests(&verified, &spans.ok_or(None)?).map_err(|e| match e {

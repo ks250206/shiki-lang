@@ -934,6 +934,10 @@ static double fmPow(double x, double y) {
     const double v = t * IVLN2_L - w * IVLN2;
     t1 = fmWithLo(u + v, 0);
     t2 = v - (t1 - u);
+  } else if (ix == 0x40000000 && lx == 0) {
+    // The steps below find exactly log2(2) = 1 + 0. exp2 ends here.
+    t1 = 1.0;
+    t2 = 0.0;
   } else {
     int n = 0;
     if (ix < 0x00100000) {

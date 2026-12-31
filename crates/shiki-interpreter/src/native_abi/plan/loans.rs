@@ -18,6 +18,17 @@ impl Frame {
         let mut parents = BTreeMap::new();
         let mut escapes = Set::new();
         let mut staged = Set::new();
+        // An element which its container gives up until the write. A loan of
+        // it would keep the container's reference to a field that is taken
+        // next, and the update of that field would copy (ADR 0477).
+        let given: Set = f
+            .blocks
+            .iter()
+            .zip(&self.blocks)
+            .flat_map(|(b, plan)| b.instructions.iter().zip(&plan.steps))
+            .filter(|(i, step)| step.take && matches!(i.op, Op::Index(..)))
+            .map(|(i, _)| i.result.id)
+            .collect();
         for (b, plan) in f.blocks.iter().zip(&self.blocks) {
             for (i, step) in b.instructions.iter().zip(&plan.steps) {
                 let d = i.result.id;
@@ -75,7 +86,8 @@ impl Frame {
                         Op::Call { .. } => reads(d, k),
                         _ => false,
                     };
-                    if !read || step.acquire.is_some() {
+                    let emptied = step.take && matches!(i.op, Op::Field(..)) && given.contains(&v);
+                    if !read || step.acquire.is_some() || emptied {
                         escapes.insert(v);
                     }
                 }

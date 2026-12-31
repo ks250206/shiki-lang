@@ -29,4 +29,7 @@ fn main() effects { Console } {
       println((x.mul_add(y, 0.3), x.mul_add(y, -(x * y)), x.mul_add(y, 5e-324), x.mul_add(y, -2.2250738585072014e-308), x.mul_add(y, 1e300), x.mul_add(y, -1.0), x.mul_add(y, -0.0), x.mul_add(y, F64.INFINITY)))
     }
   }
+  // The exact sum of a tiny product and a zero keeps the sign of the product.
+  println((5.0e-324.mul_add(-0.25, -0.0), 5.0e-324.mul_add(-0.25, 0.0), 1.0e-200.mul_add(-1.0e-200, 0.0), 5.0e-324.mul_add(0.5, -0.0)))
+  println((5.0e-324.mul_add(-0.25, 5.0e-324), 1.0e16.mul_add(1.0e16, -1.0e32), 1.0.mul_add(-1.0, 1.0), 1.0e300.mul_add(1.0e10, F64.NEG_INFINITY)))
 }

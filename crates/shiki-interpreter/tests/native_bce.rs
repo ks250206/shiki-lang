@@ -809,8 +809,9 @@ fn carried_proof_rejects_rebinding_and_accepts_a_shorter_bound() {
     let rebound = src.replace("a[i] = a[i] + 2", "a[i] = a[i] + 2; a = [0]");
     let (err, [(_, (on, _)), _]) = parity(&rebound);
     assert_eq!(err.unwrap().code, "SHK-R007");
-    // The failing first read is checked. The Index of the assignment is the
-    // same value (#1148), and its Update repeats the index (#894).
+    // The failing first read is checked. The target check of the assignment is
+    // the first read itself (#1148, ADR 0477), and its Update repeats the index
+    // on an array of the same length (#894).
     assert_eq!(on, 1);
 }
 

@@ -4411,6 +4411,7 @@ fn js_shares_the_wasm_gc_codecs_and_solvers() {
             "raster",
             "safetensors",
             "safetensors_files",
+            "column_scale",
         ] {
             let root = &root;
             s.spawn(move || {

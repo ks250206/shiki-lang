@@ -734,8 +734,11 @@ pub(super) fn dot(f: &Function, header: usize) -> Option<Dot> {
     let [idx] = body.params.as_slice() else {
         return None;
     };
-    let [a, b, mul, add, rest @ ..] = body.instructions.as_slice() else {
-        return None;
+    // `xs[i] * xs[i]` reads its element once after common reads have merged.
+    let (a, b, mul, add, rest) = match body.instructions.as_slice() {
+        [a, b, mul, add, rest @ ..] if matches!(b.op, Op::Index(..)) => (a, b, mul, add, rest),
+        [a, mul, add, rest @ ..] => (a, a, mul, add, rest),
+        _ => return None,
     };
     let (Op::Index(x, ix), Op::Index(y, iy), Op::Intrinsic(F64Mul, m), Op::Intrinsic(F64Add, s)) =
         (&a.op, &b.op, &mul.op, &add.op)
@@ -840,8 +843,13 @@ pub(super) fn axpy(f: &Function, chain: &[usize]) -> Option<Axpy> {
     let [j] = body.params.as_slice() else {
         return None;
     };
-    let [di, check, yi, y, xi, x, mul, add, store] = body.instructions.as_slice() else {
-        return None;
+    // Common reads have merged unless the ownership passes are off. The check
+    // of the target then gives the operand as well, and `yi` has no use.
+    let (di, check, yi, y, xi, x, mul, add, store) = match body.instructions.as_slice() {
+        [di, check, yi, y, xi, x, mul, add, store] => (di, check, yi, y, xi, x, mul, add, store),
+        [di, check, yi, xi, x, mul, add, store] => (di, check, yi, check, xi, x, mul, add, store),
+        [di, check, xi, x, mul, add, store] => (di, check, di, check, xi, x, mul, add, store),
+        _ => return None,
     };
     let Exit::Jump(back) = &latch.terminator.as_ref()?.kind else {
         return None;
@@ -879,7 +887,7 @@ pub(super) fn axpy(f: &Function, chain: &[usize]) -> Option<Axpy> {
     if offset(yi)? != d
         || k != xi.result.id
         || !matches!(check.op, Op::Index(a, k) if a == dst.id && k == di.result.id)
-        || !matches!(y.op, Op::Index(a, k) if a == dst.id && k == yi.result.id)
+        || !matches!(y.op, Op::Index(a, k) if a == dst.id && (k == yi.result.id || k == di.result.id))
         || terms != &[y.result.id, mul.result.id]
         || !matches!(store.op, Op::Update {source, index, value}
             if source == dst.id && index == di.result.id && value == add.result.id)

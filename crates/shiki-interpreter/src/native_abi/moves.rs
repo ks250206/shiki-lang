@@ -29,6 +29,9 @@ use crate::ir::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod pins;
+pub use pins::{Pin, pins};
+
 /// Fields beyond this many are not tracked one by one.
 const FIELDS: usize = 128;
 

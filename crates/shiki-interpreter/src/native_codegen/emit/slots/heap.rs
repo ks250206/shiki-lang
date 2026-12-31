@@ -35,8 +35,7 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
             // handle and the Option[F64] of an AD module cannot be rebuilt
             // from Header.
             let name = &adt.item.name;
-            if (name.starts_with('@') && name != shiki_syntax::TUPLE)
-                || name.starts_with(['$', '<'])
+            if (adt.has_reserved_name() && name != shiki_syntax::TUPLE)
                 || name.starts_with("std::")
                 || name.starts_with("std.")
                 || abi::is_builtin_option_adt(adt)

@@ -2789,6 +2789,12 @@ fn tensor_solve(start: Body, dtype: String, ty: ir.Ty) -> (Body, Int) {
       fsub(fmul(raw_get(5).concat(F64_NEG), first), fmul(fadd(fp(1.0), raw_get(5)), raw_get(8))), lset(9),
       each(6, i32c(1), raw_get(4), put_at(raw_get(2), iadd(raw_get(3), raw_get(6)), fadd(fsub(y, fmul(v, first)), fmul(v, next)))),
       put_at(raw_get(2), raw_get(3), next), END]))
+  // guard(xs, from, to, high): an exact factor away from the exponent limits.
+  let entry = at(raw_get(0), raw_get(4)).concat(F64_ABS)
+  let peak = raw_get(5)
+  let (b2, guard) = tensor_helper(b2, "tensor.guard", [lanes, Val.I32, Val.I32, Val.F64], [Val.F64], [(1, Val.I32), (1, Val.F64)],
+    flat([each(4, raw_get(1), raw_get(2), when(flat([entry, peak, F64_GT]), entry.concat(lset(5)))),
+      double((1023 + 512) << 52), raw_get(3), fp(1.0), peak, double((1023 + 768) << 52), F64_GT, SELECT, peak, double((1023 - 768) << 52), F64_LT, SELECT, END]))
   let (b3, transpose) = tensor_kernel(b2, "transpose", dtype, [1, 1], [])
   // The kernel pushes constant axes. Here they are locals.
   let turn = transpose.slice(4, transpose.len()).unwrap()
@@ -2804,57 +2810,64 @@ fn tensor_solve(start: Body, dtype: String, ty: ir.Ty) -> (Body, Int) {
   let t = raw_get(8)
   let best = raw_get(9)
   let x0 = raw_get(10)
-  let max = raw_get(11)
+  let overflow = raw_get(11)
   let size = raw_get(12)
-  let largest = raw_get(13)
+  let share = raw_get(13)
   let length = raw_get(14)
   let sign = raw_get(15)
-  let c = raw_get(16)
-  let value = raw_get(17)
+  let value = raw_get(16)
+  let shift = raw_get(17)
   let r = raw_get(18)
   let rhs = raw_get(19)
-  let order = raw_get(20)
-  let out = raw_get(21)
+  let z = raw_get(20)
+  let order = raw_get(21)
+  let out = raw_get(22)
+  let scales = raw_get(23)
+  let full = raw_get(24)
+  let cs = raw_get(25)
   let some = fn(xs: Array[Int]) { xs.concat(AS_NON_NULL) }
   let len = fn(xs: Array[Int]) { xs.concat(ARRAY_LEN) }
   // `order` holds source columns as F64. Pivoting moves no lanes.
   let pivot = fn(at: Array[Int]) { flat([order, at, array_get(arr), [0xab]]) }
   let column = fn(at: Array[Int], row: Array[Int]) { iadd(imul(pivot(at), m), row) }
+  let start_of = fn(col: Array[Int]) { imul(col, m) }
+  let end_of = fn(col: Array[Int]) { imul(iadd(col, i32c(1)), m) }
   let mut code: Array[Int] = []
   for source in [raw_get(0), raw_get(1)] {
     code = code.concat(each(5, i32c(0), len(source), when(flat([at(source, i), finite, I32_EQZ]), nonfinite)))
   }
-  code = code.concat(flat([raw_get(0), m, n, turn, lset(18), raw_get(1), m, width, turn, lset(19),
-    each(5, i32c(0), len(raw_get(0)), flat([at(raw_get(0), i), F64_ABS, ltee(17), max, F64_GT, IF, value, lset(11), END])),
-    when(flat([max, fp(0.0), F64_EQ]), deficient)]))
-  // Move extreme systems away from the exponent limits (2^-768, 2^768).
-  let mut rescale = flat([double((1023 + 256) << 52), double((1023 - 256) << 52), max, fp(1.0), F64_LT, SELECT, lset(15)])
-  for target in [r, rhs] {
-    rescale = rescale.concat(each(5, i32c(0), len(target), flat([target, i, fmul(at(target, i), sign), ltee(17), array_set(arr), when(flat([value, finite, I32_EQZ]), nonfinite)])))
-  }
-  code = code.concat(when(flat([max, double((1023 - 768) << 52), F64_LT, max, double((1023 + 768) << 52), F64_GT, I32_OR]), rescale))
-  code = code.concat(flat([n, array_new_default(arr), lset(20), each(5, i32c(0), n, put_at(order, i, flat([i, F64_OF_I32]))), imul(n, width), array_new_default(arr), lset(21)]))
+  code = code.concat(flat([raw_get(0), m, n, turn, lset(18), raw_get(1), m, width, turn, lset(19), m, array_new_default(arr), lset(20), imul(n, width), array_new_default(arr), lset(22)]))
+  for local in [21, 23, 24, 25] { code = code.concat(flat([n, array_new_default(arr), lset(local)])) }
+  code = code.concat(each(6, i32c(0), n, flat([put_at(order, j, flat([j, F64_OF_I32])),
+    some(r), start_of(j), end_of(j), double((1023 - 512) << 52), call(guard), lset(16), put_at(scales, j, value),
+    each(5, start_of(j), end_of(j), put_at(r, i, fmul(at(r, i), value))),
+    put_at(full, j, flat([some(r), start_of(j), end_of(j), call(norm)]))])))
   let epsilon = match dtype { "F16" => 0.0009765625, "BF16" => 0.0078125, "F32" => 1.1920928955078125e-07, _ => 2.220446049250313e-16 }
-  let search = flat([some(r), column(j, k), column(j, m), call(norm), ltee(14), finite, I32_EQZ, IF, nonfinite, END,
-    when(flat([length, size, F64_GT]), flat([j, lset(9), length, lset(12)]))])
-  let factor = flat([k, lset(9), fp(0.0), lset(12), each(6, k, n, search),
-    when(flat([k, I32_EQZ]), flat([size, lset(13)])),
-    when(flat([size, fp(0.0), F64_EQ, fdiv(size, largest), fmul(fp(epsilon), flat([m, F64_OF_I32])), F64_LE, I32_OR]), deficient),
-    at(order, k), lset(17), put_at(order, k, at(order, best)), put_at(order, best, value),
-    column(k, k), lset(10), fp(1.0), at(r, x0), F64_COPYSIGN, lset(15), fdiv(at(r, x0).concat(F64_ABS), size), lset(16),
+  // Pivot on the independent fraction of each column (ADR 0477). A zero
+  // column gives NaN, which is never larger.
+  let search = flat([some(r), column(j, k), column(j, m), call(norm), ltee(14), at(full, pivot(j)), [0xa3], ltee(16), share, F64_GT,
+    IF, j, lset(9), length, lset(12), value, lset(13), END])
+  let factor = flat([k, lset(9), fp(0.0), lset(12), fp(0.0), lset(13), each(6, k, n, search),
+    when(flat([share, fmul(fp(epsilon), flat([m, F64_OF_I32])), F64_LE]), deficient),
+    at(order, k), lset(16), put_at(order, k, at(order, best)), put_at(order, best, value),
+    column(k, k), lset(10), fp(1.0), at(r, x0), F64_COPYSIGN, lset(15), put_at(cs, k, fdiv(at(r, x0).concat(F64_ABS), size)),
     put_at(r, x0, fmul(sign.concat(F64_NEG), size)),
-    each(8, iadd(x0, i32c(1)), column(k, m), put_at(r, t, fdiv(fmul(fdiv(at(r, t), size), sign), fadd(fp(1.0), c)))),
-    each(6, iadd(k, i32c(1)), n, flat([some(r), x0, some(r), column(j, k), m, k, I32_SUB, c, call(reflect)])),
-    each(6, i32c(0), width, flat([some(r), x0, some(rhs), iadd(imul(j, m), k), m, k, I32_SUB, c, call(reflect)]))])
+    each(8, iadd(x0, i32c(1)), column(k, m), put_at(r, t, fdiv(fmul(fdiv(at(r, t), size), sign), fadd(fp(1.0), at(cs, k))))),
+    each(6, iadd(k, i32c(1)), n, flat([some(r), x0, some(r), column(j, k), m, k, I32_SUB, at(cs, k), call(reflect)]))])
   code = code.concat(each(7, i32c(0), n, factor))
-  // Solve R z = (Q^T b)[0..n) and undo the column permutation.
-  let back = flat([n, lset(5), BLOCK, LOOP, i, I32_EQZ, br_if(1), i, i32c(1), I32_SUB, lset(5), at(rhs, iadd(imul(j, m), i)), lset(17),
-    each(8, iadd(i, i32c(1)), n, flat([fsub(value, fmul(at(r, column(t, i)), at(out, iadd(imul(pivot(t), width), j)))), lset(17)])),
-    fdiv(value, at(r, column(i, i))), lset(17), when(flat([value, round, finite, I32_EQZ]), nonfinite),
-    put_at(out, iadd(imul(pivot(i), width), j), value), br(0), END, END])
-  code = code.concat(flat([each(6, i32c(0), width, back), each(5, i32c(0), len(out), put_at(out, i, at(out, i).concat(round))),
-    i32c(0), i32c(1), some(out), struct_new(variant_index(start.t, ty, 0)), END]))
-  tensor_helper(b6, name, [lanes, lanes, Val.I32, Val.I32, Val.I32], [value_of(start.t, ty)], [(6, Val.I32), (7, Val.F64), (4, nullable(lanes))], code)
+  // Solve R z = (Q^T b)[0..n), then undo the scales and the permutation.
+  let back = flat([n, lset(5), BLOCK, LOOP, i, I32_EQZ, br_if(1), i, i32c(1), I32_SUB, lset(5), at(z, i), lset(16),
+    each(8, iadd(i, i32c(1)), n, flat([fsub(value, fmul(at(r, column(t, i)), at(z, t))), lset(16)])),
+    fdiv(value, at(r, column(i, i))), lset(16), put_at(z, i, value),
+    fmul(value, fdiv(at(scales, pivot(i)), shift)), round, lset(16), put_at(out, iadd(imul(pivot(i), width), j), value),
+    when(flat([value, finite, I32_EQZ]), flat([i32c(1), lset(11)])), br(0), END, END])
+  // Scale down only after an overflow. It can erase a tiny entry.
+  let one = flat([some(rhs), start_of(j), end_of(j), fp(1.0), call(guard), lset(17), LOOP, i32c(0), lset(11),
+    each(5, i32c(0), m, put_at(z, i, fmul(at(rhs, iadd(start_of(j), i)), shift))),
+    each(7, i32c(0), n, flat([some(r), column(k, k), some(z), k, m, k, I32_SUB, at(cs, k), call(reflect)])),
+    back, when(overflow, flat([when(flat([shift, fp(1.0), F64_EQ]), flat([double((1023 - 128) << 52), lset(17), br(2)])), nonfinite])), END])
+  code = code.concat(flat([each(6, i32c(0), width, one), i32c(0), i32c(1), some(out), struct_new(variant_index(start.t, ty, 0)), END]))
+  tensor_helper(b6, name, [lanes, lanes, Val.I32, Val.I32, Val.I32], [value_of(start.t, ty)], [(7, Val.I32), (6, Val.F64), (8, nullable(lanes))], code)
 }
 
 fn tensor_op(start: Body, name: String, xs: Array[Int], ty: ir.Ty, span: ir.Span) -> Result[Body, Unsupported] {
