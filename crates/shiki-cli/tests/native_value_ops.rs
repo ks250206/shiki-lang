@@ -885,3 +885,81 @@ fn main() effects { Console } {
         assert_eq!(alloc, free);
     }
 }
+
+/// Issue #1258. Every value made from a reserved buffer, the balance of its
+/// references, and the cleanup of a trap. The seed has no native object for a
+/// builtin call, so this needs a Stage 2, embedded or from the environment.
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn reserved_buffers_agree_under_sanitizers() {
+    let stage2 = std::env::var_os("SHIKI_TEST_STAGE2");
+    if stage2.is_none() && !cfg!(shiki_embedded_stage2) {
+        assert!(
+            std::env::var_os("SHIKI_REQUIRE_STAGE2_TESTS").is_none(),
+            "SHIKI_REQUIRE_STAGE2_TESTS is set but no Stage 2 binary is configured"
+        );
+        return;
+    }
+    let trap = r#"fn work(n: Int) -> Int effects { Console } {
+  let mut s = String.with_capacity(300)
+  let mut xs: Array[String] = Array.with_capacity(30)
+  let ys = xs
+  defer { println((s, xs, ys)) }
+  for _ in 0..<n {
+    s = s.push_char('é')
+    xs = xs.push(s)
+  }
+  String.with_capacity(Int.MIN).byte_len() + n
+}
+fn main() effects { Console } { println(work(3)) }
+"#;
+    let programs = [
+        (
+            include_str!("selfhost/capacity.shiki"),
+            include_str!("selfhost/capacity.out"),
+            "",
+        ),
+        (
+            trap,
+            "(\"ééé\", [\"é\", \"éé\", \"ééé\"], [])\n",
+            "[SHK-R007]: invalid string capacity: expected 0..=16777216",
+        ),
+    ];
+    for (source, expected, error) in programs {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("main.shiki"), source).unwrap();
+        let mut build = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        build
+            .current_dir(dir)
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_STAGE2_BIN");
+        if let Some(bin) = &stage2 {
+            build.env("SHIKI_STAGE2_BIN", bin);
+        }
+        ok(build.args([
+            "build",
+            "main.shiki",
+            "--target",
+            "native",
+            "-o",
+            "program.o",
+        ]));
+        fs::write(dir.join("runtime.c"), shiki_rt::c_runtime_source()).unwrap();
+        let (status, stdout, stderr) = execute(
+            dir,
+            &[
+                "-O1",
+                "-g",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+            ],
+        );
+        assert_eq!(status, Some(i32::from(!error.is_empty())), "{stderr}");
+        assert_eq!(stdout, expected, "{stderr}");
+        assert!(stderr.contains(error), "{stderr}");
+        assert!(!stderr.contains("Sanitizer"), "{stderr}");
+        assert!(!stderr.contains("runtime error"), "{stderr}");
+        balanced(&stderr);
+    }
+}

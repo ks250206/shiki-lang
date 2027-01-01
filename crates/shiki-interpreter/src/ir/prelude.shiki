@@ -3644,8 +3644,21 @@ pub fn unsigned_range_inclusive(lo: Int, hi: Int) -> WgIter[Int] {
 
 // ---- capacity hints --------------------------------------------------------
 
-// `Array.with_capacity`. Arrays grow geometrically and no target needs the
-// hint, but each checks it, with the bounds of array_filled.
+// Every target checks the hint and then returns the plain empty value. Only
+// Native reserves memory: it replaces the two private functions by runtime
+// kernels (`native_codegen/sequence.rs`), which fall back to these bodies.
+fn reserved_array[T](n: Int) -> Array[T] { [] }
+fn reserved_text(n: Int) -> String { "" }
+
+// `Array.with_capacity`, with the bounds of array_filled.
 pub fn array_with_capacity[T](n: Int) -> WgOr[Array[T]] {
-  if n < 0 || n > 16777216 { WgFail("SHK-R007 invalid array length: expected 0..=16777216") } else { WgOk([]) }
+  if n < 0 || n > 16777216 { WgFail("SHK-R007 invalid array length: expected 0..=16777216") } else { WgOk(reserved_array(n)) }
 }
+
+// `String.with_capacity`, in UTF-8 bytes.
+pub fn string_with_capacity(n: Int) -> WgOr[String] {
+  if n < 0 || n > 16777216 { WgFail("SHK-R007 invalid string capacity: expected 0..=16777216") } else { WgOk(reserved_text(n)) }
+}
+
+// Native appends the character to a buffer that nothing else refers to.
+pub fn string_push_char(s: String, c: Char) -> String { s + char_to_string(c) }

@@ -305,6 +305,9 @@ fn main() effects { Console } {
   println(line)
   println("hello".chars().filter(fn(c: Char) { c != 'l' }).collect_string())
   println(["a", "b", "c"].iter().collect_string())
+  let mut word = String.with_capacity(8)
+  for c in "a式🍎".chars() { word = word.push_char(c) }
+  println((word, word.byte_len()))
 }
 ```
 
@@ -312,7 +315,10 @@ fn main() effects { Console } {
 id,1,2,3
 heo
 abc
+("a式🍎", 8)
 ```
+
+1文字ずつ追加するときは `s = s.push_char(c)` と書きます。`s + c.to_string()` と同じ値です。できあがりの大きさの見当がつくなら、`String.with_capacity(n)` から始めます。`n` は UTF-8 のバイト数で、0〜16,777,216 の外は実行時エラー（`SHK-R007`）です。容量は速度のためのヒントで、値は `""` と等しく、`n` バイトを超えて追加してもかまいません。
 
 区切り文字を挟むなら配列の `join(",")` も使えます。整数を `r` 進数の文字列にする `to_string_radix(r)` と逆向きの `Int.parse_radix(s, r)` は [整数の幅と範囲](../values/) にあります。
 

@@ -14,6 +14,10 @@ mod formats;
 /// updating a retained snapshot copies O(n) items, here with their ranks.
 pub(super) const HEAP_KEY_DIRECTION: u32 = 0x1130;
 
+/// `Array.with_capacity` after its bounds check (issue #1258). Codegen passes
+/// the layout of the elements in the result scratch word (`reserved_layout`).
+pub(super) const RESERVE_ARRAY: u32 = 0x1137;
+
 /// Trim the C runtime for a single AOT object. Use the same signature
 /// checks as code generation, allowing either option layout. A shared
 /// runtime (including the JIT) still builds every kernel by default.
@@ -43,6 +47,7 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
         ("JSON_DOM", 0x1133..=0x1133),
         ("JSON_QUOTE", 0x1134..=0x1134),
         ("REGEX_GROUPS", 0x1135..=0x1135),
+        ("RESERVE", 0x1136..=0x1137),
     ] {
         if used.range(codes).next().is_none() {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
@@ -250,6 +255,10 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
             39
         }
         ("string_reverse", [IrTy::String]) if s.result == IrTy::String => 40,
+        ("reserved_text", [IrTy::Int]) if s.result == IrTy::String => 54,
+        ("reserved_array", [IrTy::Int]) if matches!(s.result, IrTy::Array(_)) => {
+            return Some(RESERVE_ARRAY);
+        }
         _ => return None,
     };
     Some(0x1100 + op)

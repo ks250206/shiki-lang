@@ -3461,7 +3461,7 @@ pub fn signature(g: Globals, m: Int, name: String, outer: Array[String], f: ast.
 fn builtin_table(used: Option[Set[String]]) -> (Map[String, Array[Builtin]], Map[String, Ty]) {
   let mut methods: Map[String, Array[Builtin]] = Map.new()
   let mut statics: Map[String, Ty] = Map.new()
-  let fixed = ["Array.filled", "Array.from_fn", "Array.with_capacity", "Int.parse_radix", "F64.from_bits", "Char.from_int", "Cell.new"]
+  let fixed = ["Array.filled", "Array.from_fn", "Array.with_capacity", "String.with_capacity", "Int.parse_radix", "F64.from_bits", "Char.from_int", "Cell.new"]
   for entry in signatures.table() {
     let (name, sig) = entry.split_once(" => ").unwrap()
     let dot = match name.rfind(".") {

@@ -351,6 +351,9 @@ fn main() effects { Console } {
   println(line)
   println("hello".chars().filter(fn(c: Char) { c != 'l' }).collect_string())
   println(["a", "b", "c"].iter().collect_string())
+  let mut word = String.with_capacity(8)
+  for c in "a式🍎".chars() { word = word.push_char(c) }
+  println((word, word.byte_len()))
 }
 ```
 
@@ -358,7 +361,10 @@ fn main() effects { Console } {
 id,1,2,3
 heo
 abc
+("a式🍎", 8)
 ```
+
+To append one character at a time, write `s = s.push_char(c)`. It gives the same value as `s + c.to_string()`. If you know roughly how large the result will be, start from `String.with_capacity(n)`. `n` counts UTF-8 bytes, and a value outside 0 through 16,777,216 raises a runtime error (`SHK-R007`). Capacity is only a speed hint: the value equals `""`, and you can append more than `n` bytes.
 
 Use `join(",")` on an array to insert a separator. For conversions between integers and strings in base `r`, use `to_string_radix(r)` and `Int.parse_radix(s, r)`. See [Values and types](../values/).
 

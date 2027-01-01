@@ -226,6 +226,7 @@ pub const METHODS: &[&str] = &[
     "product",
     "push",
     "push_back",
+    "push_char",
     "push_front",
     "range",
     "range_inclusive",
@@ -773,6 +774,10 @@ pub(crate) fn statics(mut fresh: impl FnMut(&str) -> Ty) -> Vec<(&'static str, T
             Ty::pure_fn(vec![Int], Box::new(Array(Box::new(t)))),
         ),
         (
+            "String.with_capacity",
+            Ty::pure_fn(vec![Int], Box::new(Ty::String)),
+        ),
+        (
             "Int.parse_radix",
             Ty::pure_fn(vec![Ty::String, Int], Box::new(Ty::Option(Box::new(Int)))),
         ),
@@ -893,6 +898,7 @@ pub(crate) fn signature(ty: &Ty, name: &str, mut fresh: impl FnMut(&str) -> Ty) 
         (Ty::String, "replace") => (vec![Ty::String, Ty::String], Ty::String),
         (Ty::String, "substring") => (vec![Int, Int], Ty::Option(Box::new(Ty::String))),
         (Ty::String, "repeat") => (vec![Int], Ty::String),
+        (Ty::String, "push_char") => (vec![Ty::Char], Ty::String),
         (Ty::String, "pad_start" | "pad_end") => (vec![Int, Ty::String], Ty::String),
         (Ty::String, "find") => (vec![Ty::String], Ty::Option(Box::new(Int))),
         (Int, "to_f64_round") => (vec![Ty::String], Ty::F64),

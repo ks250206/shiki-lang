@@ -565,3 +565,167 @@ fn main() effects { Console } {
     // `repeat` grows its two buffers 9 times. Nothing else may grow one.
     assert_eq!(counts["realloc_count"], 9, "{counts:?}");
 }
+
+/// Issue #1258. A reserved buffer is a speed hint: every value agrees with the
+/// one built from `""` and `[]`, and each owner keeps its own.
+#[test]
+fn reserved_buffers_are_never_visible() {
+    let cli = Cli::new();
+    let hashes = r#"fn text(cap: Int, n: Int) -> String {
+  let mut s = String.with_capacity(cap)
+  for _ in 0..<n { s = s.push_char('式') }
+  s
+}
+fn main() effects { Console } {
+  for cap in [0, 9, 300] {
+    let mut xs: Array[Int] = Array.with_capacity(cap)
+    println((text(cap, 0).hash() == "".hash(), text(cap, 100).hash() == "式".repeat(100).hash(), xs.hash() == [0][0..<0].hash()))
+    xs = xs.push(4)
+    println(xs.hash() == [4].hash())
+  }
+}
+"#;
+    // `hash` has no WasmGC lowering.
+    let all = ["interpreter", "native", "jit", "js", "wasm", "wasm-gc"];
+    let source = include_str!("selfhost/capacity.shiki");
+    let expected = include_str!("selfhost/capacity.out");
+    cli.on(&all, source, expected);
+    cli.on(&all[..5], hashes, &"(true, true, true)\ntrue\n".repeat(3));
+    let (out, counts) = counted(&cli.native(source));
+    assert_eq!(out, expected);
+    assert_eq!(counts["alloc_count"], counts["free_count"]);
+    assert_eq!(
+        counts["alloc_count"] + counts["retain_count"],
+        counts["release_count"]
+    );
+    if let Some(cc) = sanitizer::wrapper(cli.dir.path()) {
+        let args = ["build", "main.shiki", "--target", "native", "-o", "san.exe"];
+        success(cli.command(&args).arg("--cc").arg(cc).output().unwrap());
+        let out = Command::new(cli.dir.path().join("san.exe")).output();
+        assert_eq!(success(out.unwrap()), expected);
+    }
+}
+
+#[test]
+fn invalid_capacities_trap_on_every_target() {
+    let cli = Cli::new();
+    for (call, kind) in [
+        ("String.with_capacity(n).len()", "string capacity"),
+        ("Array.with_capacity[String](n).len()", "array length"),
+    ] {
+        for n in ["-1", "Int.MIN", "16777217", "Int.MAX"] {
+            cli.write(&format!(
+                "fn size(n: Int) -> Int {{ {call} }}\nfn main() effects {{ Console }} {{\n  println(size(0))\n  println(size({n}))\n}}\n"
+            ));
+            std::thread::scope(|s| {
+                for target in ["interpreter", "native", "jit", "js", "wasm", "wasm-gc"] {
+                    let mut run = cli.command(&["run", "main.shiki", "--target", target]);
+                    s.spawn(move || {
+                        let out = run.output().unwrap();
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        assert!(!out.status.success(), "{target} {n}");
+                        assert_eq!(out.stdout.trim_ascii_end(), b"0", "{target} {n}: {err}");
+                        let message = format!("[SHK-R007]: invalid {kind}: expected 0..=16777216");
+                        assert!(err.contains(&message), "{target} {n}: {err}");
+                    });
+                }
+            });
+        }
+    }
+}
+
+/// `n` appends to a buffer reserved for `n` allocate it once, and never grow
+/// or copy it. A record or enum element may own blocks of its own.
+#[test]
+fn a_reserved_buffer_is_allocated_once() {
+    let cli = Cli::new();
+    let run = |body: &str| {
+        let (_, counts) = counted(&cli.native(&format!(
+            "struct Row {{ id: Int, x: F64, name: String }}\nstruct Wide4 {{ a: String, b: String, c: String, d: String }}\nstruct Outer {{ id: Int, row: Wide4, name: String }}\nfn main() effects {{ Console }} {{\n{body}\n}}\n"
+        )));
+        assert_eq!(counts["alloc_count"], counts["free_count"], "{body}");
+        counts
+    };
+    for c in ["'a'", "'é'", "'式'", "'😀'"] {
+        let counts = run(&format!(
+            "  let mut s = String.with_capacity(4000)\n  for _ in 0..<1000 {{ s = s.push_char({c}) }}\n  println(s.byte_len())"
+        ));
+        assert_eq!(counts["alloc_count"], 1, "{c}: {counts:?}");
+        assert_eq!(counts["realloc_count"], 0, "{c}: {counts:?}");
+        assert_eq!(counts["retain_count"], 0, "{c}: {counts:?}");
+    }
+    for (ty, item) in [
+        ("Int", "i"),
+        ("F64", "i.to_f64()"),
+        ("Char", "'z'"),
+        ("Bool", "i > 5"),
+        ("String", "\"ab\""),
+        ("(Int, Int)", "(i, i)"),
+        ("Option[Int]", "Some(i)"),
+        ("Row", "Row { id: i, x: 0.5, name: \"n\" }"),
+        // An element wider than a Slot.
+        ("Wide4", "Wide4 { a: \"a\", b: \"b\", c: \"c\", d: \"d\" }"),
+        ("Outer", "Outer { id: i, row, name: \"n\" }"),
+    ] {
+        let fill = |new: &str| {
+            run(&format!(
+                "  let row = Wide4 {{ a: \"a\", b: \"b\", c: \"c\", d: \"d\" }}\n  let mut xs: Array[{ty}] = {new}\n  for i in 0..<1000 {{ xs = xs.push({item}) }}\n  println(xs.len())"
+            ))
+        };
+        let counts = fill("Array.with_capacity(1000)");
+        // All elements of type `Outer` share the block of `row`.
+        let blocks = 1 + u64::from(ty == "Outer");
+        assert_eq!(counts["alloc_count"], blocks, "{ty}: {counts:?}");
+        assert_eq!(counts["realloc_count"], 0, "{ty}: {counts:?}");
+        // The same loop grows an array without a capacity.
+        let plain = fill("[]");
+        let grown = |c: &HashMap<String, u64>| c["realloc_count"] + c["alloc_count"];
+        assert!(grown(&plain) > grown(&counts), "{ty}: {plain:?}");
+    }
+}
+
+/// An empty array is as deep as `[]` whatever its buffer is for, and the first
+/// complex number makes it as deep as a literal. The depth shows at the limit.
+#[test]
+fn a_reserved_complex_array_is_as_deep_as_its_elements() {
+    let cli = Cli::new();
+    for (xs, fits) in [
+        ("[]", true),
+        ("held", true),
+        ("held.reverse()", true),
+        ("held.sort_by_key(fn(z) { 0 })", true),
+        ("held.push(z)[0..<0]", true),
+        ("[z][0..<0]", true),
+        ("[z]", false),
+        ("held.push(z)", false),
+        ("held.push(z)[0..<0].push(z)", false),
+        ("held.concat([z])", false),
+        ("held.push(z).concat([z])", false),
+    ] {
+        cli.write(&format!(
+            r#"enum Nest {{ Base(Array[Complex[F64]]), Wrap(Nest) }}
+fn main() effects {{ Console }} {{
+  let z = Complex(1.0, 2.0)
+  let held = Array.with_capacity[Complex[F64]](10)
+  let mut v = Nest.Base({xs})
+  for _ in 0..<99998 {{ v = Nest.Wrap(v) }}
+  println("built")
+}}
+"#
+        ));
+        std::thread::scope(|s| {
+            for target in ["native", "jit"] {
+                let mut run = cli.command(&["run", "main.shiki", "--target", target]);
+                s.spawn(move || {
+                    let out = run.output().unwrap();
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    assert_eq!(out.status.success(), fits, "{target} {xs}: {err}");
+                    let built: &[u8] = if fits { b"built" } else { b"" };
+                    assert_eq!(out.stdout.trim_ascii_end(), built, "{target} {xs}");
+                    let deep = "[SHK-R005]: value depth limit exceeded";
+                    assert_eq!(err.contains(deep), !fits, "{target} {xs}: {err}");
+                });
+            }
+        });
+    }
+}

@@ -2599,6 +2599,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let dst = body.b.ins().iadd_imm_s(local, at(size));
                 body.b.ins().store(flags, key, dst, 0);
             }
+            if code == sequence::RESERVE_ARRAY {
+                use shiki_rt::layout::{SLOTS, STRIDE};
+                let IrTy::Array(item) = &f.signature.result else {
+                    unreachable!("checked by the kernel")
+                };
+                let layout = body.b.ins().iconst(ptr, reserved_layout(p, item));
+                let at = SLOTS + size as i32 * STRIDE;
+                body.b.ins().store(MemFlagsData::new(), layout, local, at);
+            }
             if callback {
                 use shiki_rt::layout::{SLOTS, STRIDE};
                 let flags = MemFlagsData::new();
@@ -4615,6 +4624,32 @@ fn flat_descriptor(p: &Program<Function>, ty: &IrTy) -> Option<Vec<u8>> {
     };
     let shape = describe(p, ty, fields, &record_descriptor(adt), true)?;
     (shape[shiki_rt::layout::DESC_REFS as usize] == 0).then_some(shape)
+}
+
+/// How an array will store elements of type `item`: the stride above the
+/// Slot kind of a scalar, a text or a complex number, or above zero. It only
+/// sizes a reservation. The first push picks the storage in any case, so a
+/// wrong guess costs a reallocation and nothing else.
+fn reserved_layout(p: &Program<Function>, item: &IrTy) -> i64 {
+    let (kind, stride) = match item {
+        IrTy::Int => (1, 8),
+        IrTy::Bool => (2, 1),
+        IrTy::String => (3, i64::from(shiki_rt::layout::VIEW_SIZE)),
+        IrTy::Char => (35, 8),
+        IrTy::F64 => (79, 8),
+        IrTy::F32 => (122, 4),
+        IrTy::Adt(id, _) if p.adts[id.0].item.name == "@Complex" => (6, 16),
+        _ => {
+            let row = version::Row::element(p, item).map(|row| row.stride(true));
+            // A tag word, then the widest case (see `element_desc`).
+            let cases = || {
+                let words = 8 * (1 + i64::from(*enum_layout(p, item)?.get(2)?));
+                Some(words + if words == scalar::STRIDE { 8 } else { 0 })
+            };
+            (0, row.or_else(cases).unwrap_or(scalar::STRIDE))
+        }
+    };
+    stride << 8 | kind
 }
 
 fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec<u8>> {

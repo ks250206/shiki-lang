@@ -1230,6 +1230,15 @@ pub fn string_method(
             Value::Iterator(p, 1)
         }
         "reverse" => Value::Lit(Literal::String(s.chars().rev().collect())),
+        "push_char" => {
+            let Value::Lit(Literal::Char(c)) = args[0] else {
+                unreachable!("checked Char argument")
+            };
+            let mut out = String::with_capacity(s.len() + c.len_utf8());
+            out.push_str(s);
+            out.push(c);
+            Value::Lit(Literal::String(out.into()))
+        }
         "is_ascii" => Value::Lit(Literal::Bool(s.is_ascii())),
         "eq_ignore_case" => Value::Lit(Literal::Bool(crate::basics::eq_ignore_case(
             s,

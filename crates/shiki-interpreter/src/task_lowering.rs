@@ -8,37 +8,47 @@ use shiki_syntax::{
 use std::{collections::HashMap, sync::Arc};
 
 /// The frozen parser reads the static builtins added after it as a method of
-/// a variable `Array`. Name them like the older ones (ADR 0115), unless the
-/// function binds that name.
+/// a variable `Array` or `String`. Name them like the older ones (ADR 0115),
+/// unless the function binds that name.
 fn static_calls(program: &mut Program) {
+    const TYPES: [(&str, &str); 2] = [
+        ("Array", "Array.with_capacity"),
+        ("String", "String.with_capacity"),
+    ];
     for f in crate::simd::all_functions_mut(program) {
         let mut found = false;
-        let mut bound = f.params.iter().any(|(n, _)| n.text == "Array");
+        let mut bound = f
+            .params
+            .iter()
+            .map(|(n, _)| n.text.clone())
+            .collect::<Vec<_>>();
         crate::simd::walk(&mut f.body, &mut |e| match &e.kind {
-            E::Method(base, n, _) => {
-                found |= n.text == "with_capacity"
-                    && matches!(&base.kind, E::Var(v) if v.text == "Array");
-            }
+            E::Method(_, n, _) => found |= n.text == "with_capacity",
             E::Block(stmts, _) => {
-                bound |= stmts.iter().any(|s| match s {
-                    S::Let { name, .. } => name.text == "Array",
-                    S::Bind(p, ..) => p.bindings().iter().any(|n| n.text == "Array"),
-                    _ => false,
-                });
+                for s in stmts {
+                    match s {
+                        S::Let { name, .. } => bound.push(name.text.clone()),
+                        S::Bind(p, ..) => {
+                            bound.extend(p.bindings().iter().map(|n| n.text.clone()));
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         });
-        if !found || bound {
+        if !found {
             continue;
         }
         crate::simd::walk(&mut f.body, &mut |e| {
             if let E::Method(base, n, args) = &mut e.kind
                 && n.text == "with_capacity"
                 && let E::Var(v) = &base.kind
-                && v.text == "Array"
+                && let Some((ty, call)) = TYPES.iter().find(|(ty, _)| *ty == v.text)
+                && !bound.iter().any(|b| b == ty)
             {
                 let mut name = v.clone();
-                name.text = "Array.with_capacity".into();
+                name.text = (*call).into();
                 name.span.end = n.span.end;
                 e.kind = E::Call(name.into(), std::mem::take(args));
             }

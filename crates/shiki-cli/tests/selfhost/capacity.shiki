@@ -1,0 +1,174 @@
+// Issue #1258. A capacity is never visible: each line must be the same as with
+// `""` and `[]`, on every target.
+@derive(Eq, Display)
+struct Row { id: Int, x: F64, name: String }
+@derive(Eq, Display)
+struct Dot { x: Int, y: Int }
+@derive(Eq, Display)
+enum Node { Leaf, Num(Int), Text(String), Pair(Int, String) }
+
+fn text(cap: Int, n: Int) -> String {
+  let mut s = String.with_capacity(cap)
+  let cs = ['a', 'é', '式', '😀']
+  for i in 0..<n { s = s.push_char(cs[i % 4]) }
+  s
+}
+fn plain(n: Int) -> String {
+  let mut s = ""
+  let cs = ["a", "é", "式", "😀"]
+  for i in 0..<n { s += cs[i % 4] }
+  s
+}
+fn fill[T](cap: Int, n: Int, at: fn(Int) -> T) -> Array[T] {
+  let mut xs: Array[T] = Array.with_capacity(cap)
+  for i in 0..<n { xs = xs.push(at(i)) }
+  xs
+}
+fn node(i: Int) -> Node {
+  if i % 4 == 0 { Leaf } else if i % 4 == 1 { Num(i) } else if i % 4 == 2 { Text("t" + i.to_string()) } else { Pair(i, "p") }
+}
+fn same[T: Display + Eq](at: fn(Int) -> T) -> Bool {
+  let mut ok = true
+  for cap in [0, 1, 7, 64] {
+    for n in [0, 1, 2, 7, 8, 65] {
+      let mut want: Array[T] = []
+      for i in 0..<n { want = want.push(at(i)) }
+      let got = fill(cap, n, at)
+      let shared = got
+      let more = got.push(at(n))
+      ok = ok && got == want && got.len() == n && shared == want && more == want.push(at(n)) && f"{got}" == f"{want}"
+    }
+  }
+  ok
+}
+
+fn empty_text(cap: Int) effects { Console } {
+  let s = String.with_capacity(cap)
+  println((s, s.len(), s.byte_len(), s.is_empty(), s == "", "" == s, s != ""))
+  println((s.trim(), s.trim_start(), s.trim_end(), s.substring(0, 0), s.get(0), s.chars().collect(), s.contains("x"), s.starts_with("")))
+  println((s + s, s + "é", "é" + s, s.repeat(3), s.to_upper(), s.split(","), s.replace("a", "b"), s < "a", [s, "b", s].join("-")))
+  println(s)
+  println(f"[{s}|{s.view(0, 0)}|{(s, [s], Some(s))}]")
+  let keys: Map[String, Int] = Map.new().insert(s, 1).insert("k", 2)
+  println((keys.get(""), keys.get(s), keys.insert("", 3), Set.new().insert("").insert(s).len()))
+}
+
+fn owners() effects { Console } {
+  // Each owner keeps its own value when another one appends.
+  let mut a = String.with_capacity(64)
+  let b = a
+  a = a.push_char('x')
+  let c = a
+  a = a.push_char('é')
+  let d = a.push_char('1')
+  let e = a.push_char('2')
+  println((a, b, b == "", c, d, e))
+  let mut list = [String.with_capacity(40), "z"]
+  let first = list[0]
+  list = list.set(0, list[0].push_char('q'))
+  println((list, first))
+  let row = Row { id: 1, x: 0.5, name: String.with_capacity(30) }
+  let next = Row { name: row.name.push_char('n'), ..row }
+  println((row, next))
+  // Reads between appends see the current text, across its storage sizes.
+  let mut s = String.with_capacity(10)
+  let mut sum = 0
+  for i in 0..<300 {
+    s = s.push_char(if i % 3 == 0 { '式' } else { 'b' })
+    let n = s.len()
+    let last = s.get(n - 1).unwrap()
+    sum += n + s.byte_len() + last.to_int() % 7 + s.substring(n / 2, n).unwrap().len()
+  }
+  println((sum, s.len(), s.byte_len()))
+  let mut views: Array[String] = []
+  let mut v = String.with_capacity(4)
+  for c in "a式b😀cdefg".chars() {
+    v = v.push_char(c)
+    views = views.push(v)
+  }
+  println(views)
+}
+
+// A literal goes in front of a text in its own buffer, after a read of its
+// positions. Byte 256 of the text is beyond the directly scanned size.
+fn prefixed(t: String, read: Int, long: Bool) -> String {
+  let mut s = String.with_capacity(500)
+  for c in t.chars() { s = s.push_char(c) }
+  if read == 0 { assert s.len() == 150 }
+  if read == 1 { assert s.get(149) == t.get(149) }
+  if read == 2 { assert s.substring(120, 140) == t.substring(120, 140) }
+  if long { "aaaa" + s } else { "abc" + s }
+}
+fn prefixes() effects { Console } {
+  let mut mixed = ""
+  for i in 0..<150 { mixed += (1024 + i).to_char().unwrap().to_string() }
+  for t in ["é".repeat(150), mixed] {
+    for read in 0..<3 {
+      for long in [true, false] {
+        let s = prefixed(t, read, long)
+        let cs: Array[Char] = s.chars().collect()
+        let mut ok = s.len() == cs.len() && s.get(cs.len()) == None
+        for i in 0..<cs.len() { ok = ok && s.get(i) == Some(cs[i]) }
+        println((ok, s.len(), s.byte_len(), s.get(4), s.get(130), s.get(152), s.get(153), s.substring(124, 134), s.push_char('z').len()))
+      }
+    }
+  }
+}
+
+fn arrays() effects { Console } {
+  let xs: Array[Int] = Array.with_capacity(16)
+  println((xs, xs.len(), xs == [], [] == xs, xs.is_empty(), xs.first(), xs.get(0)))
+  println((xs.iter().map(fn(x) { x + 1 }).collect(), xs.sorted(), xs.reverse(), xs.concat([1]), [1].concat(xs), xs[0..<0], xs.insert(0, 9), xs.iter().collect()))
+  let mut a = xs.push(1)
+  let b = xs.push(2)
+  let c = a
+  a = a.push(3)
+  println((xs, a, b, c, a.pop(), xs.pop()))
+  let texts: Array[String] = Array.with_capacity(3)
+  println((texts, texts.join(","), texts.push("é"), texts.concat(["a", "b"]), texts.insert(0, "i")))
+  let rows: Array[Row] = Array.with_capacity(3)
+  let one = rows.push(Row { id: 1, x: 1.5, name: "r" })
+  println((rows, one, one.push(Row { id: 2, x: 2.5, name: "s" }).iter().map(fn(r) { r.name }).collect()))
+  // The first element may be the smallest variant of its enum.
+  println(fill(2, 6, node))
+  let mut grid: Array[Array[Int]] = Array.with_capacity(3)
+  for i in 0..<5 { grid = grid.push(fill(i, i, fn(j) { j })) }
+  grid = grid.set(4, grid[4].push(9))
+  println(grid)
+  let zs: Array[Complex[F64]] = Array.with_capacity(4)
+  let two = zs.push(Complex(1.0, 2.0)).push(Complex(3.0, -4.0))
+  println((zs, zs.len(), zs == [], zs.reverse(), zs.concat(two), two.concat(zs), two[0..<0], two[0..<0].push(Complex(5.0, 6.0)), two))
+}
+
+fn guarded(n: Int) -> Int effects { Console } {
+  let mut s = String.with_capacity(20)
+  let mut xs: Array[String] = Array.with_capacity(20)
+  defer { println((s, xs)) }
+  for i in 0..<n {
+    s = s.push_char('d')
+    xs = xs.push(s)
+    if i == 2 {
+      return s.len()
+    }
+  }
+  -1
+}
+
+fn main() effects { Console } {
+  for cap in [0, 1, 23, 24, 25, 255, 256, 257, 5000] { empty_text(cap) }
+  let mut ok = true
+  for cap in [0, 1, 23, 24, 25, 255, 256, 257, 1000] {
+    for n in [0, 1, 2, 9, 10, 24, 25, 26, 102, 103, 104, 256, 257, 700] {
+      let s = text(cap, n)
+      ok = ok && s == plain(n) && s.len() == n && s.chars().collect() == plain(n).chars().collect()
+    }
+  }
+  println(ok)
+  owners()
+  prefixes()
+  arrays()
+  println((same(fn(i) { i }), same(fn(i) { i.to_f64() / 2.0 }), same(fn(i) { i % 3 == 0 }), same(fn(i) { if i % 2 == 0 { 'a' } else { '式' } })))
+  println((same(fn(i) { "s" + i.to_string() }), same(fn(i) { (i, i + 1) }), same(fn(i) { Dot { x: i, y: -i } }), same(fn(i) { Row { id: i, x: 0.5, name: i.to_string() } })))
+  println((same(node), same(fn(i) { if i % 2 == 0 { Some(i) } else { None } }), same(fn(i) { [i, i] }), same(fn(i) { Some("o" + i.to_string()) })))
+  println((guarded(2), guarded(9)))
+}

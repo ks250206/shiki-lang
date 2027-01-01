@@ -12,7 +12,8 @@ enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_UNIQUE, SEQ_UNIQUE_KEYED, SEQ_PERMUTATION,
        SEQ_HEAP_DIRECTION, SEQ_HEAP_RISE, SEQ_HEAP_SINK, SEQ_HEAP_SORTED,
        SEQ_HEAP_KEY_DIRECTION, SEQ_HEAP_PUSH_KEYED, SEQ_CHECKED_ARRAY,
-       SEQ_JSON_DOM, SEQ_JSON_QUOTE, SEQ_REGEX_GROUPS };
+       SEQ_JSON_DOM, SEQ_JSON_QUOTE, SEQ_REGEX_GROUPS,
+       SEQ_RESERVE_TEXT, SEQ_RESERVE_ARRAY };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -237,7 +238,7 @@ static int seq_permute(Frame *f, const Site *s, Slot xs, SeqKey *order, size_t n
     size_t width = lane_width(xs);
     h = simd_packed(f, n, width, storage(xs.owner));
     if (!h) goto done;
-    if (pair_storage(xs)) h->depth = 2;
+    if (n && pair_storage(xs)) h->depth = 2;
     for (size_t i = 0; i < n; ++i)
       memcpy((char *)h->fields + i * width, (const char *)xs.ptr + order[i].at * width, width);
   } else if (n && logical_field(xs, 0).kind == INTEGER) {
@@ -1003,10 +1004,11 @@ static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   } else {
     h = d ? simd_packed(f, n, width, d) : simd_new(f, n);
     if (!h) return -1;
-    if (d == complex_lanes) h->depth = 2;
     if (a.owner && !unique(a.owner)) cow(f->counts, a.u.len * width);
     seq_append(f, h, 0, a);
   }
+  // Lanes have no child Slots for seq_append to see. `b` is not empty.
+  if (d == complex_lanes) h->depth = 2;
   seq_append(f, h, a.u.len, b);
   simd_array(f, s, h, n);
   return 1;
@@ -2561,6 +2563,46 @@ static U seq_checked_array(Context *ctx, Frame *f, const Site *s, Slot a) {
 }
 #endif
 
+#ifndef SHIKI_NO_RESERVE
+/* `String.with_capacity` and `Array.with_capacity` after their bounds check
+   (issue #1258). The result is an ordinary empty value with one owner, so an
+   append finds the room and nothing else can tell it from "" or []. The hint
+   never fails: without memory the prelude returns the plain empty value. */
+static int seq_reserve_text(Frame *f, const Site *s, size_t n) {
+  Header *h = allocate_built(f, n);
+  if (!h) return 0;
+  buffer(h)->text_len = 0;
+  f->slots[s->dst] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields};
+  return 1;
+}
+
+/* `layout` has the stride of an element above its Slot kind, or above zero
+   if only the element itself selects its storage. Such an array starts with
+   Slots and `write_compact` adopts the block for the first element. */
+static int seq_reserve_array(Frame *f, const Site *s, size_t n, int64_t layout) {
+  size_t stride = (size_t)layout >> 8;
+  U kind = (U)layout & 255;
+  // Values on a derivative tape are Slots with an index, never lanes.
+  if (!stride || n > SIZE_MAX / stride - sizeof(Slot) || f->chunk->tape) return 0;
+  Header *h;
+  if (!kind) {
+    h = allocate_lanes(f, (n * stride + sizeof(Slot) - 1) / sizeof(Slot), sizeof(Slot));
+  } else {
+    h = allocate_lanes(f, n, stride);
+    if (h && kind == TEXT)
+      *h->desc = (Desc){.storage = STRINGS, .stride = sizeof(View), .alignment = 8, .refs = 1};
+    else if (h)
+      h->desc->storage = integer_lanes(kind) ? integer_lanes(kind) :
+          kind == FLOAT64 ? wide_lanes : kind == FLOAT32 ? f32_lanes : complex_lanes;
+  }
+  if (!h) return 0;
+  buffer(h)->text_len = 0;
+  h->depth = 1;
+  f->slots[s->dst] = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields};
+  return 1;
+}
+#endif
+
 static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   if (!s->n) return SIMD_FALLBACK;
   Slot a = f->slots[s->ids[0]];
@@ -2578,6 +2620,16 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
 #endif
   size_t n;
   int ok = 0;
+#ifndef SHIKI_NO_RESERVE
+  if (op == SEQ_RESERVE_TEXT || op == SEQ_RESERVE_ARRAY) {
+    // Zero needs no buffer, and the prelude has rejected everything else.
+    if (s->n != 1 || a.word <= 0 || a.word > 16777216) return SIMD_FALLBACK;
+    n = (size_t)a.word;
+    ok = op == SEQ_RESERVE_TEXT ? seq_reserve_text(f, s, n)
+                                : seq_reserve_array(f, s, n, f->slots[s->dst].word);
+    return ok ? 0 : SIMD_FALLBACK;
+  }
+#endif
 #ifndef SHIKI_NO_CRC32
   if (op == SEQ_CRC32 && s->n == 1 && (a.kind == ARRAY || a.kind == BYTE_ARRAY)) {
     f->slots[s->dst] = seq_crc32(a);

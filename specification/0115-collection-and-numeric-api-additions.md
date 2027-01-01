@@ -16,7 +16,10 @@
 - `split_at(i)` は `0 <= i <= len` で `(先頭 i 個, 残り)`。範囲外は `SHK-R007`。`rotate_left(n)` と `rotate_right(n)` は `Int.rotate_left` と同じく長さで割った非負の剰余で回し、すべての `n` を受け付ける。空配列はそのまま。
 - `fill(x)` は同じ長さですべて `x`、`is_sorted()` は `sorted()` と同じ順序（利用者の `Ord` を含む）で隣り合う要素が降順になっていないか、`flatten()` は `Array[Array[T]]` を1段つなぐ。
 - `Array.filled(n, x)` と `Array.from_fn(n, f)` は長さ `0..=1048576` を受け付け、範囲外は `SHK-R007`「invalid array length: expected 0..=1048576」。`from_fn` は `f(0)` から順に呼ぶ。
-- `Array.with_capacity(n)`（issue #1124）は空の配列を返す。`n` は `Array.filled` と同じ範囲（[ADR 0221](0221-larger-standard-library-limits.md)の `0..=16777216`）で、範囲外は同じ `SHK-R007`。容量は観測できないヒントで、値は `[]` と等しい。インタプリタは最初の `push` で容量を確保する（1,048,576 要素まで）。ほかのターゲットは `n` を検証して空の配列を返す。Runtime ABI に容量を渡す関数を加えないためである。
+- `Array.with_capacity(n)`（issue #1124）は空の配列を返す。`n` は `Array.filled` と同じ範囲（[ADR 0221](0221-larger-standard-library-limits.md)の `0..=16777216`）で、範囲外は同じ `SHK-R007`。容量は観測できないヒントで、値は `[]` と等しい。インタプリタは最初の `push` で容量を確保する（1,048,576 要素まで）。Native は `n` 要素の領域を 1 回で確保する（issue #1258）。JS と Wasm は `n` を検証して空の配列を返す。
+- `String.with_capacity(n)`（issue #1258）は空の文字列を返す。`n` は UTF-8 のバイト数で、範囲は `0..=16777216`、範囲外は `SHK-R007`。容量は観測できないヒントで、値は `""` と等しい。Native だけが領域を確保し、ほかのターゲットは `n` を検証して `""` を返す。
+- `s.push_char(c)`（issue #1258）は `s + c.to_string()` と同じ値を返す。Native は、`s` をほかの値が参照せず領域に余りがあれば、その場に書き足す。
+- Native の確保は `sequence.c` の非公開のカーネルで行い、Runtime ABI に関数を加えない。メモリが足りなければヒントを無視し、失敗にはしない。レコードなど最初の要素まで表現が決まらない配列は、最初の `push` が同じ領域の要素幅を決める。
 
 ### イテレータ
 
