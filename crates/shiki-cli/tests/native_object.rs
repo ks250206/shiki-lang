@@ -329,7 +329,7 @@ exec {real} "$@"
     fs::write(bin.join("clang"), "#!/bin/sh\n/bin/sleep 600\n").unwrap();
     let start = std::time::Instant::now();
     assert_eq!(used(None), "link cc\n");
-    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    assert!(start.elapsed() < std::time::Duration::from_secs(120));
     // An object needs no C compiler, so nothing waits for this one.
     let probed = dir.join("probed");
     let script = format!("#!/bin/sh\n: > '{}'\n", probed.display());

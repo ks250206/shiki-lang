@@ -13,8 +13,11 @@ use std::{
 /// real driver when Stage 2 runs this one. No `CC` or `--cc` has this name.
 pub const DEFERRED: &str = "default C compiler";
 
-/// The limit for everything that one probe runs.
-pub(crate) const PROBE_LIMIT: Duration = Duration::from_secs(3);
+/// The limit for everything that one probe runs. It only has to end a driver
+/// that hangs. A probe takes a tenth of a second, but far longer on a loaded
+/// machine with a cold disk, and a slow probe must not change the driver:
+/// equal builds would then differ.
+pub(crate) const PROBE_LIMIT: Duration = Duration::from_secs(30);
 
 /// Clang on Windows and on a Linux host where it works, otherwise `cc`.
 /// Clang copies the 48-byte values of the runtime better than GCC, which is
@@ -228,6 +231,17 @@ mod tests {
                 install(dir, 0o755, &working(&host, flags));
                 assert!(!accepted(), "{missing}");
             }
+        }
+
+        /// A busy CI machine needed more than the former limit of 3 seconds
+        /// for some builds, which then took cc and differed from the others.
+        #[test]
+        fn waits_for_a_clang_on_a_busy_machine() {
+            let tmp = tempfile::tempdir().unwrap();
+            let host = format!("{}-pc-linux-gnu", std::env::consts::ARCH);
+            let slow = format!("/bin/sleep 4\n{}", working(&host, ""));
+            install(tmp.path(), 0o755, &slow);
+            assert!(clang_builds_for_host(Some(tmp.path().as_os_str()), PROBE_LIMIT).is_some());
         }
 
         #[test]
