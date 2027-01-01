@@ -1348,15 +1348,66 @@ fn generate_internal<M: Module>(
     } else {
         program
     };
-    let plan = check_with(
-        program,
-        config,
-        policy,
-        bootstrap,
-        ["shiki_rt_perform", "shiki_rt_task"]
-            .iter()
-            .any(|name| m.get_name(name).is_some()),
-    )?;
+    let user_host = ["shiki_rt_perform", "shiki_rt_task"]
+        .iter()
+        .any(|name| m.get_name(name).is_some());
+    let mut plan = check_with(program, config, policy, bootstrap, user_host)?;
+    let conventions = |p: &ir::Program<ir::core::Function>,
+                       plans: &[abi::Frame],
+                       adapter: &dyn Fn(usize) -> bool| {
+        emit::slots::conventions(
+            p,
+            config.option_repr && policy.heap_calls,
+            plans,
+            policy.composite_calls,
+            matches!(
+                loop_mode,
+                emit::slots::LoopMode::SlotBaseline | emit::slots::LoopMode::DotF64x2
+            ),
+            adapter,
+        )
+    };
+    let max_results = direct_result_limit(&m.isa().triple().to_string());
+    // Separate the records that leave their boxes from those that cannot. The
+    // tape of an AD module follows the original records.
+    let split = if !bootstrap
+        && lowered.is_none()
+        && config.option_repr
+        && policy.composite_calls
+        && policy.heap_calls
+        && policy.rc_elision
+    {
+        emit::slots::split(
+            program.program(),
+            &plan.functions,
+            |p, plans, unbox| {
+                let calls = conventions(p, plans, &|_| false);
+                if unbox {
+                    emit::slots::direct_calls(p, calls, max_results, plans, true)
+                } else {
+                    (calls, vec![], Default::default())
+                }
+            },
+            |core| {
+                let verified = ir::verify(core).ok()?;
+                check_with(&verified, config, policy, bootstrap, user_host).ok()
+            },
+            |plan| &plan.functions,
+        )
+    } else {
+        None
+    };
+    let split_core;
+    let split_verified;
+    let program = if let Some((core, planned)) = split {
+        split_core = core;
+        plan = planned;
+        split_verified = ir::verify(&split_core)
+            .map_err(|errors| Error::Unsupported(Unsupported::unverified(&errors)))?;
+        &split_verified
+    } else {
+        program
+    };
     if bootstrap {
         let mut sig = m.make_signature();
         sig.params
@@ -1454,17 +1505,14 @@ fn generate_internal<M: Module>(
     });
     if out.slots {
         emit::slots::imports(m, config.value_ops)?;
-        let (calls, fields) = emit::slots::direct_calls(
+        let (calls, fields, _) = emit::slots::direct_calls(
             program.program(),
-            config.option_repr && policy.heap_calls,
-            direct_result_limit(&m.isa().triple().to_string()),
+            conventions(program.program(), &plan.functions, &|n| {
+                rt.adapters.contains_key(&n)
+            }),
+            max_results,
             &plan.functions,
             policy.composite_calls,
-            matches!(
-                loop_mode,
-                emit::slots::LoopMode::SlotBaseline | emit::slots::LoopMode::DotF64x2
-            ),
-            |n| rt.adapters.contains_key(&n),
         );
         rt.fields = fields;
         if refusal::enabled() {

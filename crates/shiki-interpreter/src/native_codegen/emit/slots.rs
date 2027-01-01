@@ -30,11 +30,13 @@ mod probes;
 mod project;
 mod reach;
 mod scalar;
+mod split;
 mod stack;
+pub(in crate::native_codegen) use split::split;
 mod stores;
 mod version;
 pub use direct::Exclusion;
-pub(in crate::native_codegen) use direct::{DirectCall, direct_calls};
+pub(in crate::native_codegen) use direct::{DirectCall, conventions, direct_calls};
 pub use map::SlotStats;
 pub(in crate::native_codegen) use map::report;
 use map::{Copies, Facts, SlotId, SlotMap};
@@ -3187,10 +3189,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 } else if let Some(&n) = row_reads.views.get(&d.id) {
                     s.row_view(d.id, source, offset, n);
                 } else {
-                    let fields = &row_reads.scalar[&d.id];
-                    if !fields.is_empty() {
-                        s.row_fields(source, offset, fields);
-                    }
+                    s.row_snapshot(d.id, source, offset, &row_reads);
                 }
                 if layout.is_some() {
                     s.release_last(inst, step);

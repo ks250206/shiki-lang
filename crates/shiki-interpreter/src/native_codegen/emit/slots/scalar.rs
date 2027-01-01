@@ -1304,7 +1304,8 @@ impl<M: Module> Slots<'_, '_, M> {
 
     // The array may have widened to Slots. In that case the child itself
     // may be typed or Slot-backed. Resolve both strides once per index.
-    fn row_data(&mut self, source: ValueId, at: Value) -> (Value, Value) {
+    // A row of a packed type has one word per field in either case.
+    fn row_data(&mut self, source: ValueId, at: Value, packed: bool) -> (Value, Value) {
         use shiki_rt::layout::{H_DESC, ROWS, STORAGE, TYPED};
         let owner = self.load(source, OWNER, I64);
         let base = self.load(source, PTR, I64);
@@ -1324,6 +1325,11 @@ impl<M: Module> Slots<'_, '_, M> {
         b.switch_to_block(fallback);
         let child = b.ins().load(I64, flags, row, OWNER);
         let ptr = b.ins().load(I64, flags, row, PTR);
+        if packed {
+            b.ins().jump(join, &[ptr.into(), eight.into()]);
+            b.switch_to_block(join);
+            return (data, eight);
+        }
         let desc = b.ins().load(I64, flags, child, H_DESC);
         let kind = b.ins().uload8(I32, flags, desc, STORAGE);
         let diff = b.ins().iadd_imm_s(kind, -i64::from(TYPED));
@@ -1340,7 +1346,7 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn tuple_words(&mut self, id: ValueId, source: ValueId, at: Value, n: usize) {
-        let (data, stride) = self.row_data(source, at);
+        let (data, stride) = self.row_data(source, at, false);
         let b = &mut self.body.b;
         let words = (0..n)
             .map(|k| {
@@ -1365,8 +1371,14 @@ impl<M: Module> Slots<'_, '_, M> {
         b.ins().uextend(I64, equal)
     }
 
-    pub(super) fn row_fields(&mut self, source: ValueId, at: Value, fields: &[(ValueId, usize)]) {
-        let (data, stride) = self.row_data(source, at);
+    pub(super) fn row_fields(
+        &mut self,
+        id: ValueId,
+        source: ValueId,
+        at: Value,
+        fields: &[(ValueId, usize)],
+    ) {
+        let (data, stride) = self.row_data(source, at, self.packed.contains(&id));
         let b = &mut self.body.b;
         let flags = MemFlagsData::new();
         for &(dst, k) in fields {

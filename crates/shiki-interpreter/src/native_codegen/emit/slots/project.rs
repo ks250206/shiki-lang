@@ -378,6 +378,9 @@ fn record(p: &Program<Function>, ty: &IrTy) -> bool {
 #[derive(Default)]
 pub(super) struct Reads {
     pub scalar: BTreeMap<ValueId, Vec<(ValueId, usize)>>,
+    /// Child records of such a row, or of a child, of which only fields are
+    /// read as well. Their scalars are part of the same snapshot.
+    pub children: BTreeMap<ValueId, Vec<(ValueId, usize)>>,
     pub loaded: BTreeSet<ValueId>,
     pub views: BTreeMap<ValueId, usize>,
     pub tuples: BTreeMap<ValueId, usize>,
@@ -428,6 +431,63 @@ fn projection_call(p: &Program<Function>, op: &Op, v: ValueId, budget: &mut usiz
         }
     }
     true
+}
+
+/// The records inside the elements in `rows` of which only fields are read,
+/// for elements without any other use. They need no reference of their own.
+fn nested_rows(
+    p: &Program<Function>,
+    f: &Function,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+    rows: &BTreeMap<ValueId, (ValueId, usize)>,
+) -> BTreeSet<ValueId> {
+    let mut parents = BTreeMap::new();
+    let mut invalid = BTreeSet::new();
+    for b in &f.blocks {
+        for i in &b.instructions {
+            match i.op {
+                Op::Field(..) if regs.contains_key(&i.result.id) => {}
+                Op::Field(x, _) if named(p, &i.result.ty).is_some() => {
+                    parents.insert(i.result.id, x);
+                }
+                _ => invalid.extend(ir::seq::operands(&i.op)),
+            }
+        }
+        invalid.extend(ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind));
+    }
+    // One other use of a child or of its parent needs the whole element.
+    let mut pending: Vec<_> = invalid.iter().copied().collect();
+    while let Some(v) = pending.pop() {
+        if let Some(&x) = parents.get(&v)
+            && invalid.insert(x)
+        {
+            pending.push(x);
+        }
+    }
+    let inside = |mut v: ValueId| {
+        while let Some(&x) = parents.get(&v) {
+            if invalid.contains(&v) {
+                return false;
+            }
+            v = x;
+        }
+        rows.contains_key(&v) && !invalid.contains(&v)
+    };
+    parents.keys().copied().filter(|&v| inside(v)).collect()
+}
+
+/// The fields of an ordinary record.
+fn named<'a>(p: &'a Program<Function>, ty: &IrTy) -> Option<&'a [ir::Field]> {
+    let IrTy::Adt(id, _) = ty else { return None };
+    let adt = &p.adts[id.0];
+    let Shape::Record(fields) = &adt.shape else {
+        return None;
+    };
+    let plain = !adt.has_reserved_name()
+        && !fields
+            .iter()
+            .any(|f| matches!(f.item.name.as_str(), "0" | "@inner"));
+    plain.then_some(fields)
 }
 
 // Snapshot both indexed tuples in registers at their original bounds
@@ -508,13 +568,7 @@ pub(super) fn projections(
         }
         if let Op::Index(source, index) = i.op
             && regs.contains_key(&index)
-            && record(p, &i.result.ty)
-            && let IrTy::Adt(id, _) = i.result.ty
-            && !p.adts[id.0].has_reserved_name()
-            && let Shape::Record(fields) = &p.adts[id.0].shape
-            && !fields
-                .iter()
-                .any(|f| matches!(f.item.name.as_str(), "0" | "@inner"))
+            && let Some(fields) = named(p, &i.result.ty)
         {
             reads.scalar.insert(i.result.id, Vec::new());
             arrays.insert(i.result.id, (source, fields.len()));
@@ -523,6 +577,7 @@ pub(super) fn projections(
     if arrays.is_empty() && reads.scalar.is_empty() {
         return reads;
     }
+    let nested = nested_rows(p, f, regs, &arrays);
     let mut call_budget = 256;
     for b in &f.blocks {
         for i in &b.instructions {
@@ -530,7 +585,13 @@ pub(super) fn projections(
                 if regs.contains_key(&i.result.id) {
                     if let Some(fields) = reads.scalar.get_mut(&x) {
                         fields.push((i.result.id, k.0));
+                    } else if nested.contains(&x) {
+                        reads.scalar.insert(x, vec![(i.result.id, k.0)]);
                     }
+                } else if nested.contains(&i.result.id) {
+                    let children = reads.children.entry(x).or_default();
+                    children.push((i.result.id, k.0));
+                    reads.loaded.insert(i.result.id);
                 } else {
                     reads.scalar.remove(&x);
                 }
@@ -595,6 +656,52 @@ impl<M: Module> Slots<'_, '_, M> {
     /// Projection-only records have three lanes in both calling conventions.
     /// The owner of an embedded row is the array, even for a nonzero slice.
     pub(super) fn row_view(&mut self, id: ValueId, source: ValueId, at: Value, n: usize) {
+        let (h, data) = self.row_owner(source, at);
+        let len = self.body.b.ins().iconst(I64, n as i64);
+        if !self.loans.contains(&id) {
+            self.retain_owner(h);
+        }
+        if self.heap.is_some() {
+            self.bind(id, direct::Pass::Boxed(5), &[h, data, len]);
+        } else {
+            let out = self.address(id);
+            let zero = self.body.b.ins().iconst(I64, 0);
+            self.fill(out, 5, 0, zero, [h, data, len]);
+            self.mark_loan(id, out);
+        }
+    }
+
+    /// Load the scalars of an element and of the records inside it. Nothing
+    /// can change or release them between the check of the index and the loads.
+    pub(super) fn row_snapshot(&mut self, id: ValueId, source: ValueId, at: Value, reads: &Reads) {
+        if !reads.children.contains_key(&id) {
+            let fields = &reads.scalar[&id];
+            if !fields.is_empty() {
+                self.row_fields(id, source, at, fields);
+            }
+            return;
+        }
+        let mut pending = vec![(id, self.row_owner(source, at))];
+        while let Some((id, (owner, ptr))) = pending.pop() {
+            for &(dst, k) in reads.scalar.get(&id).into_iter().flatten() {
+                let ty = self.regs[&dst].ty;
+                let value = if self.packed.contains(&id) {
+                    let flags = MemFlagsData::new();
+                    self.body.b.ins().load(ty, flags, ptr, 8 * k as i32)
+                } else {
+                    self.record_scalar(owner, ptr, k, ty)
+                };
+                self.define(dst, value);
+            }
+            for &(dst, k) in reads.children.get(&id).into_iter().flatten() {
+                let lanes = self.record_view(owner, ptr, k);
+                pending.push((dst, (lanes[0], lanes[1])));
+            }
+        }
+    }
+
+    /// The owner and the fields of an element.
+    fn row_owner(&mut self, source: ValueId, at: Value) -> (Value, Value) {
         use scalar::{LANE_WIDTH, OWNER, PTR, STRIDE};
         let owner = self.load(source, OWNER, I64);
         let ptr = self.load(source, PTR, I64);
@@ -615,18 +722,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let fields = b.ins().load(I64, flags, row, PTR);
         b.ins().jump(join, &[child.into(), fields.into()]);
         b.switch_to_block(join);
-        let len = b.ins().iconst(I64, n as i64);
-        if !self.loans.contains(&id) {
-            self.retain_owner(h);
-        }
-        if self.heap.is_some() {
-            self.bind(id, direct::Pass::Boxed(5), &[h, data, len]);
-        } else {
-            let out = self.address(id);
-            let zero = self.body.b.ins().iconst(I64, 0);
-            self.fill(out, 5, 0, zero, [h, data, len]);
-            self.mark_loan(id, out);
-        }
+        (h, data)
     }
 }
 

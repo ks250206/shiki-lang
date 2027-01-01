@@ -69,7 +69,8 @@ fn emit_in_child() {
         .collect();
     // SAFETY: the vector outlives the call and the parent owns the directory.
     let status = unsafe { shiki_compiler::shiki_emit_v1(path.as_ptr(), path.len()) };
-    assert_eq!(status, 0);
+    let error = fs::read_to_string(Path::new(&dir).join("error.txt"));
+    assert_eq!(status, 0, "{error:?}");
 }
 
 fn ok(cmd: &mut Command) -> Output {
@@ -79,12 +80,16 @@ fn ok(cmd: &mut Command) -> Output {
 }
 
 fn emit(dir: &Path, core: &str, disable: &str) {
+    emit_without(dir, core, ("SHIKI_NATIVE_OPT_DISABLE", disable));
+}
+
+fn emit_without(dir: &Path, core: &str, (passes, disable): (&str, &str)) {
     fs::create_dir(dir).unwrap();
     fs::write(dir.join("core.json"), core).unwrap();
     ok(Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "emit_in_child"])
         .env(CHILD, dir)
-        .env("SHIKI_NATIVE_OPT_DISABLE", disable));
+        .env(passes, disable));
 }
 
 /// Relocations to one runtime entry point.
@@ -194,12 +199,7 @@ fn stacks(flags: &[&str]) {
             assert!(!stderr.contains("Sanitizer"), "{name}: {stderr}");
             assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{name}");
             if counts {
-                let count = |key| count(&stderr, key);
-                assert_eq!(count("alloc_count="), count("free_count="));
-                assert_eq!(
-                    count("alloc_count=") + count("retain_count="),
-                    count("release_count=")
-                );
+                balanced(&stderr);
             }
         }
     }
@@ -209,6 +209,118 @@ fn count(stderr: &str, key: &str) -> u64 {
     let tail = stderr.split(key).nth(1).unwrap();
     let digits = tail.split(|c: char| !c.is_ascii_digit()).next();
     digits.unwrap().parse().unwrap()
+}
+
+fn execute(dir: &Path, flags: &[&str]) -> (Option<i32>, String, String) {
+    let exe = dir.join("app");
+    ok(Command::new("cc")
+        .current_dir(dir)
+        .args(["-std=c99", "-DSHIKI_EXPECTED_ABI=4"])
+        .args(flags)
+        .args(["program.o", "runtime.c", "-lm", "-o"])
+        .arg(&exe));
+    let out = Command::new(&exe)
+        .env("SHIKI_BACKTRACE", "full")
+        .env("SHIKI_NATIVE_COUNTS", "1")
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+/// No reference leaks or dies twice. Returns the number of allocations.
+fn balanced(stderr: &str) -> u64 {
+    let count = |key| count(stderr, key);
+    let allocations = count("alloc_count=");
+    assert_eq!(allocations, count("free_count="));
+    assert_eq!(
+        allocations + count("retain_count="),
+        count("release_count=")
+    );
+    allocations
+}
+
+/// Issue #1244: records of 18 scalars cross calls partly on the stack, rows
+/// split at the index, and only the uses that need a box build one.
+const AGGREGATES: &str = r#"struct V { x: F64, y: F64, z: F64 }
+struct Hit { at: V, n: V, hue: V, t: F64, id: Int, lit: Bool, w: F32, eye: V, k: Int, q: F64 }
+struct Ball { at: V, r: F64, hue: V }
+fn add(a: V, b: V) -> V { V { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+fn dot(a: V, b: V) -> F64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn hit(b: Ball, eye: V, i: Int) -> Hit {
+  let t = dot(b.at, eye) - b.r
+  Hit {
+    at: add(b.at, eye), n: V { x: t, y: -t, z: 0.5 }, hue: add(b.hue, b.hue), t: t, id: i,
+    lit: i % 2 == 0, w: 0.5.to_f32(), eye: add(eye, eye), k: 7 - i, q: -0.0
+  }
+}
+fn shade(d: Int, h: Hit) -> F64 {
+  if d > 0 { return shade(d - 1, h) + dot(h.n, h.hue) }
+  let part = 840 / h.k
+  let base = if h.lit { dot(h.at, h.eye) } else { h.t + h.w.to_f64() }
+  base + part.to_f64() + h.q
+}
+fn show(h: Hit, names: Array[String]) -> Hit effects { Console } {
+  let name = names[h.id % 3] + "!"
+  defer { println(name) }
+  println(h)
+  h
+}
+fn main() effects { Console } {
+  let v = V { x: 1.0, y: 0.25, z: -2.0 }
+  let scene = [Ball { at: v, r: 0.5, hue: v }, Ball { at: add(v, v), r: 1.5, hue: v }]
+  let names = ["a" + "b", "c" + "d", "e" + "f"]
+  let mut kept: Array[Hit] = []
+  let mut sum = 0.0
+  for i in 0..<9 {
+    let h = hit(scene[i % 2], add(v, V { x: i.to_f64(), y: 0.0, z: 1.0 }), i)
+    if i == 3 { kept = kept.push(show(h, names)) }
+    sum = sum + shade(i % 3, h)
+    println(sum)
+  }
+  println(kept)
+}
+"#;
+
+fn aggregates(flags: &[&str]) {
+    let ast = shiki_syntax::parse(AGGREGATES).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut expected = vec![];
+    let error = checked.run(&mut expected).unwrap_err();
+    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let sources = vec![("main.shiki", AGGREGATES); core.source_file_count];
+    let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut seen = vec![];
+    for (name, disable) in [("off", "composite-calls"), ("on", "")] {
+        let dir = tmp.path().join(name);
+        emit_without(&dir, &input, ("SHIKI_OPT_DISABLE", disable));
+        let (status, stdout, stderr) = execute(&dir, flags);
+        assert_ne!(status, Some(0));
+        assert_eq!(stdout.as_bytes(), expected, "{stdout}");
+        assert!(stderr.contains(error.code), "{stderr}");
+        assert!(!stderr.contains("runtime error"), "{stderr}");
+        seen.push(balanced(&stderr));
+    }
+    assert!(seen[1] < seen[0], "{seen:?}");
+}
+
+#[test]
+fn split_aggregates_agree_in_objects() {
+    aggregates(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn split_aggregates_agree_under_sanitizers() {
+    aggregates(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
 }
 
 fn agree(flags: &[&str]) {
@@ -230,24 +342,7 @@ fn agree(flags: &[&str]) {
         let object = fs::read(dir.join("program.o")).unwrap();
         let generic = calls(&object, "shiki_rt_value");
         let dedicated = calls(&object, "shiki_rt_project") + calls(&object, "shiki_rt_text_eq");
-        let exe = dir.join("app");
-        ok(Command::new("cc")
-            .current_dir(&dir)
-            .args(["-std=c99", "-DSHIKI_EXPECTED_ABI=4"])
-            .args(flags)
-            .args(["program.o", "runtime.c", "-lm", "-o"])
-            .arg(&exe));
-        let out = Command::new(&exe)
-            .env("SHIKI_BACKTRACE", "full")
-            .env("SHIKI_NATIVE_COUNTS", "1")
-            .output()
-            .unwrap();
-        let run = (
-            out.status.code(),
-            String::from_utf8(out.stdout).unwrap(),
-            String::from_utf8(out.stderr).unwrap(),
-        );
-        seen.push((generic, dedicated, run));
+        seen.push((generic, dedicated, execute(&dir, flags)));
     }
     let (generic, dedicated, (status, stdout, stderr)) = &seen[0];
     assert_ne!(*status, Some(0));
@@ -258,12 +353,7 @@ fn agree(flags: &[&str]) {
         stderr.contains("index 4 out of bounds for length 4"),
         "{stderr}"
     );
-    let count = |key| count(stderr, key);
-    assert_eq!(count("alloc_count="), count("free_count="));
-    assert_eq!(
-        count("alloc_count=") + count("retain_count="),
-        count("release_count=")
-    );
+    balanced(stderr);
     for (_, _, run) in &seen[1..] {
         assert_eq!(run, &seen[0].2);
     }

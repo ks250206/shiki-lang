@@ -3,21 +3,31 @@ use super::*;
 use crate::ir::opt::refusal::{self, Reason};
 use direct::Pass;
 
+/// The widest record of a function that has no stack to spare, as well as the
+/// floats in its arguments.
+pub(super) const REGISTER_WORDS: usize = 8;
+/// The widest record, in words, and the most fields of one. Results beyond
+/// the registers use the shared area, arguments the outgoing stack area.
+pub(super) const MAX_WORDS: usize = 32;
+
 /// Each field occupies a contiguous range, in declaration order. A view
 /// contributes its owner, data pointer and length. Restrict this to a single
 /// view so the original ownership plan (one reference per record) still
 /// applies, including to Slot callers that unwind through the runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::native_codegen) struct Fields {
-    ends: [u8; 8],
-    floats: u8,
+    ends: [u8; MAX_WORDS],
+    floats: u32,
     nested: bool,
     pub(super) owner: Option<u8>,
     words: u8,
+    /// The words which cross a call. All of them, except in a parameter of
+    /// which the callee never reads some fields ([`project`]).
+    live: u32,
 }
 
 impl Fields {
-    fn of(p: &Program<Function>, ty: &IrTy, nested: bool) -> Result<Self, Reason> {
+    pub(super) fn of(p: &Program<Function>, ty: &IrTy, nested: bool) -> Result<Self, Reason> {
         let IrTy::Adt(id, args) = ty else {
             return Err("not-a-record");
         };
@@ -25,7 +35,7 @@ impl Fields {
         let Shape::Record(fields) = &adt.shape else {
             return Err("not-a-record");
         };
-        if !(1..=8).contains(&fields.len()) {
+        if !(1..=MAX_WORDS).contains(&fields.len()) {
             return Err("field-count");
         }
         if !matches!(
@@ -35,14 +45,15 @@ impl Fields {
             return Err("boxed-layout");
         }
         let mut shape = Self {
-            ends: [0; 8],
+            ends: [0; MAX_WORDS],
             floats: 0,
             nested: false,
             owner: None,
             words: 0,
+            live: 0,
         };
         for (k, field) in fields.iter().enumerate() {
-            if shape.words == 8 {
+            if usize::from(shape.words) == MAX_WORDS {
                 return Err("word-cap");
             }
             let width = match ir::subst(&field.ty, args) {
@@ -58,7 +69,7 @@ impl Fields {
                     shape.owner = Some(shape.words);
                     3
                 }
-                ty @ IrTy::Adt(..) if !nested => {
+                ty @ IrTy::Adt(..) => {
                     let child = Self::of(p, &ty, true)?;
                     shape.nested = true;
                     shape.floats |= child.floats << shape.words;
@@ -68,24 +79,38 @@ impl Fields {
                     return Err("multiple-owners");
                 }
                 IrTy::Array(_) | IrTy::String | IrTy::Octets => return Err("nested-owner"),
-                IrTy::Adt(..) => return Err("nested-depth"),
                 _ => return Err("field-type"),
             };
             shape.words += width;
-            if shape.words > 8 {
+            if usize::from(shape.words) > MAX_WORDS {
                 return Err("word-cap");
             }
             shape.ends[k] = shape.words;
         }
+        shape.live = mask(0..shape.len());
         Ok(shape)
     }
 
-    fn flat(self) -> bool {
+    pub(super) fn flat(self) -> bool {
         self.owner.is_none() && !self.nested
+    }
+
+    /// A record of scalars only, possibly of such records.
+    pub(super) fn scalar(self) -> bool {
+        self.owner.is_none()
     }
 
     pub(super) fn len(self) -> usize {
         usize::from(self.words)
+    }
+    /// The words which cross a call, in order.
+    pub(super) fn live(self) -> impl Iterator<Item = usize> {
+        (0..self.len()).filter(move |i| self.live & (1 << i) != 0)
+    }
+    /// The position of the owner among the words which cross a call.
+    pub(super) fn owner_lane(self) -> Option<usize> {
+        let owner = self.owner?;
+        Some((self.live & ((1 << owner) - 1)).count_ones() as usize)
     }
     pub(super) fn lane(self, i: usize) -> Type {
         if self.floats & (1 << i) != 0 {
@@ -94,11 +119,15 @@ impl Fields {
             I64
         }
     }
-    fn range(&self, field: usize) -> Option<std::ops::Range<usize>> {
+    pub(super) fn range(&self, field: usize) -> Option<std::ops::Range<usize>> {
         let end = *self.ends.get(field)?;
         let start = field.checked_sub(1).map_or(0, |i| self.ends[i]);
         (end > start).then_some(usize::from(start)..usize::from(end))
     }
+}
+
+fn mask(words: std::ops::Range<usize>) -> u32 {
+    words.fold(0, |m, i| m | 1 << i)
 }
 
 pub(in crate::native_codegen) type Shapes = BTreeMap<ValueId, Fields>;
@@ -145,6 +174,7 @@ pub(super) fn select(
     p: &Program<Function>,
     plans: &[abi::Frame],
     calls: &mut [Result<DirectCall, Exclusion>],
+    narrow: impl Fn(usize) -> bool,
 ) -> Vec<Shapes> {
     let mut graph = Constraints::default();
     let report = refusal::enabled();
@@ -169,6 +199,13 @@ pub(super) fn select(
             let mut candidate = |id, ty: &IrTy| {
                 if plan.values.get(&id) == Some(&Repr::BoxedAdt) {
                     match Fields::of(p, ty, false) {
+                        // Its function has no stack for a wide record.
+                        Ok(shape) if narrow(n) && shape.len() > REGISTER_WORDS => {
+                            if report {
+                                graph.shapeless.insert((n, id), "stack-budget");
+                                refuse(p, n, "stack-budget", ty);
+                            }
+                        }
                         Ok(shape) => {
                             graph.shapes.insert((n, id), shape);
                         }
@@ -205,8 +242,11 @@ pub(super) fn select(
             if bi == 0
                 && let Some(layout) = direct(n)
             {
-                // Keep the existing total argument limit. Bound the FP
-                // register class separately on both SysV and AArch64.
+                // The calling convention passes what exceeds its registers
+                // in the outgoing area of the caller, which `fits_stack`
+                // charges. Only a function that failed there keeps to the
+                // registers: 12 words, with the FP class bounded separately
+                // on both SysV and AArch64.
                 let mut words = 0;
                 let mut floats = 0;
                 for d in &b.params {
@@ -224,9 +264,9 @@ pub(super) fn select(
                     {
                         let extra = shape.len().saturating_sub(pass.lanes().count());
                         let fp = shape.floats.count_ones() as usize;
-                        if words + extra > heap::MAX_ARGUMENT_WORDS {
+                        if narrow(n) && words + extra > heap::MAX_ARGUMENT_WORDS {
                             graph.reject.push((key, "argument-word-cap"));
-                        } else if floats + fp > 8 {
+                        } else if narrow(n) && floats + fp > REGISTER_WORDS {
                             graph.reject.push((key, "float-register-cap"));
                         } else {
                             words += extra;
@@ -377,6 +417,7 @@ pub(super) fn select(
             refuse(p, key.0, "no-direct-boundary", types[key]);
         }
     }
+    let live = project(p, &selected);
     for (n, call) in calls.iter_mut().enumerate() {
         let Ok(call) = call else { continue };
         let Some(layout) = &mut call.heap else {
@@ -391,7 +432,8 @@ pub(super) fn select(
         }
         for (param, d) in call.params.iter_mut().zip(&p.functions[n].blocks[0].params) {
             if let Some(&shape) = selected[n].get(&d.id) {
-                *param = Pass::Fields(shape);
+                let live = live.get(&(n, d.id)).copied().unwrap_or(0);
+                *param = Pass::Fields(Fields { live, ..shape });
             }
         }
         if let Some(&shape) = results[n].and_then(|v| selected[n].get(&v)) {
@@ -415,15 +457,108 @@ fn refuse(p: &Program<Function>, n: usize, why: Reason, ty: &IrTy) {
     });
 }
 
+/// The words of every virtual record that some operation reads, as a least
+/// fixed point over calls and joins. A word which a parameter only forwards to
+/// another unread word stays dead, also around a recursive call.
+fn project(p: &Program<Function>, selected: &[Shapes]) -> BTreeMap<Node, u32> {
+    let mut live = BTreeMap::<Node, u32>::new();
+    let mut changed = true;
+    while std::mem::take(&mut changed) {
+        for (n, f) in p.functions.iter().enumerate() {
+            let shapes = &selected[n];
+            if shapes.is_empty() {
+                continue;
+            }
+            for b in f.blocks.iter().rev() {
+                let mut reads = vec![];
+                let mut read = |v: ValueId, words: u32| {
+                    if words != 0 && shapes.contains_key(&v) {
+                        reads.push(((n, v), words));
+                    }
+                };
+                let demand = |n: usize, v: ValueId| live.get(&(n, v)).copied().unwrap_or(0);
+                let full = |v: &ValueId| shapes.get(v).map_or(0, |s| s.live);
+                let exit = &b.terminator.as_ref().unwrap().kind;
+                for (edge, _) in map::edges(exit) {
+                    let params = &f.blocks[edge.target.0].params;
+                    let explicit = &params[params.len() - edge.args.len()..];
+                    for (&v, d) in edge.args.iter().zip(explicit) {
+                        read(v, demand(n, d.id));
+                    }
+                }
+                // Every caller shares the layout of the result.
+                if let Exit::Return(v) | Exit::Switch { value: v, .. } = exit {
+                    read(*v, full(v));
+                }
+                for i in b.instructions.iter().rev() {
+                    let d = i.result.id;
+                    match &i.op {
+                        Op::Field(v, k) => {
+                            if let Some(range) = shapes.get(v).and_then(|s| s.range(k.0)) {
+                                let words = if shapes.contains_key(&d) {
+                                    demand(n, d) << range.start
+                                } else {
+                                    mask(range)
+                                };
+                                read(*v, words);
+                            }
+                        }
+                        Op::Record(fields) if shapes.contains_key(&d) => {
+                            for &(k, v) in fields {
+                                if let Some(range) = shapes[&d].range(k.0) {
+                                    read(v, (demand(n, d) & mask(range.clone())) >> range.start);
+                                }
+                            }
+                        }
+                        Op::Call {
+                            target: Callee::Direct(id),
+                            args,
+                            ..
+                        } => {
+                            let entry = p.functions[id.0].blocks.first();
+                            let params = entry.into_iter().flat_map(|b| &b.params);
+                            for (&v, d) in args.iter().zip(params) {
+                                if selected[id.0].contains_key(&d.id) {
+                                    read(v, demand(id.0, d.id));
+                                } else {
+                                    read(v, full(&v));
+                                }
+                            }
+                        }
+                        op => {
+                            for v in ir::seq::operands(op) {
+                                read(v, full(&v));
+                            }
+                        }
+                    }
+                }
+                for (key, words) in reads {
+                    let entry = live.entry(key).or_default();
+                    changed |= *entry | words != *entry;
+                    *entry |= words;
+                }
+            }
+        }
+    }
+    // A borrowed or moved reference crosses the call even if nobody reads it.
+    for (n, shapes) in selected.iter().enumerate() {
+        for (&v, shape) in shapes {
+            if let Some(owner) = shape.owner {
+                *live.entry((n, v)).or_default() |= 1 << owner;
+            }
+        }
+    }
+    live
+}
+
 pub(super) type Variables = BTreeMap<ValueId, (Fields, Vec<cranelift_frontend::Variable>)>;
 
 pub(super) fn declare(b: &mut FunctionBuilder<'_>, shapes: &Shapes) -> Variables {
     shapes
         .iter()
         .map(|(&id, &shape)| {
-            let vars = Pass::Fields(shape)
-                .lanes()
-                .map(|ty| b.declare_var(ty))
+            let vars = (0..shape.len())
+                .map(|i| b.declare_var(shape.lane(i)))
                 .collect();
             (id, (shape, vars))
         })
@@ -431,6 +566,34 @@ pub(super) fn declare(b: &mut FunctionBuilder<'_>, shapes: &Shapes) -> Variables
 }
 
 impl<M: Module> Slots<'_, '_, M> {
+    /// The words of an argument which the callee reads.
+    pub(super) fn field_args(&mut self, id: ValueId, shape: Fields) -> Vec<Value> {
+        if self.fields.contains_key(&id) {
+            let lanes = self.field_lanes(id, shape);
+            return shape.live().map(|i| lanes[i]).collect();
+        }
+        debug_assert!(shape.flat());
+        shape
+            .live()
+            .map(|k| self.heap_field(id, k, Pass::Scalar(shape.lane(k)))[0])
+            .collect()
+    }
+
+    /// Define a parameter. No operation reads the words which the caller left
+    /// out, so their value does not matter.
+    pub(super) fn field_entry(&mut self, id: ValueId, shape: Fields, lanes: &[Value]) {
+        let mut all: Vec<_> = (0..shape.len())
+            .map(|i| match shape.lane(i) {
+                F64 => self.body.b.ins().f64const(0.0),
+                _ => self.body.b.ins().iconst(I64, 0),
+            })
+            .collect();
+        for (i, &lane) in shape.live().zip(lanes) {
+            all[i] = lane;
+        }
+        self.bind_fields(id, shape, &all);
+    }
+
     pub(super) fn field_lanes(&mut self, id: ValueId, shape: Fields) -> Vec<Value> {
         if let Some((_, vars)) = self.fields.get(&id) {
             return vars.iter().map(|&v| self.body.b.use_var(v)).collect();

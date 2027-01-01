@@ -373,7 +373,8 @@ fn main() {
 /// need no look at the descriptor. Anything else keeps the look.
 #[test]
 fn only_program_records_have_static_field_offsets() {
-    let looks = |clif: &str| clif.matches("uload8.i32").count();
+    // The guard of a versioned loop looks once, with trusted loads.
+    let looks = |clif: &str| clif.matches("uload8.i32 v").count();
     let read = |fields: usize, ty: &str, extra: &str, use_: &str| {
         let decl: Vec<_> = (0..fields).map(|k| format!("f{k}: Int")).collect();
         let init: Vec<_> = (0..fields).map(|k| format!("f{k}: n + {k}")).collect();

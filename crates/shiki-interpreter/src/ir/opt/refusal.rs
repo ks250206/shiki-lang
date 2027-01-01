@@ -438,15 +438,32 @@ mod tests {
     }
 
     const LARGE: &str = "
-struct Wide { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int }
+struct Wide {
+    f0: Int, f1: Int, f2: Int, f3: Int, f4: Int, f5: Int, f6: Int, f7: Int, f8: Int, f9: Int,
+    f10: Int, f11: Int, f12: Int, f13: Int, f14: Int, f15: Int, f16: Int, f17: Int, f18: Int,
+    f19: Int, f20: Int, f21: Int, f22: Int, f23: Int, f24: Int, f25: Int, f26: Int, f27: Int,
+    f28: Int, f29: Int, f30: Int, f31: Int, f32: Int
+}
 fn turn(w: Wide, n: Int) -> Wide {
     if n == 0 { return w }
     let v = turn(w, n - 1)
-    Wide { a: v.j, b: v.a, c: v.b, d: v.c, e: v.d, f: v.e, g: v.f, h: v.g, i: v.h, j: v.i }
+    Wide {
+        f0: v.f32, f1: v.f0, f2: v.f1, f3: v.f2, f4: v.f3, f5: v.f4, f6: v.f5, f7: v.f6,
+        f8: v.f7, f9: v.f8, f10: v.f9, f11: v.f10, f12: v.f11, f13: v.f12, f14: v.f13,
+        f15: v.f14, f16: v.f15, f17: v.f16, f18: v.f17, f19: v.f18, f20: v.f19, f21: v.f20,
+        f22: v.f21, f23: v.f22, f24: v.f23, f25: v.f24, f26: v.f25, f27: v.f26, f28: v.f27,
+        f29: v.f28, f30: v.f29, f31: v.f30, f32: v.f31
+    }
 }
 fn main() {
-    let w = turn(Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 }, 4)
-    assert w.a + w.b == 15
+    let w = Wide {
+        f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8, f8: 9, f9: 10, f10: 11,
+        f11: 12, f12: 13, f13: 14, f14: 15, f15: 16, f16: 17, f17: 18, f18: 19, f19: 20,
+        f20: 21, f21: 22, f22: 23, f23: 24, f24: 25, f25: 26, f26: 27, f27: 28, f28: 29,
+        f29: 30, f30: 31, f31: 32, f32: 33
+    }
+    let v = turn(w, 4)
+    assert v.f0 + v.f1 == 61
 }
 ";
 
@@ -495,16 +512,32 @@ fn main() { assert pick([4, 3], 3) == 4 }
     /// `Pair` is split in the first round, and then the frame of `turn` is too
     /// large for a direct call. No function is left for a second selection.
     const OVERSIZED: &str = "
-struct Wide { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int }
+struct Wide {
+    f0: Int, f1: Int, f2: Int, f3: Int, f4: Int, f5: Int, f6: Int, f7: Int, f8: Int, f9: Int,
+    f10: Int, f11: Int, f12: Int, f13: Int, f14: Int, f15: Int, f16: Int, f17: Int, f18: Int,
+    f19: Int, f20: Int, f21: Int, f22: Int, f23: Int, f24: Int, f25: Int, f26: Int, f27: Int,
+    f28: Int, f29: Int, f30: Int, f31: Int, f32: Int
+}
 struct Pair { a: Int, b: Int }
 fn turn(w: Wide, p: Pair, n: Int) -> Wide {
     if n == 0 { return w }
     let v = turn(w, Pair { a: p.b, b: p.a }, n - 1)
-    Wide { a: v.j + p.a, b: v.a, c: v.b, d: v.c, e: v.d, f: v.e, g: v.f, h: v.g, i: v.h, j: v.i }
+    Wide {
+        f0: v.f32 + p.a, f1: v.f0, f2: v.f1, f3: v.f2, f4: v.f3, f5: v.f4, f6: v.f5, f7: v.f6,
+        f8: v.f7, f9: v.f8, f10: v.f9, f11: v.f10, f12: v.f11, f13: v.f12, f14: v.f13,
+        f15: v.f14, f16: v.f15, f17: v.f16, f18: v.f17, f19: v.f18, f20: v.f19, f21: v.f20,
+        f22: v.f21, f23: v.f22, f24: v.f23, f25: v.f24, f26: v.f25, f27: v.f26, f28: v.f27,
+        f29: v.f28, f30: v.f29, f31: v.f30, f32: v.f31
+    }
 }
 fn main() {
-    let w = turn(Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 }, Pair { a: 1, b: 2 }, 4)
-    assert w.a > 0
+    let w = Wide {
+        f0: 1, f1: 2, f2: 3, f3: 4, f4: 5, f5: 6, f6: 7, f7: 8, f8: 9, f9: 10, f10: 11,
+        f11: 12, f12: 13, f13: 14, f14: 15, f15: 16, f16: 17, f17: 18, f18: 19, f19: 20,
+        f20: 21, f21: 22, f22: 23, f23: 24, f24: 25, f25: 26, f26: 27, f27: 28, f28: 29,
+        f29: 30, f30: 31, f31: 32, f32: 33
+    }
+    assert turn(w, Pair { a: 1, b: 2 }, 4).f0 > 0
 }
 ";
 
@@ -670,7 +703,11 @@ fn main() { assert turn(Pair { a: 1, b: 2 }, 3).a == 2 }
     #[test]
     fn a_rejected_layout_leaves_no_split_fields() {
         let r = report(OVERSIZED);
-        assert_eq!(count(&r, "direct-call", "turn", "stack-budget"), 1, "{r}");
+        assert_eq!(
+            count(&r, "direct-call", "turn", "aggregate-layout"),
+            1,
+            "{r}"
+        );
         assert_eq!(r["passes"]["direct-call"]["accepted"], 0, "{r}");
         assert_eq!(r["passes"]["fields"]["accepted"], 0, "{r}");
         let functions = r["functions"].as_array().unwrap().iter();
@@ -735,7 +772,7 @@ fn main() { assert first(3) == 3 }
         for (text, turn) in expected.iter().zip([0, 1]) {
             let r: Value = serde_json::from_str(text).unwrap();
             assert_eq!(count(&r, "inline", "turn", "recursive"), turn, "{r}");
-            assert_eq!(count(&r, "direct-call", "turn", "stack-budget"), turn);
+            assert_eq!(count(&r, "direct-call", "turn", "aggregate-layout"), turn);
             let accepted = r["passes"]["inline"]["accepted"].as_u64().unwrap();
             assert_eq!(accepted > 0, turn == 0, "{r}");
             assert!(r["budgets"]["inline-program"].is_object(), "{r}");

@@ -16,6 +16,9 @@ use shiki_interpreter::{
 };
 use shiki_syntax::{Diagnostic, parse};
 
+#[path = "native_cases/aggregates.rs"]
+mod aggregates;
+
 struct Run {
     output: String,
     result: Result<(), Diagnostic>,
