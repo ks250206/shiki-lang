@@ -5,8 +5,12 @@
 
 #[path = "support/array_clif.rs"]
 mod array_clif;
+#[path = "native_general_loops/diamonds.rs"]
+mod diamonds;
 #[path = "native_general_loops/proofs.rs"]
 mod proofs;
+#[path = "native_general_loops/regions.rs"]
+mod regions;
 use array_clif::stride_loads;
 use shiki_interpreter::{
     check,
@@ -70,6 +74,13 @@ fn compare_without(src: &str, error: Option<(&str, &str)>, passes: &str) -> Stri
         clif = jit.clif().to_owned();
     }
     clif
+}
+
+/// The code of the whole pipeline, which reports what it did.
+fn compile(src: &str) -> jit::Jit {
+    let ast = parse(src).unwrap();
+    let checked = check(&ast).unwrap();
+    jit::compile(&checked).unwrap()
 }
 
 fn parity(src: &str) -> String {
@@ -1813,8 +1824,10 @@ fn main() {
 "#,
     );
     // The loop of `last` carries the fields of its record, so none of its rows
-    // leaves. The record itself is built behind the loop (#1244).
-    for (n, rows) in [(0, 0), (1, 1), (2, 0), (3, 0)] {
+    // leaves. The record itself is built behind the loop (#1244). A reference in
+    // a record does not matter to a scalar field (#1245), and neither does a
+    // function without a frame (#1255).
+    for (n, rows) in [(0, 0), (1, 1), (2, 1), (3, 1)] {
         assert_eq!(promoted_rows(&cycles(&clif, n)).len(), rows, "{n}: {clif}");
     }
 }

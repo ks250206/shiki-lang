@@ -15,6 +15,7 @@ use cranelift_module::FuncOrDataId;
 mod chains;
 mod chunks;
 mod depth;
+mod diamond;
 mod direct;
 mod early;
 mod fields;
@@ -39,6 +40,7 @@ mod stores;
 mod version;
 pub use direct::Exclusion;
 pub(in crate::native_codegen) use direct::{DirectCall, conventions, direct_calls};
+pub use general::MODULE_BUDGET as LOOP_COPIES;
 pub use map::SlotStats;
 pub(in crate::native_codegen) use map::report;
 use map::{Copies, Facts, SlotId, SlotMap};
@@ -352,6 +354,9 @@ struct Slots<'a, 'b, M> {
     promoted: version::Promotion,
     /// Emitted (bounds, overflow) checks actually omitted.
     elided: (usize, usize),
+    /// Collects the overflow flags of an arm that may not be taken, instead of
+    /// a trap for each.
+    overflow: Option<Vec<Value>>,
     /// The entry test that still holds at this point.
     entry: Option<SharedEntry>,
     /// The entry tests of the whole activation, see [`Slots::entry_tests`].
@@ -2815,6 +2820,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         proofs,
         promoted: Default::default(),
         elided: (0, 0),
+        overflow: None,
         entry: None,
         tests: BTreeMap::new(),
         room,
@@ -2871,16 +2877,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let tested = !s.tests.is_empty();
     let need =
         |blocks: &mut dyn Iterator<Item = usize>| hoist::need(f, frames.as_ref(), tested, blocks);
-    let loops = if (!frameless || layout.is_some())
-        && !tracking
-        && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
-    {
+    let mut later = BTreeSet::new();
+    let version = |b: &mut FunctionBuilder<'_>, budget: &mut usize, turn: version::Turn<'_>| {
         version::analyze(
-            &mut copying,
+            budget,
             &s.integers,
             p,
             f,
-            &mut s.body.b,
+            b,
             &s.regs,
             &dots,
             matches!(loop_mode, LoopMode::DotF64x2),
@@ -2889,7 +2893,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             &s.proofs,
             |blocks| need(&mut blocks.iter().copied()),
             &facts,
+            turn,
         )
+    };
+    let mut loops = if (!frameless || layout.is_some())
+        && !tracking
+        && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
+    {
+        let turn = version::Turn::First(&mut later);
+        version(&mut s.body.b, &mut copying, turn)
     } else {
         let reason = if frameless { "frameless" } else { "loop-mode" };
         version::refuse_all(f, Pass::CountedLoop, reason, |h| dots.contains_key(&h));
@@ -2897,7 +2909,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     };
     // Other loops that access a dense array through one unchanged buffer. The
     // `bce` switch disables them together with every other range fact.
-    let regions = if !frameless
+    let regions = if (!frameless || layout.is_some())
         && !tracking
         && s.proofs.enabled
         && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
@@ -2911,6 +2923,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             map: &s.map,
             polled: &polled,
             order: &order,
+            pins: s.heap.as_ref().map(|h| &h.pins),
             integers: &s.integers,
             proofs: &s.proofs,
             facts: &facts,
@@ -2918,7 +2931,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         general::analyze(
             &context,
             &mut s.body.b,
-            copying,
+            &mut copying,
+            &mut s.body.rt.loop_copies,
             loops.len(),
             |b| dots.contains_key(&b) || loops.values().any(|l| l.blocks.contains_key(&b)),
             |blocks| need(&mut blocks.iter().copied()),
@@ -2930,6 +2944,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         });
         BTreeMap::new()
     };
+    out.general_copies += regions.len();
+    if !later.is_empty() {
+        let taken = |b| regions.values().any(|r| r.blocks.contains_key(&b));
+        let turn = version::Turn::Second(&later, loops.len() + regions.len(), &taken);
+        loops.extend(version(&mut s.body.b, &mut copying, turn));
+    }
     let mut versioned: BTreeSet<_> = loops
         .values()
         .flat_map(|l| l.blocks.keys().copied())
@@ -3039,6 +3059,22 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             })
             && (frameless || s.map.dead(plan, f, from, ir::BlockId(to), false).is_empty())
     });
+    let diamonds = if tracking
+        || !s.proofs.enabled
+        || !matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
+    {
+        BTreeMap::new()
+    } else {
+        diamond::analyze(&diamond::Context {
+            f,
+            plan,
+            regs: &s.regs,
+            integers: &s.integers,
+            early: &early,
+            map: (!frameless).then_some(&s.map),
+            polled: &polled,
+        })
+    };
     let mut arms = BTreeMap::new();
     for (&head, chain) in &chains {
         for &(_, b) in &chain.cases {
@@ -3266,6 +3302,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     version::Version::General(_) => {
                         let at = s.checked_index(inst, source, index, false, failure)?;
                         s.promoted_store(source, at, value, stores.get(&value));
+                        if layout.is_some() {
+                            s.pass_along(source, d.id);
+                        }
                         continue;
                     }
                     version::Version::Counted(v)
@@ -3992,6 +4031,27 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         switch.set_entry(u128::from(key), arms[&(block, true)]);
                     }
                     switch.emit(&mut s.body.b, value, arms[&(chain.last, false)]);
+                } else if let Some(d) = diamonds.get(&bi)
+                    && chunk.is_none_or(|c| d.blocks().all(|b| c.blocks.contains(&b)))
+                    && let Some(dest) = match (active.map(|v| v.blocks()), free) {
+                        (Some(copy), _) | (None, Some(hoist::Copy { blocks: copy, .. })) => d
+                            .blocks()
+                            .all(|b| copy.contains_key(&b))
+                            .then(|| copy[&d.join]),
+                        // Another loop may start with guards, in front of the
+                        // join or behind this block.
+                        _ => (![bi, d.join].iter().any(|b| {
+                            loops.contains_key(b)
+                                || regions.contains_key(b)
+                                || hoisted.contains_key(b)
+                                || dots.contains_key(b)
+                                || simd_candidates.contains_key(b)
+                        }))
+                        .then(|| blocks[d.join]),
+                    }
+                {
+                    out.selected_branches += 1;
+                    s.select_arms(f, plan, bi, d, [a, b], dest, failure)?;
                 } else {
                     let cond = s.read(*condition);
                     s.body.b.ins().brif(cond, a, &[], b, &[]);
@@ -4140,6 +4200,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 } else if let Some(c) = hoisted.get(&target).filter(|c| !c.blocks.contains_key(&bi))
                 {
                     c.entry
+                } else if let Some(r) = regions.get(&target).filter(|r| r.retried(bi)) {
+                    r.entry
                 } else if let Some(l) = loops
                     .get(&target)
                     .filter(|l| active.is_none() && l.latch == bi)
@@ -4257,10 +4319,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     && !payloads.unused.contains(v)
                     && s.fields.get(v).is_none_or(|(shape, _)| !shape.scalar())
             });
-            // The records of a general copy never had an owner in their Slots.
-            if let Some(version::Version::General(r)) = active {
-                dead.retain(|v| !r.rows.contains_key(v) && !r.children.contains_key(v));
-            }
+            // These never had an owner in their Slots.
+            dead.retain(|v| !s.promoted.unowned.contains(v));
             if edge.src.is_empty() && transfer.acquire.is_empty() {
                 s.forget_literals(&mut dead);
             }
@@ -4345,16 +4405,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             let target = e.target.0;
             // Inside a copy, `continue` above has taken every inner edge. The
-            // latch of an original loop that writes also asks again: a shared
-            // array has its own buffer after the first update.
+            // latch of an original loop may also ask again.
             let dest = if let Some(&dest) = free.and_then(|c| c.blocks.get(&target)) {
                 dest
             } else if let Some(c) = hoisted.get(&target).filter(|c| !c.blocks.contains_key(&bi)) {
                 c.entry
-            } else if let Some(r) = regions
-                .get(&target)
-                .filter(|r| !r.blocks.contains_key(&bi) || !r.writes.is_empty())
-            {
+            } else if let Some(r) = regions.get(&target).filter(|r| r.retried(bi)) {
                 r.entry
             } else if active.is_some() {
                 blocks[target]

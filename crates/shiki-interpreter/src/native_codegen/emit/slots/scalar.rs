@@ -604,6 +604,11 @@ impl<M: Module> Slots<'_, '_, M> {
         span: Span,
         failure: Block,
     ) -> Result<(), Error> {
+        if let Some(flags) = &mut self.overflow {
+            debug_assert_eq!(code, abi::TrapCode::Overflow);
+            flags.push(bad);
+            return Ok(());
+        }
         let ok = self.cold(bad);
         let message = match code {
             abi::TrapCode::Overflow => "integer overflow",
@@ -1005,7 +1010,7 @@ impl<M: Module> Slots<'_, '_, M> {
         len: Value,
         unique: Value,
     ) -> Value {
-        if !matches!(lane, version::Lane::Row(_)) {
+        if !matches!(lane, version::Lane::Row(_) | version::Lane::Tag) {
             return unique;
         }
         let b = &mut self.body.b;
@@ -1148,10 +1153,24 @@ impl<M: Module> Slots<'_, '_, M> {
                 let single = b.ins().fdemote(F32, value);
                 b.ins().store(flags, single, elem, 0);
             }
+            version::Lane::Tag => {
+                b.ins().store(flags, value, elem, 0);
+                self.store_tag_name(item, value, elem);
+            }
             _ => {
                 b.ins().store(flags, value, elem, 0);
             }
         }
+    }
+
+    /// The registers of the array `from` are those of `to` from now on, which
+    /// is its name after an update in place.
+    pub(super) fn pass_along(&mut self, from: ValueId, to: ValueId) {
+        let version::Buffer {
+            owner, data, len, ..
+        } = self.promoted.buffers[&from];
+        self.forget(from);
+        self.bind(to, direct::Pass::Boxed(5), &[owner, data, len]);
     }
 
     fn sequence_len(&mut self, source: ValueId) -> Value {
@@ -1179,7 +1198,19 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn promote(&mut self, r: &general::Region, original: Block) -> version::Promotion {
         self.body.b.switch_to_block(r.entry);
         let mut promotion = version::Promotion {
-            names: r.names.clone(),
+            // Without Slots, every name has registers of its own.
+            names: match self.heap {
+                Some(_) => BTreeMap::new(),
+                None => r.names.clone(),
+            },
+            unowned: r
+                .rows
+                .keys()
+                .chain(r.children.keys())
+                .chain(r.views.keys())
+                .copied()
+                .collect(),
+            views: r.views.keys().copied().collect(),
             guarded: r.guarded.clone(),
             safe: r.safe.clone(),
             rows: self.declare_rows(&r.rows),
@@ -1188,15 +1219,21 @@ impl<M: Module> Slots<'_, '_, M> {
         };
         let mut owners = Vec::<(ValueId, Value)>::new();
         for (&root, &lane) in &r.lanes {
-            let owner = self.load(root, OWNER, I64);
+            let [owner, data, len] = if let Some(&(record, k)) = r.views.get(&root) {
+                self.array_field(record, k)
+            } else {
+                [(OWNER, I64), (PTR, I64), (LEN, I64)].map(|(at, ty)| self.load(root, at, ty))
+            };
             // The loop may start with an empty array, which has no Header.
             self.require(owner, original);
-            let data = self.load(root, PTR, I64);
-            let len = self.load(root, LEN, I64);
             let flags = MemFlagsData::trusted();
             let write = r.writes.contains(&root);
             let mut ok = if write {
-                let borrowed = self.load(root, BORROWED, I32);
+                // The analysis refuses the pins of a frameless function.
+                let borrowed = match self.heap {
+                    Some(_) => self.body.b.ins().iconst(I32, 0),
+                    None => self.load(root, BORROWED, I32),
+                };
                 let unique = self.unique_buffer(owner, data, borrowed);
                 self.writable(lane, owner, len, unique)
             } else {
@@ -1301,12 +1338,25 @@ impl<M: Module> Slots<'_, '_, M> {
                 let site = self.body.site(i.result.span, 0, 0, &[1, 2], &[])?;
                 self.operation(site, if bytes { 41 } else { 15 });
             } else {
+                if self.promoted.views.contains(&source) {
+                    let version::Buffer {
+                        owner, data, len, ..
+                    } = self.promoted.buffers[&source];
+                    let at = self.address(source);
+                    let zero = self.body.b.ins().iconst(I64, 0);
+                    self.fill(at, 4, 0, zero, [owner, data, len]);
+                    let one = self.body.number(1);
+                    let flags = MemFlagsData::new();
+                    self.body.b.ins().store(flags, one, at, BORROWED);
+                }
                 self.spill(index);
                 // The failed check never writes a result. Its scalar destination
                 // may not even have a Slot, so name the index instead. Do so
-                // for an update too: its Slot is not in use in a loop copy.
+                // for an update and a record too: no loop copy uses their Slot,
+                // but it may still have an array there.
                 let dst = match i.op {
                     Op::Update { .. } => None,
+                    _ if self.promoted.unowned.contains(&i.result.id) => None,
                     _ => self.map.get(i.result.id),
                 };
                 let dst = dst.unwrap_or(self.map.slot(index));
@@ -1424,7 +1474,9 @@ impl<M: Module> Slots<'_, '_, M> {
             let elem = b.ins().iadd(data, off);
             return Ok(match lane {
                 version::Lane::Row(_) => unreachable!("handled by promoted_row"),
-                version::Lane::Int | version::Lane::F64 => b.ins().load(ty, flags, elem, 0),
+                version::Lane::Int | version::Lane::F64 | version::Lane::Tag => {
+                    b.ins().load(ty, flags, elem, 0)
+                }
                 version::Lane::F32 => {
                     let v = b.ins().load(F32, flags, elem, 0);
                     b.ins().fpromote(F64, v)

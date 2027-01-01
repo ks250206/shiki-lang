@@ -572,7 +572,8 @@ impl<M: Module> Slots<'_, '_, M> {
     }
     pub(super) fn drop_owner(&mut self, id: ValueId) {
         let h = self.heap.as_ref().unwrap();
-        if h.pins.contains(&id) || self.literals.contains(&id) {
+        let unowned = &self.promoted.unowned;
+        if h.pins.contains(&id) || self.literals.contains(&id) || unowned.contains(&id) {
             return;
         }
         let vars = self.owner_vars(id);

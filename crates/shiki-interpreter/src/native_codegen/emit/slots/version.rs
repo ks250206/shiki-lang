@@ -17,6 +17,8 @@ pub(super) enum Lane {
     Bool,
     F64,
     F32,
+    /// A variant without a payload. Its Slot also names it for `show`.
+    Tag,
     Row(Row),
 }
 
@@ -26,6 +28,7 @@ impl Lane {
             Self::Int | Self::F64 => 8,
             Self::F32 => 4,
             Self::Bool => 1,
+            Self::Tag => scalar::STRIDE,
             Self::Row(row) => row.stride(true),
         }
     }
@@ -237,6 +240,8 @@ pub(super) fn reads_only(p: &Program<Function>, f: &Function, plan: &abi::Frame)
 
 // Bound both clone size and total work per function (ADR 0445).
 const MAX_BLOCKS: usize = 8;
+/// So many conditionals with their arms and joins come on top.
+const MAX_JOINS: usize = 2;
 const MAX_OPS: usize = 96;
 const MAX_BUFFERS: usize = 8;
 pub(super) const MAX_COPIES: usize = 6;
@@ -258,6 +263,16 @@ pub(super) fn cost(
     ops + fields + guards * 4 + buffers * 2
 }
 
+/// A conditional in an inner loop does not keep [`general`] from copying the
+/// loop around it, which then saves the guards of the inner one. So a counted
+/// loop like that only gets a copy of its own if the outer one has none.
+pub(super) enum Turn<'a> {
+    /// Before the general loops. Collects the headers for the second turn.
+    First(&'a mut BTreeSet<usize>),
+    /// The headers, the number of copies so far, and the blocks that have one.
+    Second(&'a BTreeSet<usize>, usize, &'a dyn Fn(usize) -> bool),
+}
+
 /// `budget` keeps what the copies found here leave for general loops.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn analyze(
@@ -274,6 +289,7 @@ pub(super) fn analyze(
     proofs: &Proofs,
     need: impl Fn(&[usize]) -> Option<hoist::Need>,
     facts: &reach::Facts<'_>,
+    mut turn: Turn<'_>,
 ) -> BTreeMap<usize, Loop> {
     let mut found = BTreeMap::new();
     if !f
@@ -295,10 +311,15 @@ pub(super) fn analyze(
     } else {
         BTreeSet::new()
     };
-    refuse_all(f, Pass::CountedLoop, "not-counted", |h| {
-        dots.contains_key(&h) || headers.iter().any(|l| l.header == h)
-    });
+    if matches!(turn, Turn::First(_)) {
+        refuse_all(f, Pass::CountedLoop, "not-counted", |h| {
+            dots.contains_key(&h) || headers.iter().any(|l| l.header == h)
+        });
+    }
     for l in &headers {
+        if matches!(&turn, Turn::Second(later, ..) if !later.contains(&l.header)) {
+            continue;
+        }
         let refuse = |reason| {
             if looped.contains(&l.header) {
                 refuse(f, Pass::CountedLoop, l.header, reason);
@@ -307,7 +328,11 @@ pub(super) fn analyze(
         if dots.contains_key(&l.header) {
             continue;
         }
-        if found.len() == MAX_COPIES {
+        let others = match turn {
+            Turn::First(_) => 0,
+            Turn::Second(_, copies, _) => copies,
+        };
+        if found.len() + others == MAX_COPIES {
             if !report {
                 break;
             }
@@ -326,6 +351,21 @@ pub(super) fn analyze(
                 continue;
             }
         };
+        let branch = |b: &usize| {
+            let exit = &f.blocks[*b].terminator.as_ref().unwrap().kind;
+            *b != l.header && matches!(exit, Exit::Branch { .. })
+        };
+        match &mut turn {
+            Turn::First(later) if facts.nested(l.header) && chain.iter().any(branch) => {
+                later.insert(l.header);
+                continue;
+            }
+            Turn::Second(_, _, taken) if chain.iter().any(|&b| taken(b)) => {
+                refuse("general-loop-copied");
+                continue;
+            }
+            _ => {}
+        }
         if frameless && !arrays.scalar_reads() {
             refuse("frameless");
             continue;
@@ -491,6 +531,30 @@ pub(super) fn carried<'a>(
     blocks.all(|&b| plan.blocks[b].tokens.contains(token))
 }
 
+/// Whether the arms of a conditional and its join only define registers, and
+/// nothing else leads to the join.
+fn scalar_arms(
+    f: &Function,
+    plan: &abi::Frame,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+    d: &diamond::Diamond,
+    head: usize,
+    preds: &[Vec<usize>],
+) -> bool {
+    let sides = d.arms.map(|arm| arm.unwrap_or(head));
+    let scalar = |v: &ValueId| regs.contains_key(v);
+    preds[d.join].iter().all(|b| sides.contains(b))
+        && d.blocks()
+            .all(|b| f.blocks[b].params.iter().all(|d| scalar(&d.id)))
+        && d.arms.iter().flatten().all(|&b| {
+            f.blocks[b].instructions.iter().all(|i| {
+                !matches!(i.op, Op::Index(..) | Op::Field(..) | Op::Capture(..))
+                    && scalar::inlined(i, plan, regs)
+                    && ir::seq::operands(&i.op).iter().all(scalar)
+            })
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn candidate(
     p: &Program<Function>,
@@ -534,13 +598,14 @@ fn candidate(
     // it can close a cycle, so nothing polls before the first Index, and the
     // edge back to the header always does (`control_flow`).
     let mut chain = vec![l.header];
+    let mut joins = BTreeSet::new();
     let mut next = l.body;
     while next != l.header {
         let prev = *chain.last().unwrap();
-        if chain.len() == MAX_BLOCKS {
+        if chain.len() >= MAX_BLOCKS + 3 * joins.len().min(MAX_JOINS) {
             return Err("too-many-blocks");
         }
-        if next <= prev || preds[next] != [prev] {
+        if next <= prev || (preds[next] != [prev] && !joins.contains(&next)) {
             return Err("irregular-control-flow");
         }
         chain.push(next);
@@ -554,7 +619,20 @@ fn candidate(
                 .then(|| switch_loop(p, f, l, regs, plan, chain))
                 .flatten()
                 .ok_or("switch-shape"),
-                Exit::Branch { .. } => Err("forward-branch"),
+                Exit::Branch { .. } => {
+                    // Arms that compute registers. The copy may branch too, so
+                    // they can also trap.
+                    let d = diamond::shape(f, preds, next, |from, to| from < to);
+                    let d = d.filter(|d| scalar_arms(f, plan, regs, d, next, preds));
+                    let Some(d) = d else {
+                        return Err("forward-branch");
+                    };
+                    let arms: BTreeSet<_> = d.arms.into_iter().flatten().collect();
+                    chain.extend(arms);
+                    joins.insert(d.join);
+                    next = d.join;
+                    continue;
+                }
                 _ => Err("early-exit"),
             };
         };
@@ -803,9 +881,25 @@ fn candidate(
                 op => return Err(operation_reason(op)),
             }
         }
-        let Exit::Jump(e) = &block.terminator.as_ref().unwrap().kind else {
-            return Err("irregular-control-flow");
+        let e = match &block.terminator.as_ref().unwrap().kind {
+            Exit::Jump(e) => e,
+            Exit::Branch { then_, else_, .. } => {
+                for e in [then_, else_]
+                    .into_iter()
+                    .filter(|e| !joins.contains(&e.target.0))
+                {
+                    for (&arg, param) in e.args.iter().zip(&f.blocks[e.target.0].params) {
+                        ranges.forward(arg, param.id);
+                    }
+                }
+                continue;
+            }
+            _ => return Err("irregular-control-flow"),
         };
+        // The parameters of a join have two sources. All are registers.
+        if joins.contains(&e.target.0) {
+            continue;
+        }
         let mut forwarded = Vec::new();
         for (&arg, param) in e.args.iter().zip(&f.blocks[e.target.0].params) {
             if regs.contains_key(&param.id) {
@@ -1069,6 +1163,10 @@ pub(super) struct Promotion {
     pub guarded: BTreeSet<ValueId>,
     pub safe: BTreeSet<ValueId>,
     pub rows: BTreeMap<ValueId, Vec<(Variable, Type)>>,
+    /// The values which have an owner in the original loop but none here.
+    pub unowned: BTreeSet<ValueId>,
+    /// Those of them which are arrays. Their Slots are empty.
+    pub views: BTreeSet<ValueId>,
     /// Whether AXPY may take pairs, tested in the cloned header.
     pub pairs: Option<Value>,
     /// Carried records and their storage, if they have any.

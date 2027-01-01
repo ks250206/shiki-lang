@@ -112,6 +112,12 @@ const MAX_SPAN: i64 = 1 << 16;
 const MAX_GUARDS: usize = 8;
 
 impl<'a> Facts<'a> {
+    /// Whether another loop contains the one with this header.
+    pub fn nested(&self, header: usize) -> bool {
+        let mut loops = self.loops.iter();
+        loops.any(|(&h, body)| h != header && body.contains(&header))
+    }
+
     pub fn new(f: &'a Function, literals: &'a BTreeMap<ValueId, i64>, proofs: &'a Proofs) -> Self {
         let (polled, order) = control_flow(f);
         let reachable: BTreeSet<_> = order.iter().copied().collect();

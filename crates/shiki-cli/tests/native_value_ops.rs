@@ -548,6 +548,99 @@ fn split_handles_agree_across_threads() {
     }
 }
 
+/// Issue #1255: copies of a part of a loop, with many arrays, with records and
+/// tags, in functions with and without a frame, and arms that are selected. A
+/// trap ends the program inside of a copy.
+const REGIONS: &str = r#"
+enum Op { Inc, Dec, Next, Prev, Loop(Array[Op]) }
+enum Kind { Red, Green, Blue }
+struct Tape { cells: Array[Int], at: Int }
+struct Grid { kinds: Array[Kind], links: Array[Array[Int]] }
+struct P { x: Int, y: Int }
+fn run(ops: Array[Op], t: Tape) -> Tape {
+  let Tape { cells: mut cells, at: mut at } = t
+  for i in 0..<ops.len() {
+    match ops[i] {
+      Inc => { cells[at] = (cells[at] + 1) & 255 },
+      Dec => { cells[at] = (cells[at] - 1) & 255 },
+      Next => { at += 1
+        if at == cells.len() { cells = cells.push(0) } },
+      Prev => { at -= 1 },
+      Loop(body) => {
+        while cells[at] != 0 {
+          let next = run(body, Tape { cells: cells, at: at })
+          cells = next.cells
+          at = next.at
+        }
+      },
+    }
+  }
+  Tape { cells: cells, at: at }
+}
+fn paint(mut kinds: Array[Kind], g: Grid, order: Array[Int]) -> (Array[Kind], Array[Int]) {
+  let mut log: Array[Int] = []
+  let mut i = 0
+  while i < order.len() {
+    let n = order[i]
+    for m in g.links[n] { if g.kinds[m] == Kind.Green { log = log.push(m) } }
+    if kinds[n] == Kind.Red { kinds[n] = Kind.Blue } else { log = log.push(n) }
+    i += 1
+  }
+  (kinds, log)
+}
+fn mix(mut a: Array[Int], mut b: Array[Int], c: Array[Int], d: Array[Int], e: Array[Int], mut rows: Array[P]) -> (Array[Int], Array[P], Array[P]) {
+  let mut kept: Array[P] = []
+  let mut i = 0
+  let mut s = 1
+  while i < a.len() {
+    let old = rows[i]
+    rows[i] = P { x: old.y, y: old.x + s }
+    s = if s & 1 == 0 { s / 2 } else { s * 3 + c[i] }
+    a[i] = b[i] + d[i] - e[i] + old.x
+    b[i] = s
+    if rows[i] == rows[0] { kept = kept.push(P { x: i, y: old.y }) }
+    i += 1
+  }
+  (a, rows, kept)
+}
+fn main() effects { Console } {
+  let xs = [3, 1, 4, 1, 5]
+  let rows = [P { x: 1, y: 2 }, P { x: 3, y: 4 }, P { x: 2, y: 1 }, P { x: 0, y: 2 }, P { x: 7, y: 7 }]
+  println(mix(xs, [1, 2, 3, 4, 5], xs, xs, [0, 1, 0, 1, 0], rows))
+  println(mix(xs, xs, xs, xs, xs, rows))
+  println(xs)
+  println(rows)
+  let add = [Op.Inc, Op.Inc, Op.Inc, Op.Loop([Op.Dec, Op.Next, Op.Inc, Op.Inc, Op.Prev])]
+  println(run(add, Tape { cells: [0], at: 0 }).cells)
+  println(run(add, Tape { cells: xs, at: 2 }).cells)
+  let kinds = [Kind.Red, Kind.Green, Kind.Red]
+  let g = Grid { kinds: kinds, links: [[1, 2], [], [1, 1]] }
+  println(paint(kinds, g, [0, 1, 2, 0]))
+  println(paint([Kind.Red], g, [0]))
+  println(kinds)
+  println(xs)
+  println(mix(xs, xs, xs, [1, 2, 3], xs, rows))
+}
+"#;
+
+#[test]
+fn loop_regions_agree_in_objects() {
+    compare(REGIONS, "bce", &["-O2"], false);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn loop_regions_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    for passes in ["bce", "rc-elision", "heap-calls,composite-calls"] {
+        compare(REGIONS, passes, &flags, false);
+    }
+}
+
 fn agree(flags: &[&str]) {
     let ast = shiki_syntax::parse(PROGRAM).unwrap();
     let checked = check(&ast).unwrap();
