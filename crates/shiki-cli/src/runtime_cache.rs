@@ -104,7 +104,28 @@ pub(crate) fn directory(name: &str) -> Option<PathBuf> {
 }
 
 fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
-    let root = directory(RUNTIME_CACHE_DIR)?;
+    Some(directory(RUNTIME_CACHE_DIR)?.join(key(command, dir)?))
+}
+
+/// Whether a `PATH` search runs this file. It skips files without permission.
+fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: name is a C string that lives through the call.
+        if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+            return false;
+        }
+    }
+    path.is_file()
+}
+
+/// The driver's name, resolved file and version are part of the key, so no
+/// two compilers share an object.
+fn key(command: &Command, dir: &Path) -> Option<String> {
     let cc = Path::new(command.get_program());
     let driver = if cc.components().count() > 1 {
         cc.to_owned()
@@ -114,7 +135,7 @@ fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
             if cfg!(windows) && path.extension().is_none() && path.with_extension("exe").is_file() {
                 Some(path.with_extension("exe"))
             } else {
-                path.is_file().then_some(path)
+                executable(&path).then_some(path)
             }
         })?
     };
@@ -123,7 +144,9 @@ fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
         probe.current_dir(cwd).env_clear();
         probe.envs(command.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))));
     }
-    let version = probe.arg("--version").output().ok()?;
+    // A driver that does not answer in time still compiles, but uncached.
+    let deadline = std::time::Instant::now() + crate::c_driver::PROBE_LIMIT;
+    let version = crate::c_driver::bounded_output(probe.arg("--version"), deadline)?;
     if !version.status.success() {
         return None;
     }
@@ -189,7 +212,7 @@ fn entry(command: &Command, dir: &Path) -> Option<PathBuf> {
         field(&mut h, value);
     }
     field(&mut h, &fs::read(src).ok()?);
-    Some(root.join(format!("{:x}", h.finalize())))
+    Some(format!("{:x}", h.finalize()))
 }
 
 fn read(path: &Path) -> Option<Vec<u8>> {
@@ -270,4 +293,88 @@ pub fn compile(command: &mut Command, dir: &Path) -> io::Result<Option<Output>> 
         let _ = publish(&path, &obj);
     }
     Ok(Some(output))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn key_follows_the_resolved_compiler() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("runtime.c"), "int x;").unwrap();
+        let install = |name: &str, version: &str| {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\necho {version}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let key = |name: &str| {
+            let mut command = Command::new(dir.join(name));
+            command.args(["-O3", "-c"]).arg(dir.join("runtime.c"));
+            super::key(&command, dir).unwrap()
+        };
+        for name in ["clang", "gcc", "custom"] {
+            install(name, "1");
+        }
+        symlink("gcc", dir.join("cc")).unwrap();
+        let keys = ["clang", "gcc", "custom", "cc"].map(key);
+        for (i, a) in keys.iter().enumerate() {
+            assert!(keys[i + 1..].iter().all(|b| a != b), "{keys:?}");
+        }
+        assert_eq!(key("cc"), keys[3]);
+        // `cc` itself keeps its name when the alternative behind it changes.
+        fs::remove_file(dir.join("cc")).unwrap();
+        symlink("clang", dir.join("cc")).unwrap();
+        assert_ne!(key("cc"), keys[3]);
+        install("clang", "2");
+        assert_ne!(key("clang"), keys[0]);
+    }
+
+    /// `PATH` is global, so the assertions run in a child process.
+    #[test]
+    fn key_skips_files_that_path_lookup_cannot_run() {
+        const CHILD: &str = "SHIKI_TEST_PATH_LOOKUP";
+        let Some(dir) = env::var_os(CHILD).map(PathBuf::from) else {
+            let tmp = tempfile::tempdir().unwrap();
+            let dirs = ["plain", "directory", "real"].map(|name| tmp.path().join(name));
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime_cache::tests::key_skips_files_that_path_lookup_cannot_run",
+                ])
+                .env(CHILD, tmp.path())
+                .env("PATH", env::join_paths(dirs).unwrap())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        fs::write(dir.join("runtime.c"), "int x;").unwrap();
+        fs::create_dir_all(dir.join("directory/clang")).unwrap();
+        let install = |name: &str, mode: u32, note: &str| {
+            let path = dir.join(name).join("clang");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("#!/bin/sh\n# {note}\necho 1\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let key = || {
+            let mut command = Command::new("clang");
+            command.arg("-c").arg(dir.join("runtime.c"));
+            super::key(&command, &dir).unwrap()
+        };
+        install("plain", 0o644, "a");
+        install("real", 0o755, "a");
+        let first = key();
+        // The file in front does not matter, but the wrapper does, even if
+        // it reports the same version.
+        install("plain", 0o644, "b");
+        assert_eq!(key(), first);
+        install("real", 0o755, "b");
+        let second = key();
+        assert_ne!(second, first);
+        install("plain", 0o755, "b");
+        assert_ne!(key(), second);
+    }
 }

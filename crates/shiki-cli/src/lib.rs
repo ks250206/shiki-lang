@@ -42,6 +42,7 @@ enum Optimization {
     DefaultV1,
 }
 
+pub mod c_driver;
 pub mod compiler_host;
 mod core_bin;
 pub mod host_source;

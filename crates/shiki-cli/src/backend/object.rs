@@ -203,7 +203,7 @@ pub(super) fn publish(
     } else {
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
+            .unwrap_or_else(|| shiki_compiler::c_driver::default_driver().into());
         let mut archives = vec![];
         let rt = if let Some(mut prefix) = seed {
             if parallel {
@@ -441,7 +441,7 @@ U shiki_program_main(Context *ctx, int64_t *out) {{
         .unwrap();
         let cc = std::env::var_os("CC")
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| if cfg!(windows) { "clang" } else { "cc" }.into());
+            .unwrap_or_else(|| shiki_compiler::c_driver::default_driver().into());
         let rt = runtime(dir, &cc, "", false).unwrap();
         let exe = dir.join("oom.exe");
         driver(

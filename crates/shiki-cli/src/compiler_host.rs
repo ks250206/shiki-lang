@@ -1486,6 +1486,9 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     "CC must be valid UTF-8",
                 ));
             }
+            // Process.spawn maps both names to the real driver. This query
+            // also serves check, prove and object output, so it runs nothing.
+            _ if cfg!(target_os = "linux") => crate::c_driver::DEFERRED.into(),
             _ => "cc".into(),
         }],
         "Fs.read_text" if arg(0)? == "\0pipeline" => {
@@ -1673,8 +1676,10 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
         "Process.spawn" if arg(0)? == "\0test-plan" => test_runner::select(&args[2..])?,
         "Process.spawn" if arg(0)? == "\0test-run" => test_runner::run(arg(2)?, arg(3)?)?,
         "Process.spawn" => {
-            let driver = match arg(0)? {
+            let requested = arg(0)?;
+            let driver = match requested {
                 "cc" if cfg!(target_env = "msvc") => "clang",
+                crate::c_driver::DEFERRED => crate::c_driver::default_driver(),
                 driver => driver,
             };
             let mut command = host_command(driver, arg(1)?)?;
@@ -1726,8 +1731,16 @@ pub fn invoke(name: &str, args: &[&str]) -> io::Result<Vec<String>> {
                     .windows(4)
                     .any(|w| w == ["-c", "runtime.c", "-o", "runtime.o"])
             {
-                let Some(output) = crate::runtime_cache::compile(&mut command, Path::new(arg(1)?))?
-                else {
+                let result = crate::runtime_cache::compile(&mut command, Path::new(arg(1)?))
+                    .map_err(|e| {
+                        // Stage 2 only knows the name that it requested.
+                        if requested == crate::c_driver::DEFERRED {
+                            io::Error::new(e.kind(), format!("{driver}: {e}"))
+                        } else {
+                            e
+                        }
+                    })?;
+                let Some(output) = result else {
                     return Ok(status(true));
                 };
                 output
@@ -3269,6 +3282,66 @@ pub fn decode_hex(data: &str) -> io::Result<Vec<u8>> {
 mod tests {
     use shiki_syntax::{EffectRow, Function, Name, Prototype, Type, TypeParam};
     use std::collections::BTreeSet;
+
+    /// Stage 2 asks for the driver at the start of every native command.
+    /// `PATH` is global, so the assertions run in a child process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_c_compile_probes_for_clang() {
+        use std::{env, fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
+        const CHILD: &str = "SHIKI_TEST_DEFERRED_DRIVER";
+        let Some(dir) = env::var_os(CHILD).map(PathBuf::from) else {
+            let tmp = tempfile::tempdir().unwrap();
+            let bin = tmp.path().join("bin");
+            fs::create_dir(&bin).unwrap();
+            for name in ["clang", "cc"] {
+                // This Clang does not work, so the compile must use cc.
+                let script = format!(
+                    "#!/bin/sh\necho {name} $1 >> '{}'\n[ {name} = cc ] && : > runtime.o\n",
+                    tmp.path().join("log").display()
+                );
+                fs::write(bin.join(name), script).unwrap();
+                fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "compiler_host::tests::only_a_c_compile_probes_for_clang",
+                ])
+                .env(CHILD, tmp.path())
+                .env("PATH", bin)
+                .env("SHIKI_CACHE_DIR", "off")
+                .env_remove("CC")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let log = dir.join("log");
+        let driver = super::invoke("Fs.read_text", &["\0cc"]).unwrap().remove(0);
+        assert!(!log.exists());
+        let stage = dir.join("stage");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("runtime.c"), "").unwrap();
+        let stage = stage.to_str().unwrap();
+        let compile = ["-std=c99", "-c", "runtime.c", "-o", "runtime.o"];
+        let spawn = |driver: &str| {
+            let _ = fs::remove_file(&log);
+            let args = [&[driver, stage], &compile[..]].concat();
+            let result = super::invoke("Process.spawn", &args).unwrap();
+            assert_eq!(result[0], "0", "{result:?}");
+            fs::read_to_string(&log).unwrap()
+        };
+        assert_eq!(spawn(&driver), "clang -v\ncc -std=c99\n");
+        // Both the compile and the link use the driver of the first probe.
+        assert_eq!(spawn(&driver), "cc -std=c99\n");
+        // An explicit --cc needs no probe.
+        assert_eq!(spawn("cc"), "cc -std=c99\n");
+        fs::remove_file(dir.join("bin/cc")).unwrap();
+        let args = [&[driver.as_str(), stage], &compile[..]].concat();
+        let error = super::invoke("Process.spawn", &args).unwrap_err();
+        assert!(error.to_string().starts_with("cc: "), "{error}");
+    }
 
     #[test]
     fn diagnostics_name_bundled_modules_without_a_directory() {

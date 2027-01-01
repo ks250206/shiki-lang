@@ -44,22 +44,29 @@ fn cold_and_warm_without_rust() {
         fs::create_dir(&bin).unwrap();
         // Reject a second runtime compile even if the cache directory exists.
         use std::os::unix::fs::PermissionsExt;
-        let cc = bin.join("cc");
-        fs::write(
-            &cc,
-            r#"#!/bin/sh
+        for name in ["cc", "clang"] {
+            let driver = Path::new("/usr/bin").join(name);
+            // Linux prefers clang if it is installed.
+            if name == "clang" && !(cfg!(target_os = "linux") && driver.exists()) {
+                continue;
+            }
+            let script = format!(
+                r#"#!/bin/sh
 if [ "$1" = "-std=c99" ]; then
     [ ! -e compiled ] || exit 42
     : > compiled
 fi
-exec /usr/bin/cc "$@"
+exec {} "$@"
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&cc, fs::Permissions::from_mode(0o700)).unwrap();
+                driver.display()
+            );
+            let cc = bin.join(name);
+            fs::write(&cc, script).unwrap();
+            fs::set_permissions(&cc, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for name in ["ld", "as", "clang", "xcrun"] {
             let src = Path::new("/usr/bin").join(name);
-            if src.exists() {
+            if src.exists() && !bin.join(name).exists() {
                 symlink(src, bin.join(name)).unwrap();
             }
         }
@@ -213,7 +220,8 @@ exec cc "$@"
     )
     .unwrap();
     let compile = || {
-        success(build(dir, "app.exe").env("PATH", &path).output().unwrap());
+        let mut cmd = build(dir, "app.exe");
+        success(cmd.env("PATH", &path).env("CC", "cc").output().unwrap());
     };
     compile();
     let count = dir.join("cc.count");
@@ -244,6 +252,94 @@ exec cc "$@"
     assert_eq!(fs::read(&count).unwrap(), b"xx");
     assert_eq!(fs::read_link(&entry).unwrap(), target);
     assert!(target.join("runtime.o").is_file());
+}
+
+/// Each driver logs its name and runs the real cc, so this needs no Clang.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_prefers_clang_and_never_shares_its_runtime_object() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"), "fn main() {}").unwrap();
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let real = env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|p| p.join("cc"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let install = |name: &str, target: &str| {
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-v" ]; then
+    echo "Target: {target}" >&2
+    echo "Selected GCC installation: /gcc" >&2
+    exec {real} "$@"
+fi
+if [ "$1" = "-std=c99" ]; then echo "compile {name}" >> "{log}"; fi
+if [ "$1" != "-std=c99" ] && [ "$1" != "--version" ]; then echo "link {name}" >> "{log}"; fi
+exec {real} "$@"
+"#,
+            log = dir.join("log").display(),
+            real = real.display()
+        );
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    for tool in ["ld", "as"] {
+        let src = Path::new("/usr/bin").join(tool);
+        if src.exists() {
+            std::os::unix::fs::symlink(src, bin.join(tool)).unwrap();
+        }
+    }
+    let host = format!("{}-pc-linux-gnu", env::consts::ARCH);
+    let used = |cc: Option<&str>| {
+        let _ = fs::remove_file(dir.join("log"));
+        let mut cmd = build(dir, "app.exe");
+        cmd.env("PATH", &bin);
+        if let Some(cc) = cc {
+            cmd.env("CC", cc);
+        }
+        success(cmd.output().unwrap());
+        success(Command::new(dir.join("app.exe")).output().unwrap());
+        fs::read_to_string(dir.join("log")).unwrap()
+    };
+    let entries = || fs::read_dir(dir.join("cache/dev-rt-v1")).unwrap().count();
+
+    install("cc", &host);
+    install("custom", &host);
+    assert_eq!(used(None), "compile cc\nlink cc\n");
+    assert_eq!(entries(), 1);
+    install("clang", &host);
+    assert_eq!(used(None), "compile clang\nlink clang\n");
+    assert_eq!(used(Some("")), "link clang\n");
+    assert_eq!(entries(), 2);
+    // CC wins over clang. Every compiler has its own object, and all three stay valid.
+    assert_eq!(used(Some("cc")), "link cc\n");
+    assert_eq!(used(Some("custom")), "compile custom\nlink custom\n");
+    assert_eq!(entries(), 3);
+    assert_eq!(used(None), "link clang\n");
+    // A Clang for another ABI is passed over, and so is one that hangs.
+    for target in ["wasm32-unknown-wasi", "x86_64-linux-musl"] {
+        install("clang", target);
+        assert_eq!(used(None), "link cc\n");
+    }
+    fs::write(bin.join("clang"), "#!/bin/sh\n/bin/sleep 600\n").unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(used(None), "link cc\n");
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+    // An object needs no C compiler, so nothing waits for this one.
+    let probed = dir.join("probed");
+    let script = format!("#!/bin/sh\n: > '{}'\n", probed.display());
+    fs::write(bin.join("clang"), script).unwrap();
+    success(build(dir, "app.o").env("PATH", &bin).output().unwrap());
+    assert!(!probed.exists());
+    assert_eq!(used(None), "link cc\n");
+    assert!(probed.exists());
+    fs::remove_file(bin.join("clang")).unwrap();
+    assert_eq!(used(None), "link cc\n");
 }
 
 #[test]
