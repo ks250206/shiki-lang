@@ -148,7 +148,7 @@ fn alpha() { assert(true) }
                 fast.verify(ROOT, [self.semver])
 
     def test_empty_or_unsafe_diff_never_succeeds(self):
-        for paths in ([], [b"Cargo.toml"], [b"tests/std/../../x.shiki"]):
+        for paths in ([], [b"Cargo.toml"], [b"crates/shiki-syntax/tests/std/../../x.shiki"]):
             with self.assertRaises(ValueError):
                 fast.verify(ROOT, paths)
 

@@ -27,7 +27,7 @@ ALL_JOBS = (
 # dependencies are pure but have other importers or compiler coupling.
 ROOT = Path(__file__).resolve().parents[1]
 STD_ROOT = Path("crates/shiki-syntax/std")
-STD_TESTS = Path("tests/std")
+STD_TESTS = Path("crates/shiki-syntax/tests/std")
 PURE_STDLIB = {"battery", "constants", "crystal", "semver"}
 STD_PATHS = {
     os.fsencode(STD_ROOT / (name.replace(".", "/") + ".shiki")): "std." + name

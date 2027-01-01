@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from ci_scope import (
-    ALL_JOBS, PURE_IMPORTS, STD_PATHS, STD_ROOT, classify, docs_only, examples_changed,
+    ALL_JOBS, PURE_IMPORTS, STD_PATHS, STD_ROOT, STD_TESTS, classify, docs_only, examples_changed,
     format_outputs, host_calls, imports, module_path, std_graph, stdlib_only,
 )
 
@@ -38,7 +38,7 @@ def references(source):
 
 class StdlibScope(unittest.TestCase):
     module = b"crates/shiki-syntax/std/semver.shiki"
-    test_path = b"tests/std/semver.shiki"
+    test_path = os.fsencode(STD_TESTS / "semver.shiki")
     page = b"docs/src/content/docs/guide/loops.md"
 
     def test_fast_route(self):
@@ -66,8 +66,9 @@ class StdlibScope(unittest.TestCase):
             b"crates/shiki-interpreter/src/extra_std.rs", b"compiler/main.shiki",
             b"crates/shiki-rt/c/maps.c", b"Cargo.toml", b"Cargo.lock", b"build.rs",
             b".github/workflows/ci.yml", b"scripts/ci_scope.py", b"README.md",
-            b"docs/src/content/docs/en/guide/start.md", b"tests/std/foo.rs",
-            b"tests/std/../foo.shiki", b"tests/std/foo\n.shiki", b"tests/other.shiki",
+            b"docs/src/content/docs/en/guide/start.md", b"crates/shiki-syntax/tests/std/foo.rs",
+            b"crates/shiki-syntax/tests/std/../foo.shiki", b"crates/shiki-syntax/tests/std/foo\n.shiki",
+            b"tests/other.shiki", b"tests/std/semver.shiki",
         ]:
             flags = classify("pull_request", [self.module, other])
             self.assertFalse(flags["stdlib_only"], other)
@@ -127,7 +128,7 @@ class StdlibScope(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(f"module {name}\n")
             semver = root / module_path("std.semver")
-            test = root / "tests/std/new.shiki"
+            test = root / STD_TESTS / "new.shiki"
             test.parent.mkdir(parents=True)
 
             def eligible():

@@ -228,9 +228,12 @@ shards waiting for runners at that limit, the projected full run takes
 On pull requests, [ci_scope.py](../scripts/ci_scope.py) compares the tested
 merge with its first parent. The fast route accepts changes to `std.battery`,
 `std.constants`, `std.crystal`, `std.semver` and standalone tests under
-`tests/std/`. Mixed guide and library changes take the full route so
-`guide` still checks the documentation. Changes to sensitive pages, registrations or
-other modules take the normal route, as do deleted or redirected sources.
+`crates/shiki-syntax/tests/std/`. These suites use the test runner. They
+live with the library because [ADR 0363](0363-wasm-target-matrix.md)
+reserves the top-level `tests/` corpus for measured inputs and their
+modules. Mixed guide and library changes take the full route so `guide`
+still checks the documentation. Changes to sensitive pages, registrations
+or other modules take the normal route, as do deleted or redirected sources.
 Pushes to main and manual runs still verify the embedded library.
 
 The list is closed under reverse imports. Scope scans all standard modules,
@@ -250,12 +253,12 @@ imports and qualified references in code. A separate workspace changes the
 body of the existing `Version.compare` method. The job requires `shiki test`
 and all four run targets to observe the changed result.
 
-Write zero-argument `@test` functions under `tests/std/` that call the
-imported module and assert expected results. Scope also discovers standalone
-programs under `tests/`, `examples/` and `crates/` that use the module and
-need no external fixtures or arguments. Every changed module must have
-behavioural coverage or scope selects full CI. The runner independently
-fails if coverage is missing. It checks formatting on changed Shiki files,
+Write zero-argument `@test` functions under `crates/shiki-syntax/tests/std/`
+that call the imported module and assert expected results. Scope also discovers
+standalone programs under `tests/`, `examples/` and `crates/` that use the
+module and need no external fixtures or arguments. Every changed module
+must have behavioural coverage or scope selects full CI. The runner
+independently fails if coverage is missing. It checks formatting on changed Shiki files,
 follows reverse imports, type-checks affected modules and tests, and runs
 the dedicated tests first. It replays the cases reported by `shiki test`
 on the interpreter, Native, JavaScript and WasmGC. Returning `Err` or
