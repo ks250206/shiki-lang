@@ -252,6 +252,14 @@ impl<M: Module> Slots<'_, '_, M> {
         let offset = b.ins().imul_imm_s(len, store.row.stride(true));
         let ptr = b.ins().iadd(data, offset);
         self.store_fields(store, ptr);
+        // Six words would look like a Slot, so their stride has one more. The
+        // runtime keeps it zero, see `write_element` in collections.c.
+        let used = store.row.count as i64 * 8;
+        if used == scalar::STRIDE {
+            let b = &mut self.body.b;
+            let zero = b.ins().iconst(I64, 0);
+            b.ins().store(flags, zero, ptr, used as i32);
+        }
         let size = self.body.b.ins().iadd_imm_s(len, 1);
         self.resize_rows(owner, size);
         self.resized(store.source, store.result, [owner, data, size]);

@@ -506,6 +506,8 @@ static void task_finish(Counts *counts) {
     shiki_host_v2_component_close();
 #endif
     shiki_host_v2_executor_close(root_task.id);
+    // No other thread is left, so the worker of the root is not either.
+    task_alone(&root_task);
     while (poll_chunks) {
         Chunk *next = poll_chunks->next;
         free(poll_chunks);
@@ -870,7 +872,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         t->waiting = 1;
         // A blocked task leaves its CPU to its children.
         task_shared(t, TASK_WAITS);
-        if (t != &root_task) (void)data_add(&data_polling, (size_t)-1);
+        if (t != &root_task) data_leave(&data_polling);
         status = shiki_host_v2_task_block(t->id);
         if (t != &root_task) (void)data_add(&data_polling, 1);
         t->mode = TASK_SHARED;

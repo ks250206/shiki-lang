@@ -252,7 +252,7 @@ and `std.spectroscopy`, can be staged for `std.crystal`. Changes to those
 dependencies still require full CI.
 
 For a ready pull request, `stdlib-fast` installs the SHA-256-verified Linux
-release pinned to `v0.14.3`. The release embeds its own `std.*` modules.
+release pinned to `v0.15.0`. The release embeds its own `std.*` modules.
 [stdlib_fast.py](../scripts/stdlib_fast.py) stages the working tree sources
 and their pure dependencies under `cistd/`, rewriting module declarations,
 imports and qualified references in code. A separate workspace changes the
