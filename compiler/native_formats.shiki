@@ -1271,7 +1271,8 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
   let style = codec.attr_option(r.source.attributes, "rename_all")
   let allow_unk = allows_unknown(unknown_policy(r.source.attributes), caller_lenient)
   let mut lines: Array[String] = ["let mut __st = " + fast_or("(if __d >= 128 { -1 } else { " + dom + ".js_open(__t, __st0, 123, 125) })", dom + ".jx_open_record(__c, __st0, __d + 1)?")]
-  if allow_unk { lines = lines.push("let mut __ignored: Set[String] = Set.new()") }
+  // The places of up to eight unknown keys, then a set (js_ignored).
+  if allow_unk { lines = lines.push("let mut __u0 = 0\nlet mut __u1 = 0\nlet mut __u2 = 0\nlet mut __u3 = 0\nlet mut __ignored: Option[Set[String]] = None") }
   // Bit k % 62 of __seen{k / 62} is set by the k-th key.
   let mut keys: Array[String] = []
   let mut slots: Array[Int] = []
@@ -1314,14 +1315,28 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
   lines = lines.push("__after = __r & 70368744177663")
   lines = lines.push("}")
   lines = lines.push("if __r < 0 {")
+  // js_key cannot tell an unknown name from a field past 2^17.
+  let places = allow_unk && n <= 131072
+  if places {
+    lines = lines.push("let __u = " + dom + ".js_ignored(__t, __st, __u0, __u1, __u2, __u3)")
+    lines = lines.push("__after = if __u < 0 { -1 } else { " + dom + ".js_skip_member(__t, __st, __u) }")
+    lines = lines.push("if __after >= 0 {")
+    for w in 0..<3 {
+      let k = 3 - w
+      lines = lines.push("__u" + k.to_string() + " = ((__u" + k.to_string() + " & 2147483647) << 31) | (__u" + (k - 1).to_string() + " >> 31)")
+    }
+    lines = lines.push("__u0 = ((__u0 & 2147483647) << 31) | __u")
+    lines = lines.push("} else {")
+  }
   lines = lines.push("let (__s2, __key) = " + dom + ".jx_quoted(__c, __st)?")
   lines = lines.push("__k = " + dom + ".j_find(__keys, " + n.to_string() + ", __key)")
   if allow_unk {
     lines = lines.push("if __k < 0 {")
-    lines = lines.push("if __ignored.contains(__key) { return Err(" + dom + ".j_duplicate(__c, __st)) }")
-    lines = lines.push("__ignored = __ignored.insert(__key)")
-    lines = lines.push("__after = " + dom + ".jx_expect(__c, __s2, 58, \":\")?")
-    lines = lines.push("__after = match " + dom + ".j_skip(" + dom + ".j_at(__c, __after)) { Ok(__c2) => " + dom + ".j_state(__c2), Err(__e) => return Err(" + dom + ".j_prefix(__e, __key)) }")
+    lines = lines.push("let __past = match __ignored { Some(__x) => __x, None => " + dom + ".j_ignored(__t, __u0, __u1, __u2, __u3) }")
+    lines = lines.push("if __past.contains(__key) { return Err(" + dom + ".j_duplicate(__c, __st)) }")
+    lines = lines.push("__ignored = Some(__past.insert(__key))")
+    lines = lines.push("__u3 = -1")
+    lines = lines.push("__after = " + dom + ".jx_skip(__c, " + dom + ".jx_expect(__c, __s2, 58, \":\")?, __key)?")
     lines = lines.push("} else {")
   } else {
     lines = lines.push("if __k < 0 { return Err(" + dom + ".j_fault(__s2, " + dom + ".j_unknown(\"field\", __key))) }")
@@ -1331,6 +1346,7 @@ fn jdec_record_body(gen_in: Gen, mode: String, q: String, args: Array[Ty], calle
     lines = lines.push("__after = " + dom + ".jx_expect(__c, __s2, 58, \":\")?")
   }
   if allow_unk { lines = lines.push("}") }
+  if places { lines = lines.push("}") }
   lines = lines.push(if n > 0 { "} else if " + seen_test(n) + " { return Err(" + dom + ".j_duplicate(__c, __st)) }" } else { "}" })
   lines = lines.push("__st = __after")
   let mut k = 0
@@ -1683,8 +1699,7 @@ fn enum_map_decode(gen: Gen, mode: String, q: String, item: Ty, ty: String, json
       lines = lines.concat([
         "if __ignored.contains(__key) { return Err(" + dom + ".j_fault(__s2, \"duplicate key \" + __key)) }",
         "__ignored = __ignored.insert(__key)",
-        "__st = " + dom + ".jx_expect(__c, __s2, 58, \":\")?",
-        "__st = match " + dom + ".j_skip(" + dom + ".j_at(__c, __st)) { Ok(__c2) => " + dom + ".j_state(__c2), Err(__e) => return Err(" + dom + ".j_prefix(__e, __key)) }",
+        "__st = " + dom + ".jx_skip(__c, " + dom + ".jx_expect(__c, __s2, 58, \":\")?, __key)?",
       ])
     } else {
       lines = lines.push("return Err(" + dom + ".j_fault(__s2, " + dom + ".j_unknown(\"variant\", __key)))")

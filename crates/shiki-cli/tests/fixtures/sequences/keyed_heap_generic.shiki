@@ -1,0 +1,73 @@
+// #1246: flat records that reach one keyed heap both in a box, from generic
+// code or out of a collection, and in registers.
+struct Boxed[T] { cost: Int, val: T }
+enum Pick[T] { One(Boxed[T]), Two(Int, T) }
+
+fn make[T](cost: Int, val: T) -> Boxed[T] { Boxed { cost, val } }
+fn keep[T](h: BinaryHeap[Boxed[T]], x: Boxed[T]) -> BinaryHeap[Boxed[T]] { h.push(x) }
+fn open[T](p: Pick[T]) -> Boxed[T] { match p { One(b) => b, Two(c, v) => Boxed { cost: c, val: v } } }
+fn fold[T](xs: Array[Boxed[T]], h: BinaryHeap[Boxed[T]]) -> BinaryHeap[Boxed[T]] {
+  let mut g = h
+  for x in xs { g = g.push(x) }
+  g
+}
+fn drain[T](start: BinaryHeap[Boxed[T]], size: fn(T) -> Int) -> Int {
+  let mut h = start
+  let mut acc = 0
+  while let Some((b, rest)) = h.pop() { h = rest; acc = (acc * 31 + b.cost * 7 + size(b.val)) % 1000003 }
+  acc
+}
+
+// The first item comes from generic code, so it decides the layout.
+fn ints(n: Int, down: Bool) -> (Int, Int) {
+  let key = fn(b: Boxed[Int]) { b.cost }
+  let empty: BinaryHeap[Boxed[Int]] = if down { BinaryHeap.max_by_key(key) } else { BinaryHeap.min_by_key(key) }
+  let mut h = fold([make(4, 100), make(2, 200)], empty)
+  for i in 0..<n {
+    h = h.push(Boxed { cost: (i * 7) % 5, val: i })
+    if i % 3 == 0 { h = keep(h, Boxed { cost: i % 4, val: -i }) }
+    if i % 5 == 4 { if let Some((b, rest)) = h.pop() { h = rest.push(Boxed { cost: b.cost + 1, val: b.val }) } }
+  }
+  let old = h
+  h = h.push(Boxed { cost: 0, val: 7 })
+  let mut acc = 0
+  while let Some((b, rest)) = h.pop() { h = rest; acc = (acc * 31 + b.cost * 7 + b.val) % 1000003 }
+  (acc, drain(old, fn(x: Int) { x }))
+}
+fn boxes(n: Int) -> Int {
+  let mut h: BinaryHeap[Boxed[Int]] = BinaryHeap.max_by_key(fn(b: Boxed[Int]) { b.cost })
+  let m: Map[Int, Boxed[Int]] = Map.new().insert(1, Boxed { cost: 1, val: 2 })
+  if let Some(b) = m.get(1) { h = h.push(b) }
+  h = h.push(open(One(Boxed { cost: 3, val: 3 }))).push(open(Two(4, 4)))
+  if let Some((b, _)) = Deque.new().push_back(Boxed { cost: 1, val: n }).pop_front() { h = h.push(b) }
+  for b in [3, 1, 2].iter().map(fn(i: Int) { Boxed { cost: i, val: i } }).collect() { h = h.push(b) }
+  for i in 0..<n { h = h.push(Boxed { cost: i % 4, val: i }) }
+  drain(h, fn(x: Int) { x })
+}
+fn singles(n: Int) -> F64 {
+  let mut h = fold([make(4, 0.5f32), make(2, 0.25f32)], BinaryHeap.min_by_key(fn(b: Boxed[F32]) { b.cost }))
+  for i in 0..<n { h = h.push(Boxed { cost: (i * 7) % 5, val: i.to_f64().to_f32() * 0.1f32 }) }
+  let mut acc = 0.0
+  while let Some((b, rest)) = h.pop() { h = rest; acc = acc * 0.5 + b.val.to_f64() }
+  acc
+}
+fn chars(n: Int) -> Int {
+  let mut h = fold([make(4, 'a'), make(2, 'b')], BinaryHeap.min_by_key(fn(b: Boxed[Char]) { b.cost }))
+  for i in 0..<n { h = h.push(Boxed { cost: (i * 7) % 5, val: if i % 2 == 0 { '式' } else { 'z' } }) }
+  drain(h, fn(x: Char) { x.to_int() })
+}
+fn tuples(n: Int) -> Int {
+  let mut h = BinaryHeap.min_by_key(fn(p: (Int, Int)) { p.0 })
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<5 { m = m.insert(i, i * i) }
+  for p in m.entries() { h = h.push(p) }
+  for p in [5, 6].iter().enumerate().collect() { h = h.push(p) }
+  for i in 0..<n { h = h.push((i % 4, i)) }
+  let mut acc = 0
+  while let Some(((a, b), rest)) = h.pop() { h = rest; acc = (acc * 31 + a * 7 + b) % 1000003 }
+  acc
+}
+fn main() effects { Console } {
+  println((ints(60, false), ints(60, true), boxes(40)))
+  println((singles(20), chars(20), tuples(40)))
+}

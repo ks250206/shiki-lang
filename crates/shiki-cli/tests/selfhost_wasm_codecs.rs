@@ -197,7 +197,7 @@ fn each<T: Sync>(cases: &[T], check: impl Fn(&T) + Sync) {
     });
 }
 
-const PURE: [&str; 15] = [
+const PURE: [&str; 16] = [
     "codecs",
     "json-codec",
     "json_writer",
@@ -212,6 +212,7 @@ const PURE: [&str; 15] = [
     "floats",
     "edges",
     "escapes",
+    "ignored_keys",
     "dbg_labels",
 ];
 
@@ -312,6 +313,7 @@ fn static_codecs_match_the_interpreter_on_native() {
     let cases = [
         "edges",
         "escapes",
+        "ignored_keys",
         "json_writer",
         "units",
         "block_scalar",
@@ -606,7 +608,7 @@ fn long_documents_match_the_interpreter_on_javascript() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    for name in ["block_scalar", "wide_array"] {
+    for name in ["block_scalar", "wide_array", "ignored_keys"] {
         let file = format!("{name}.shiki");
         fs::copy(case(name), dir.path().join(&file)).unwrap();
         let cli = Path::new(env!("CARGO_BIN_EXE_shiki"));

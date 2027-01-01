@@ -1,0 +1,39 @@
+// #1246: a trap while keyed heaps and popped items are alive. The argument
+// selects the place.
+struct Job { cost: Int, name: String }
+struct Cell { cost: Int, at: Int }
+fn work(n: Int, at: String) -> Int effects { Console } {
+  let mut jobs = BinaryHeap.min_by_key(fn(j: Job) { j.cost })
+  let mut cells = BinaryHeap.max_by_key(fn(c: Cell) { c.cost })
+  let mut kept = jobs
+  defer { println(("left", jobs.len(), cells.len(), kept.len())) }
+  for i in 0..<n {
+    jobs = jobs.push(Job { cost: i * 3 % 7, name: "job" + i.to_string() })
+    cells = cells.push(Cell { cost: i * 3 % 7, at: i })
+    if i == 5 { kept = jobs }
+    if at == "push" { cells = cells.push(Cell { cost: 1, at: 7 / (6 - i) }) }
+  }
+  let mut sum = 0
+  for i in 0..<2 * n {
+    if at == "unwrap" {
+      let (j, rest) = jobs.pop().unwrap()
+      jobs = rest
+      sum += j.name.byte_len()
+    } else if at == "item" {
+      if let Some((j, rest)) = jobs.pop() {
+        sum += 10 / (j.cost - 4) + j.name.byte_len()
+        jobs = rest
+      }
+    } else {
+      let (c, rest) = cells.pop().unwrap()
+      sum += 10 / (c.at - 3) + rest.len()
+      cells = rest
+    }
+  }
+  sum
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, Environment } {
+  let args = await Cli.args()?
+  println(work(12, args[0]))
+  Ok(())
+}

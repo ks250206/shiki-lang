@@ -7,9 +7,10 @@
 //! ADR 0425 adds owner/view lanes and status-first register returns.
 //! Only uniform entries and wide bundles need an output pointer.
 use super::*;
-use crate::ir::{intrinsic::Intrinsic, seq};
+use crate::ir::{core::BasicBlock, intrinsic::Intrinsic, seq};
 use cranelift_frontend::Variable;
 use scalar::{BORROWED, KIND, LEN, OWNER, PTR};
+use std::cell::LazyCell;
 
 const INLINE: i64 = 11;
 const TAG: i64 = 10;
@@ -83,18 +84,19 @@ impl Pass {
             Self::Presence | Self::Boxed(_) => (I64, 1),
             Self::Result(_) | Self::Closure => (I64, 2),
             Self::View(_) => (I64, 3),
-            Self::Fields(shape) => (I64, shape.len()),
+            Self::Fields(shape) => (I64, shape.live().count()),
         };
         (0..n).map(move |i| match self {
-            Self::Fields(shape) => shape.lane(i),
+            Self::Fields(shape) => shape.lane(shape.live().nth(i).unwrap()),
             _ => ty,
         })
     }
 
-    pub(super) fn owner_lane(self) -> Option<usize> {
+    /// The lanes with a reference.
+    pub(super) fn owner_lanes(self) -> Vec<usize> {
         match self {
-            Self::Fields(shape) => shape.owner.map(usize::from),
-            _ => self.owner().then_some(0),
+            Self::Fields(shape) => shape.owner_lanes().collect(),
+            _ => self.owner().then_some(0).into_iter().collect(),
         }
     }
     /// Whether the original plan has an ownership action for this operand.
@@ -129,6 +131,10 @@ impl DirectCall {
     }
     pub fn uniform(&self) -> bool {
         self.params.is_empty()
+    }
+    /// Whether records of scalars may leave their boxes here.
+    pub(super) fn accepts_fields(&self) -> bool {
+        self.heap.as_ref().is_some_and(|h| !h.needs_fields)
     }
 
     pub fn lanes(&self) -> impl Iterator<Item = Type> + '_ {
@@ -337,17 +343,18 @@ fn convention(
 /// Exclusions propagate to callers, so a recursive group stays or falls as a
 /// whole. Mixed-use methods get a separate uniform entry for the vtable.
 /// `loops` tells whether array loops have versioned copies in this module.
-pub(in crate::native_codegen) fn direct_calls(
+///
+/// This is the first step, with every record still in its box.
+pub(in crate::native_codegen) fn conventions(
     p: &Program<Function>,
     heap_calls: bool,
-    max_results: usize,
     plans: &[abi::Frame],
     composite: bool,
     loops: bool,
     is_adapter: impl Fn(usize) -> bool,
-) -> (Vec<Result<DirectCall, Exclusion>>, Vec<fields::Shapes>) {
+) -> Vec<Result<DirectCall, Exclusion>> {
     let funcs = &p.functions;
-    let mut callers = vec![vec![]; funcs.len()];
+    let callers = callers(p);
     let mut out: Vec<_> = funcs
         .iter()
         .zip(plans)
@@ -366,19 +373,10 @@ pub(in crate::native_codegen) fn direct_calls(
         })
         .collect();
     let mut dynamic = BTreeSet::new();
-    for (n, f) in funcs.iter().enumerate() {
+    for f in funcs {
         for i in f.blocks.iter().flat_map(|b| &b.instructions) {
-            match &i.op {
-                Op::MakeDyn { methods, .. } => {
-                    for id in methods {
-                        dynamic.insert(id.0);
-                    }
-                }
-                Op::Call {
-                    target: Callee::Direct(id),
-                    ..
-                } => callers[id.0].push(n),
-                _ => {}
+            if let Op::MakeDyn { methods, .. } = &i.op {
+                dynamic.extend(methods.iter().map(|id| id.0));
             }
         }
     }
@@ -406,24 +404,142 @@ pub(in crate::native_codegen) fn direct_calls(
             out[id] = Err(Exclusion::Root("dynamic-method", None));
         }
     }
+    propagate(funcs, &callers, &mut out);
+    out
+}
+
+fn callers(p: &Program<Function>) -> Vec<Vec<usize>> {
+    let mut callers = vec![vec![]; p.functions.len()];
+    for (n, f) in p.functions.iter().enumerate() {
+        for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Op::Call {
+                target: Callee::Direct(id),
+                ..
+            } = i.op
+            {
+                callers[id.0].push(n);
+            }
+        }
+    }
+    callers
+}
+
+fn propagate(
+    funcs: &[Function],
+    callers: &[Vec<usize>],
+    out: &mut [Result<DirectCall, Exclusion>],
+) {
+    let mut work: Vec<_> = (0..funcs.len()).filter(|&n| out[n].is_err()).collect();
+    while let Some(id) = work.pop() {
+        for &n in &callers[id] {
+            if out[n].is_ok() {
+                out[n] = Err(Exclusion::Callee(funcs[id].signature.item.name.clone()));
+                work.push(n);
+            }
+        }
+    }
+}
+
+/// The functions of closures, handlers and trait objects.
+pub(super) fn indirect<'a>(blocks: impl Iterator<Item = &'a BasicBlock>) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for i in blocks.flat_map(|b| &b.instructions) {
+        match &i.op {
+            Op::Closure(id, _) => {
+                out.insert(id.0);
+            }
+            Op::MakeDyn { methods, .. } => out.extend(methods.iter().map(|id| id.0)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether more than one activation of `n` can exist at a time.
+fn recurs(funcs: &[Function], indirect: &BTreeSet<usize>, n: usize) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![n];
+    while let Some(k) = work.pop() {
+        for i in funcs[k].blocks.iter().flat_map(|b| &b.instructions) {
+            let next = match &i.op {
+                Op::Call {
+                    target: Callee::Direct(id),
+                    ..
+                } => vec![id.0],
+                // Runtime operations also call closures.
+                Op::Call { .. } | Op::Handle(..) | Op::HandleGroup(..) | Op::Perform(..) => {
+                    indirect.iter().copied().collect()
+                }
+                _ => continue,
+            };
+            if next.contains(&n) {
+                return true;
+            }
+            work.extend(next.into_iter().filter(|&k| seen.insert(k)));
+        }
+    }
+    false
+}
+
+/// The stack of every framed function beyond the budget of a recursion.
+pub(super) fn crowded(
+    funcs: &[Function],
+    calls: &[Result<DirectCall, Exclusion>],
+    shapes: &[fields::Shapes],
+) -> BTreeMap<usize, usize> {
+    let mut out = BTreeMap::new();
+    let indirect = LazyCell::new(|| indirect(funcs.iter().flat_map(|f| &f.blocks)));
+    for (n, f) in funcs.iter().enumerate() {
+        if calls[n].is_err() {
+            let bytes = heap::framed_stack(f, &shapes[n], calls);
+            if heap::over_budget(bytes) && recurs(funcs, &indirect, n) {
+                out.insert(n, bytes);
+            }
+        }
+    }
+    out
+}
+
+/// What [`direct_calls`] selects: the conventions, the unboxed records of each
+/// function, and the functions which have no stack for wide ones.
+pub(in crate::native_codegen) type Selection = (
+    Vec<Result<DirectCall, Exclusion>>,
+    Vec<fields::Shapes>,
+    BTreeSet<usize>,
+);
+
+/// Choose the records that leave their boxes, for the [`conventions`] of `p`.
+/// `value_ops` lets framed functions edit keyed heaps in place.
+pub(in crate::native_codegen) fn direct_calls(
+    p: &Program<Function>,
+    mut out: Vec<Result<DirectCall, Exclusion>>,
+    max_results: usize,
+    plans: &[abi::Frame],
+    composite: bool,
+    heap_calls: bool,
+    value_ops: bool,
+) -> Selection {
+    let funcs = &p.functions;
+    let callers = callers(p);
     // Rejecting an oversized layout can invalidate callers and other
     // field flows. Re-solve from boxed conventions until the set is closed.
+    // A function without the stack for wide records first falls back to those
+    // that fit the registers, then its callees do, and only then it gets a
+    // frame: that would exclude its callers as well.
+    let (mut narrow, mut callees) = (BTreeSet::new(), BTreeSet::new());
+    let indirect = LazyCell::new(|| indirect(funcs.iter().flat_map(|f| &f.blocks)));
+    let mut single = BTreeMap::new();
     loop {
         // Only the last round splits fields, and it can skip `fields::select`.
         // What an earlier round left in a box stays there.
         refusal::withdraw(refusal::Pass::Fields);
-        let mut work: Vec<_> = (0..funcs.len()).filter(|&n| out[n].is_err()).collect();
-        while let Some(id) = work.pop() {
-            for &n in &callers[id] {
-                if out[n].is_ok() {
-                    out[n] = Err(Exclusion::Callee(funcs[id].signature.item.name.clone()));
-                    work.push(n);
-                }
-            }
-        }
+        propagate(funcs, &callers, &mut out);
         let mut selected = out.clone();
-        let shapes = if selected.iter().flatten().any(|c| c.heap.is_some()) {
-            fields::select(p, plans, &mut selected)
+        // Joins and heap items of framed functions need no direct call.
+        let shapes = if heap_calls && composite {
+            fields::select(p, plans, &mut selected, value_ops, |n| {
+                narrow.contains(&n) || callees.contains(&n)
+            })
         } else {
             vec![fields::Shapes::new(); funcs.len()]
         };
@@ -432,26 +548,80 @@ pub(in crate::native_codegen) fn direct_calls(
                 composite && !call.uniform() && call.result.lanes().count() <= max_results;
         }
         let mut changed = false;
+        let mut failed = BTreeSet::new();
         for (id, call) in selected.iter_mut().enumerate() {
             if let Ok(call) = call
                 && let Some(layout) = &mut call.heap
                 && !std::sync::Arc::make_mut(layout).finish(&plans[id], call.result)
             {
-                out[id] = Err(Exclusion::Root("aggregate-layout", None));
                 changed = true;
+                failed.insert(id);
+                // The boxes of a caller without the stack for wide records can
+                // be at fault. It would lose its convention with this function.
+                let mut blamed = false;
+                for &n in &callers[id] {
+                    if out[n].is_ok() && narrow.remove(&n) {
+                        out[n] = Err(Exclusion::Root("stack-budget", None));
+                        blamed = true;
+                    }
+                }
+                if blamed {
+                    callees.clear();
+                } else {
+                    out[id] = Err(Exclusion::Root("aggregate-layout", None));
+                }
             }
         }
         for (id, f) in funcs.iter().enumerate() {
-            if let Ok(call) = &selected[id]
+            // The stack of a function without a layout means nothing.
+            if !failed.contains(&id)
+                && out[id].is_ok()
+                && let Ok(call) = &selected[id]
                 && let Some(layout) = &call.heap
-                && !layout.fits_stack(f, &plans[id], &selected)
+                && !layout.fits_stack(f, &plans[id], &call.params, &selected, heap::BUDGET)
+                && !(*single
+                    .entry(id)
+                    .or_insert_with(|| !recurs(funcs, &indirect, id))
+                    && layout.fits_stack(
+                        f,
+                        &plans[id],
+                        &call.params,
+                        &selected,
+                        heap::SINGLE_BUDGET,
+                    ))
             {
-                out[id] = Err(Exclusion::Root("stack-budget", None));
                 changed = true;
+                if narrow.insert(id) {
+                    continue;
+                }
+                let mut wide = false;
+                for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+                    if let Op::Call {
+                        target: Callee::Direct(callee),
+                        ..
+                    } = i.op
+                    {
+                        wide |= callees.insert(callee.0);
+                    }
+                }
+                if !wide {
+                    out[id] = Err(Exclusion::Root("stack-budget", None));
+                    narrow.remove(&id);
+                    // That did not help, so the callees need not suffer.
+                    callees.clear();
+                }
             }
         }
         if !changed {
-            return (selected, shapes);
+            // Boxes of a framed function are in its Slots, as before.
+            for n in crowded(funcs, &selected, &shapes).into_keys() {
+                let wide = shapes[n].values().any(|s| s.len() > fields::REGISTER_WORDS);
+                changed |= wide && narrow.insert(n);
+            }
+        }
+        if !changed {
+            narrow.extend(callees);
+            return (selected, shapes, narrow);
         }
     }
 }
@@ -650,7 +820,10 @@ impl<M: Module> Slots<'_, '_, M> {
         };
         // Snapshot every argument before consuming even one of them.
         for (&v, &pass) in args.iter().zip(&call.params) {
-            argv.extend(self.lanes(v, pass));
+            match pass {
+                Pass::Fields(shape) => argv.extend(self.field_args(v, shape)),
+                _ => argv.extend(self.lanes(v, pass)),
+            }
         }
         if self.body.rt.instrument || call.uniform() {
             argv.push(self.counts);
@@ -661,7 +834,8 @@ impl<M: Module> Slots<'_, '_, M> {
         for ((&v, &pass), &pin) in args.iter().zip(&call.params).zip(&call.borrowed) {
             if pass.owner() || pass == Pass::Presence {
                 let moved = actions.next() == Some(&Action::Move(v));
-                let Some(owner) = pass.owner_lane() else {
+                let owners = pass.owner_lanes();
+                if owners.is_empty() {
                     // Scalar fields and Presence need no RC. A box at the caller
                     // still owns its reference until the call has completed.
                     if moved && !self.fields.contains_key(&v) {
@@ -669,7 +843,7 @@ impl<M: Module> Slots<'_, '_, M> {
                     }
                     at += pass.lanes().count();
                     continue;
-                };
+                }
                 if pin {
                     if moved {
                         deferred.push(v);
@@ -682,12 +856,16 @@ impl<M: Module> Slots<'_, '_, M> {
                 {
                     // A sibling argument still borrows the caller's reference.
                     // The callee can consume this copy before its final read.
-                    self.retain_owner(argv[at + owner]);
+                    for owner in owners {
+                        self.retain_owner(argv[at + owner]);
+                    }
                     deferred.push(v);
                 } else if moved {
                     self.forget(v);
                 } else if !self.literals.contains(&v) {
-                    self.retain_owner(argv[at + owner]);
+                    for owner in owners {
+                        self.retain_owner(argv[at + owner]);
+                    }
                 }
             }
             at += pass.lanes().count();
@@ -759,8 +937,12 @@ impl<M: Module> Slots<'_, '_, M> {
         mut lanes: &[Value],
     ) {
         for (&id, &pass) in params.iter().zip(&call.params) {
-            self.bind(id, pass, lanes);
-            lanes = &lanes[pass.lanes().count()..];
+            let (own, rest) = lanes.split_at(pass.lanes().count());
+            match pass {
+                Pass::Fields(shape) => self.field_entry(id, shape, own),
+                _ => self.bind(id, pass, own),
+            }
+            lanes = rest;
         }
     }
 
@@ -822,6 +1004,23 @@ impl<M: Module> Slots<'_, '_, M> {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
+    fn direct_calls(
+        p: &Program<Function>,
+        heap_calls: bool,
+        max_results: usize,
+        plans: &[abi::Frame],
+        composite: bool,
+        value_ops: bool,
+        loops: bool,
+        is_adapter: impl Fn(usize) -> bool,
+    ) -> (Vec<Result<DirectCall, Exclusion>>, Vec<fields::Shapes>) {
+        let out = conventions(p, heap_calls, plans, composite, loops, is_adapter);
+        let (calls, shapes, _) =
+            super::direct_calls(p, out, max_results, plans, composite, heap_calls, value_ops);
+        (calls, shapes)
+    }
+
     fn core(src: &str) -> Program<Function> {
         let ast = shiki_syntax::parse(src).unwrap();
         let checked = crate::check(&ast).unwrap();
@@ -838,7 +1037,7 @@ fn main() effects { Console } { println(flip(Dir.Up)) }
 "#,
         );
         let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
-        let (calls, _) = direct_calls(&p, true, 1, &plan.functions, true, true, |_| false);
+        let (calls, _) = direct_calls(&p, true, 1, &plan.functions, true, true, true, |_| false);
         let flip = p
             .functions
             .iter()
@@ -877,6 +1076,7 @@ fn main() effects { Console } {
                 true,
                 direct_result_limit(target),
                 &plan.functions,
+                true,
                 true,
                 true,
                 |_| false,
@@ -931,7 +1131,10 @@ fn main() effects { Console } {
             "aarch64-unknown-linux-gnu",
         ] {
             let limit = direct_result_limit(target);
-            let (calls, _) = direct_calls(&p, true, limit, &plan.functions, true, true, |_| false);
+            let (calls, _) =
+                direct_calls(&p, true, limit, &plan.functions, true, true, true, |_| {
+                    false
+                });
             let get = |name: &str| {
                 let id = p
                     .functions
@@ -944,7 +1147,12 @@ fn main() effects { Console } {
             assert_eq!(ray.result.lanes().collect::<Vec<_>>(), [F64; 6]);
             assert!(!ray.registers);
             let first = get("first");
-            assert_eq!(first.params, [ray.result]);
+            // Only the half that `first` reads, of the same shape.
+            assert_eq!(first.params[0].lanes().collect::<Vec<_>>(), [F64; 3]);
+            let (Pass::Fields(part), Pass::Fields(all)) = (first.params[0], ray.result) else {
+                panic!("{first:?}");
+            };
+            assert_eq!((part.len(), part.live().count()), (all.len(), 3));
             assert_eq!(first.result.lanes().collect::<Vec<_>>(), [F64; 3]);
             assert_eq!(first.registers, limit >= 3);
             let mixed = get("mixed");
@@ -952,7 +1160,7 @@ fn main() effects { Console } {
                 mixed.result.lanes().collect::<Vec<_>>(),
                 [I64, F64, I64, I64, I64, I64, I64]
             );
-            assert_eq!(mixed.result.owner_lane(), Some(4));
+            assert_eq!(mixed.result.owner_lanes(), [4]);
             assert!(!mixed.registers);
             assert!(matches!(get("escapes").result, Pass::Boxed(_)));
 
@@ -969,7 +1177,7 @@ fn main() effects { Console } {
     }
 
     #[test]
-    fn field_selection_stops_at_register_and_ownership_limits() {
+    fn field_selection_passes_live_words_and_every_owner() {
         let p = core(
             r#"
 struct V { x: F64, y: F64, z: F64 }
@@ -985,16 +1193,118 @@ fn main() effects { Console } {
         let verified = ir::verify(&p).unwrap();
         let mut plan = abi::lower(&verified).unwrap();
         abi::plan_moves(&verified, &mut plan);
-        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, true, |_| false);
         for (f, call) in p.functions.iter().zip(calls) {
             match f.signature.item.name.as_str() {
                 "sample" => {
                     let call = call.unwrap();
-                    assert_eq!(call.lanes().filter(|&t| t == F64).count(), 6);
-                    assert!(matches!(call.params.last(), Some(Pass::Boxed(_))));
+                    assert_eq!(call.lanes().collect::<Vec<_>>(), [F64; 3]);
+                    assert!(call.params.iter().all(|p| matches!(p, Pass::Fields(_))));
                 }
-                "share" => assert!(matches!(call.unwrap().result, Pass::Boxed(_))),
+                // One array in two fields is one owner for each of them.
+                "share" => {
+                    let result = call.unwrap().result;
+                    assert!(matches!(result, Pass::Fields(_)));
+                    assert_eq!(result.owner_lanes(), [0, 3]);
+                }
                 _ => {}
+            }
+        }
+    }
+
+    /// Arguments behind the registers go to the stack on every target, while
+    /// a recursion that would exceed its share of the stack keeps boxes.
+    #[test]
+    fn wide_fields_use_stack_arguments_within_the_stack_budget() {
+        // The checker descends into the long sums below.
+        let run = std::thread::Builder::new().stack_size(64 << 20);
+        run.spawn(wide_fields).unwrap().join().unwrap();
+    }
+
+    fn wide_fields() {
+        let wide = |n: usize| {
+            let all = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>();
+            let fields = all(&|i| format!("f{i}: {}", ["F64", "Int", "F32", "Bool"][i % 4]));
+            let values = all(&|i| {
+                let value = ["x", "k", "x.to_f32()", "k > 1"][i % 4];
+                format!("f{i}: {value}")
+            });
+            let sum = |v: &str| {
+                let terms = all(&|i| match i % 4 {
+                    0 => format!("{v}.f{i}"),
+                    1 => format!("{v}.f{i}.to_f64()"),
+                    2 => format!("{v}.f{i}.to_f64()"),
+                    _ => format!("(if {v}.f{i} {{ 1.0 }} else {{ 0.0 }})"),
+                });
+                terms.join(" + ")
+            };
+            let (fields, values) = (fields.join(", "), values.join(", "));
+            format!(
+                "struct W {{ {fields} }}
+fn make(x: F64, k: Int) -> W {{ W {{ {values} }} }}
+fn one(w: W) -> F64 {{ w.f1.to_f64() + w.f4 }}
+fn all(k: Int, w: W) -> F64 {{ if k == 0 {{ {} }} else {{ all(k - 1, w) }} }}
+fn deep(k: Int, a: W, b: W, c: W) -> F64 {{
+  if k == 0 {{ 0.5 }} else {{ deep(k - 1, b, c, a) + {} + {} + {} }}
+}}
+fn main() effects {{ Console }} {{
+  let w = make(1.5, 2)
+  let v = other(1.5, 2)
+  println(one(w) + all(3, w) + deep(3, v, v, v))
+}}
+fn other(x: F64, k: Int) -> W {{ W {{ {values} }} }}",
+                sum("w"),
+                sum("a"),
+                sum("b"),
+                sum("c")
+            )
+        };
+        for n in [16, 20, 24, 32, 33] {
+            let p = core(&wide(n));
+            let verified = ir::verify(&p).unwrap();
+            let mut plan = abi::lower(&verified).unwrap();
+            abi::plan_moves(&verified, &mut plan);
+            for target in [
+                "x86_64-unknown-linux-gnu",
+                X64_MSVC,
+                "aarch64-apple-darwin",
+                "aarch64-unknown-linux-gnu",
+            ] {
+                let limit = direct_result_limit(target);
+                let (calls, _) =
+                    direct_calls(&p, true, limit, &plan.functions, true, true, true, |_| {
+                        false
+                    });
+                // `make`, `one`, `all`, `deep` in source order.
+                let [make, one, all, deep] = &calls[..4] else {
+                    unreachable!()
+                };
+                let narrow = |call: &DirectCall| {
+                    let mut params = call.params.iter();
+                    params.all(|p| matches!(p, Pass::Scalar(_) | Pass::Boxed(_)))
+                };
+                assert!(deep.as_ref().map_or(true, narrow), "{n} {deep:?}");
+                if n > 32 {
+                    let boxed = |c: &DirectCall| !matches!(c.result, Pass::Fields(_)) && narrow(c);
+                    assert!(calls[..4].iter().flatten().all(boxed), "{calls:?}");
+                    continue;
+                }
+                let (make, one, all) = (
+                    make.as_ref().unwrap(),
+                    one.as_ref().unwrap(),
+                    all.as_ref().unwrap(),
+                );
+                let of = |i: usize| if i.is_multiple_of(2) { F64 } else { I64 };
+                let words: Vec<_> = (0..n).map(of).collect();
+                assert_eq!(make.result.lanes().collect::<Vec<_>>(), words);
+                assert!(!make.registers);
+                assert_eq!(one.lanes().collect::<Vec<_>>(), [I64, F64]);
+                assert_eq!(all.lanes().skip(1).collect::<Vec<_>>(), words);
+                if let Ok(builder) = isa::lookup_by_name(target) {
+                    let isa = finish_object_isa(builder, true).unwrap();
+                    bridge_object_with_isa(&verified, |_, _| Ok(vec![]), None, false, true, isa)
+                        .unwrap();
+                }
             }
         }
     }
@@ -1009,10 +1319,10 @@ fn main() {}
 "#,
         );
         let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
-        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, true, |_| false);
         assert!(calls[0].as_ref().unwrap().heap.is_none());
         assert!(calls[1].as_ref().unwrap().heap.is_some());
-        let (adapters, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |n| n < 2);
+        let (adapters, _) = direct_calls(&p, true, 4, &plan.functions, true, true, true, |n| n < 2);
         for call in &adapters[..2] {
             assert!(matches!(call, Err(Exclusion::Root("ad-adapter", None))));
         }
@@ -1032,7 +1342,8 @@ fn main() {}
             for (f, name) in p.functions.iter_mut().zip(["char_offset", "array_join"]) {
                 f.signature.item.name = format!("{module}::{name}");
             }
-            let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+            let (calls, _) =
+                direct_calls(&p, true, 4, &plan.functions, true, true, true, |_| false);
             let builtin = module != "user";
             assert_eq!(
                 prelude_kernel(&p, &p.functions[0], Repr::Number(Scalar::I64)),

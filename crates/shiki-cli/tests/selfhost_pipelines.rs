@@ -1814,6 +1814,19 @@ fn keyed_heaps_match_the_interpreter_on_native_js_and_wasm_gc() {
 }
 
 #[test]
+fn keyed_heap_edits_match_the_interpreter() {
+    sequence_fixture("keyed_heap_edits.shiki", &[], true);
+    sequence_fixture("keyed_heap_generic.shiki", &[], true);
+}
+
+#[test]
+fn traps_around_keyed_heaps_match_the_interpreter() {
+    for place in ["push", "unwrap", "item", "cell"] {
+        sequence_fixture("keyed_heap_traps.shiki", &[place], false);
+    }
+}
+
+#[test]
 fn iterators_across_functions_match_the_interpreter() {
     sequence_fixture("iterator.shiki", &[], false);
 }

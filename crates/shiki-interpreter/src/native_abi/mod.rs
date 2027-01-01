@@ -705,6 +705,11 @@ pub const SYMBOLS: &[Symbol] = &[
         result: None,
     },
     Symbol {
+        name: "shiki_rt_detach",
+        args: &[Ptr, Ptr, U32],
+        result: None,
+    },
+    Symbol {
         name: "shiki_rt_text_eq",
         args: &[Ptr, Ptr],
         result: Some(Scalar::I64),
@@ -728,6 +733,12 @@ pub const SYMBOLS: &[Symbol] = &[
     Symbol {
         name: "shiki_rt_simd",
         args: &[Ptr, Ptr, Ptr, U32],
+        result: Some(U32),
+    },
+    // `push` and `pop` of a keyed heap in place (#1246).
+    Symbol {
+        name: "shiki_rt_heap",
+        args: &[Ptr, Ptr, Ptr, Ptr, U32],
         result: Some(U32),
     },
 ];

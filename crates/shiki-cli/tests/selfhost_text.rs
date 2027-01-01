@@ -2,6 +2,8 @@
 //! source through Stage 2 to every backend. The byte counts of the position
 //! caches themselves are checked in `shiki-rt/tests/text.c`.
 #![cfg(not(target_family = "wasm"))]
+#[path = "selfhost/sanitizer.rs"]
+mod sanitizer;
 #[cfg(not(shiki_embedded_stage2))]
 #[path = "selfhost/stage1.rs"]
 mod stage1;
@@ -438,4 +440,128 @@ fn main() effects { Console } {
     assert_eq!(counts["alloc_count"], 1);
     assert_eq!(counts["free_count"], 1);
     assert_eq!(counts["copy_bytes"], (expected.len() - 1) as u64);
+}
+
+/// Issue #1247. Trims, words, scalars and their positions, keys that are views
+/// of a larger text, and arrays of characters.
+#[test]
+fn text_kernels_agree_and_balance_their_references() {
+    let cli = Cli::new();
+    let source = include_str!("selfhost/text_kernels.shiki");
+    cli.write(source);
+    let expected = success(
+        cli.command(&["run", "main.shiki", "--target", "interpreter"])
+            .output()
+            .unwrap(),
+    );
+    assert!(expected.lines().count() > 900, "{expected}");
+    cli.everywhere(source, &expected);
+    let parallel = r#"
+fn main() effects { Console } {
+  let cs: Array[Char] = "aé雪🦀 \n".repeat(20000).chars().collect()
+  let up = cs.par_map(fn(c: Char) { if c == 'a' { 'Z' } else { c } })
+  let wide = cs.par_filter(fn(c: Char) { c.to_int() > 127 })
+  let back = cs.par_map(fn(c: Char) { c.to_int() }).par_map(fn(n: Int) { Char.from_int(n).unwrap() })
+  println((cs.len(), up[6], wide.len(), wide[2], back == cs, up.iter().collect_string().byte_len()))
+}
+"#;
+    let cc = sanitizer::wrapper(cli.dir.path());
+    for (source, expected) in [
+        (source, expected.as_str()),
+        (parallel, "(120000, 'Z', 60000, '🦀', true, 240000)\n"),
+    ] {
+        let (out, counts) = counted(&cli.native(source));
+        assert_eq!(out, expected);
+        assert_eq!(counts["alloc_count"], counts["free_count"]);
+        if let Some(cc) = &cc {
+            let args = [
+                "build",
+                "main.shiki",
+                "--target",
+                "native",
+                "--pipeline",
+                "core",
+                "-o",
+                "san.exe",
+                "--cc",
+            ];
+            success(cli.command(&args).arg(cc).output().unwrap());
+            let out = Command::new(cli.dir.path().join("san.exe")).output();
+            assert_eq!(success(out.unwrap()), expected);
+        }
+    }
+}
+
+/// A key that only probes a map is a view of its text, trimmed or not. Only a
+/// new key is copied out of a large text, and only once.
+#[test]
+fn trimmed_keys_and_characters_need_no_temporary_text() {
+    let cli = Cli::new();
+    let exe = |rounds: usize, body: &str| {
+        cli.native(&format!(
+            r#"
+fn main() effects {{ Console }} {{
+  let mut text = ""
+  for i in 0..<100 {{ text += "  key" + (i % 10).to_string() + "  |" + " ".repeat(100) }}
+  let mut m: Map[String, Int] = Map.new()
+  let mut s: Set[String] = Set.new()
+  let mut total = 0
+  for r in 0..<{rounds} {{
+    for i in 0..<100 {{
+      let from = i * 109
+{body}
+    }}
+  }}
+  println((total, m.len(), s.len()))
+}}
+"#
+        ))
+    };
+    for (body, one, two) in [
+        (
+            "      total += m.get(text.substring(from, from + 8).unwrap().trim()).unwrap_or(1)",
+            "(100, 0, 0)\n",
+            "(200, 0, 0)\n",
+        ),
+        (
+            "      m = m.insert(text.substring(from, from + 8).unwrap().trim(), i)",
+            "(0, 10, 0)\n",
+            "(0, 10, 0)\n",
+        ),
+        (
+            "      if s.contains(text.substring(from, from + 8).unwrap().trim_start().trim_end()) { total += 1 }\n      s = s.insert(text.substring(from, from + 8).unwrap().trim())",
+            "(90, 0, 10)\n",
+            "(190, 0, 10)\n",
+        ),
+        (
+            "      if text.get(from + 2) == Some('k') { total += 1 }",
+            "(100, 0, 0)\n",
+            "(200, 0, 0)\n",
+        ),
+    ] {
+        let (out, first) = counted(&exe(1, body));
+        assert_eq!(out, one, "{body}");
+        let (out, second) = counted(&exe(2, body));
+        assert_eq!(out, two, "{body}");
+        assert_eq!(second["alloc_count"], first["alloc_count"], "{body}");
+        assert_eq!(second["alloc_count"], second["free_count"], "{body}");
+    }
+    // One buffer of 1,000 characters, and no reference count for each of them.
+    let (_, counts) = counted(&cli.native(
+        r#"
+fn main() effects { Console } {
+  let text = "aé雪🦀".repeat(250)
+  let words = ("  é " + "ab ".repeat(99)).split_whitespace()
+  let cs: Array[Char] = text.chars().collect()
+  let mut n = words.len()
+  for c in cs { n += c.to_int() }
+  println((n, cs.len(), cs.iter().collect_string() == text))
+}
+"#,
+    ));
+    assert_eq!(counts["alloc_count"], counts["free_count"]);
+    assert!(counts["alloc_count"] < 20, "{counts:?}");
+    assert!(counts["retain_count"] < 200, "{counts:?}");
+    // `repeat` grows its two buffers 9 times. Nothing else may grow one.
+    assert_eq!(counts["realloc_count"], 9, "{counts:?}");
 }

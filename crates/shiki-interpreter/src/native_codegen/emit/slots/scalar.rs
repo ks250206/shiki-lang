@@ -887,6 +887,15 @@ impl<M: Module> Slots<'_, '_, M> {
         let start = l.chunk.as_ref().map_or(l.blocks[&l.first], |c| c.again);
         promotion.rows = self.declare_rows(&l.arrays.rows);
         for &id in l.arrays.carried.keys() {
+            if let Some(&(shape, _)) = self.fields.get(&id) {
+                // Already in registers, so there is no storage to check.
+                let lanes = self.field_lanes(id, shape);
+                for (&(var, _), lane) in promotion.rows[&id].iter().zip(lanes) {
+                    self.body.b.def_var(var, lane);
+                }
+                promotion.writeback.push((id, None));
+                continue;
+            }
             let data = self.load(id, PTR, I64);
             let owner = self.load(id, OWNER, I64);
             let borrowed = self.load(id, BORROWED, I32);
@@ -894,7 +903,7 @@ impl<M: Module> Slots<'_, '_, M> {
             self.require(unique, fallback);
             self.guard_row(owner, l.arrays.rows[&id], false, fallback);
             self.load_row(&promotion.rows[&id], data);
-            promotion.writeback.push((id, data));
+            promotion.writeback.push((id, Some(data)));
         }
         for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
             let [owner, data, len] = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {
@@ -1014,11 +1023,12 @@ impl<M: Module> Slots<'_, '_, M> {
     ) -> BTreeMap<ValueId, Vec<(Variable, Type)>> {
         let b = &mut self.body.b;
         let mut fields = |row: &version::Row| {
-            let kinds = row.kinds[..row.count].iter();
+            let kinds = row.kinds[..row.count].iter().enumerate();
             kinds
-                .map(|kind| {
-                    let ty = if matches!(kind, 79 | 122) { F64 } else { I64 };
-                    (b.declare_var(ty), ty)
+                .map(|(k, kind)| match kind {
+                    _ if row.owns(k) => (b.declare_var(I64), project::IN_ROW),
+                    79 | 122 => (b.declare_var(F64), F64),
+                    _ => (b.declare_var(I64), I64),
                 })
                 .collect()
         };
@@ -1071,7 +1081,18 @@ impl<M: Module> Slots<'_, '_, M> {
         let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
         let base = b.ins().load(I64, flags, owner, FIELDS);
         let full = b.ins().icmp(IntCC::Equal, data, base);
-        let strong = if let Some(flag) = self.body.rt.worker_flag {
+        let strong = self.strong(owner);
+        let b = &mut self.body.b;
+        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
+        let ok = b.ins().band(owned, full);
+        b.ins().band(ok, unique)
+    }
+
+    /// The reference count of an owner.
+    pub(super) fn strong(&mut self, owner: Value) -> Value {
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::trusted();
+        if let Some(flag) = self.body.rt.worker_flag {
             // The workers of memory.c: not zero while another thread may use
             // the owner. No import at all for programs without workers (#767).
             let global = self.body.m.declare_data_in_func(flag, b.func);
@@ -1092,10 +1113,7 @@ impl<M: Module> Slots<'_, '_, M> {
             count
         } else {
             b.ins().load(I64, flags, owner, 0)
-        };
-        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
-        let ok = b.ins().band(owned, full);
-        b.ins().band(ok, unique)
+        }
     }
 
     /// Write an element of a buffer that the guards of this copy found to be
@@ -1304,7 +1322,8 @@ impl<M: Module> Slots<'_, '_, M> {
 
     // The array may have widened to Slots. In that case the child itself
     // may be typed or Slot-backed. Resolve both strides once per index.
-    fn row_data(&mut self, source: ValueId, at: Value) -> (Value, Value) {
+    // A row of a packed type has one word per field in either case.
+    fn row_data(&mut self, source: ValueId, at: Value, packed: bool) -> (Value, Value) {
         use shiki_rt::layout::{H_DESC, ROWS, STORAGE, TYPED};
         let owner = self.load(source, OWNER, I64);
         let base = self.load(source, PTR, I64);
@@ -1324,6 +1343,11 @@ impl<M: Module> Slots<'_, '_, M> {
         b.switch_to_block(fallback);
         let child = b.ins().load(I64, flags, row, OWNER);
         let ptr = b.ins().load(I64, flags, row, PTR);
+        if packed {
+            b.ins().jump(join, &[ptr.into(), eight.into()]);
+            b.switch_to_block(join);
+            return (data, eight);
+        }
         let desc = b.ins().load(I64, flags, child, H_DESC);
         let kind = b.ins().uload8(I32, flags, desc, STORAGE);
         let diff = b.ins().iadd_imm_s(kind, -i64::from(TYPED));
@@ -1340,7 +1364,7 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     pub(super) fn tuple_words(&mut self, id: ValueId, source: ValueId, at: Value, n: usize) {
-        let (data, stride) = self.row_data(source, at);
+        let (data, stride) = self.row_data(source, at, false);
         let b = &mut self.body.b;
         let words = (0..n)
             .map(|k| {
@@ -1365,8 +1389,14 @@ impl<M: Module> Slots<'_, '_, M> {
         b.ins().uextend(I64, equal)
     }
 
-    pub(super) fn row_fields(&mut self, source: ValueId, at: Value, fields: &[(ValueId, usize)]) {
-        let (data, stride) = self.row_data(source, at);
+    pub(super) fn row_fields(
+        &mut self,
+        id: ValueId,
+        source: ValueId,
+        at: Value,
+        fields: &[(ValueId, usize)],
+    ) {
+        let (data, stride) = self.row_data(source, at, self.packed.contains(&id));
         let b = &mut self.body.b;
         let flags = MemFlagsData::new();
         for &(dst, k) in fields {
@@ -1461,7 +1491,7 @@ impl<M: Module> Slots<'_, '_, M> {
             return None;
         };
         let width = match **element {
-            IrTy::Int | IrTy::F64 => 8,
+            IrTy::Int | IrTy::Char | IrTy::F64 => 8,
             IrTy::Bool => 1,
             _ => return None,
         };

@@ -278,7 +278,14 @@ fn main() effects {{ Console }} {{
             retains.push(retain);
         }
         if combined {
-            assert!(retains[0] < retains[1], "{retains:?}");
+            if src == COMBINED {
+                assert!(retains[0] < retains[1], "{retains:?}");
+            } else {
+                // The boxed record is unique and dies at its projections, so
+                // it moves both arrays out without a retain (#1245). Here
+                // replacement saves only the box, which `allocations` checks.
+                assert!(retains.iter().all(|&n| n <= 2), "{retains:?}");
+            }
             // Both variants elide. A hundred pinned calls retain nothing.
             assert!(retains.iter().all(|&n| n < 100), "{retains:?}");
         }

@@ -66,6 +66,17 @@ impl Row {
         Self::layout(p, ty, false)
     }
 
+    /// The layout of an element whose scalars a loop copy may read and write.
+    /// Its references never leave the row (#1245).
+    pub(super) fn element(p: &Program<Function>, ty: &IrTy) -> Option<Self> {
+        Self::of(p, ty).or_else(|| Self::layout(p, ty, true))
+    }
+
+    /// Whether field `k` is a reference.
+    pub(super) fn owns(self, k: usize) -> bool {
+        k < self.count && self.refs & (1 << k) != 0
+    }
+
     pub(super) fn layout(p: &Program<Function>, ty: &IrTy, store: bool) -> Option<Self> {
         let IrTy::Adt(id, args) = ty else { return None };
         let adt = &p.adts[id.0];
@@ -163,6 +174,12 @@ pub(super) struct Arrays {
     pub safe: BTreeSet<ValueId>,
     pub rows: BTreeMap<ValueId, Row>,
     pub carried: BTreeMap<ValueId, ValueId>,
+    /// The array and the index of an element with references, also for a new
+    /// record that takes all of them from the same element. No store in a copy
+    /// changes a reference, so such a record differs only in its scalars.
+    pub elements: BTreeMap<ValueId, (ValueId, ValueId)>,
+    /// These references, as fields of `elements`. The copy never loads them.
+    pub children: BTreeMap<ValueId, ((ValueId, ValueId), usize)>,
     pub invariants: BTreeMap<ValueId, (ValueId, Argument)>,
     /// Borrowed array fields of an invariant record pinned outside the clone.
     pub projections: BTreeMap<ValueId, (ValueId, usize)>,
@@ -429,17 +446,6 @@ fn boxed_store(p: &Program<Function>, array: &IrTy) -> Reason {
     })
 }
 
-/// A read of an element that has no [`lane`].
-pub(super) fn boxed_read(p: &Program<Function>, ty: &IrTy) -> Reason {
-    refusal::explain(|| {
-        if mixed_row(p, ty) {
-            "mixed-row-read"
-        } else {
-            "boxed-element"
-        }
-    })
-}
-
 /// What keeps an operation out of a copy, which has only registers.
 pub(super) fn operation_reason(op: &Op) -> Reason {
     match op {
@@ -447,6 +453,42 @@ pub(super) fn operation_reason(op: &Op) -> Reason {
         Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..) => "effect",
         _ => "boxed-operation",
     }
+}
+
+/// The layout of a record whose references are those of one element, each in
+/// its own field, and that element.
+pub(super) fn rebuilt(
+    p: &Program<Function>,
+    ty: &IrTy,
+    fields: &[(ir::FieldId, ValueId)],
+    regs: &BTreeMap<ValueId, scalar::Register>,
+    children: &BTreeMap<ValueId, ((ValueId, ValueId), usize)>,
+) -> Option<(Row, (ValueId, ValueId))> {
+    let row = Row::element(p, ty)?;
+    let mut found = None;
+    for &(k, v) in fields {
+        if !row.owns(k.0) {
+            regs.get(&v)?;
+            continue;
+        }
+        let &(element, field) = children.get(&v)?;
+        if field != k.0 || *found.get_or_insert(element) != element {
+            return None;
+        }
+    }
+    Some((row, found?))
+}
+
+/// Whether every block of a loop holds `token`. Its storage then lies in the
+/// Slot of a dead owner that no copy of the loop touches, and the edge out of
+/// the loop takes or releases it like any edge.
+pub(super) fn carried<'a>(
+    plan: &abi::Frame,
+    blocks: impl IntoIterator<Item = &'a usize>,
+    token: &abi::Token,
+) -> bool {
+    let mut blocks = blocks.into_iter();
+    blocks.all(|&b| plan.blocks[b].tokens.contains(token))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,7 +642,9 @@ fn candidate(
         if block.params.len() > 12 {
             return Err("too-many-values");
         }
-        if !bp.tokens.is_empty() || bp.exits.iter().any(|e| !e.acquire.is_empty()) {
+        if !bp.tokens.iter().all(|t| carried(plan, &chain, t))
+            || bp.exits.iter().any(|e| !e.acquire.is_empty())
+        {
             return Err("reuse-token");
         }
         if block.params.iter().any(|p| {
@@ -649,7 +693,7 @@ fn candidate(
                     };
                     let lane = lane(p, ty).ok_or("element-type")?;
                     if let Lane::Row(row) = lane {
-                        if row.refs != 0 {
+                        if row.refs != 0 && arrays.elements.get(&value) != Some(&(root, index)) {
                             return Err("mixed-row-write");
                         }
                         arrays.row_names.insert(d, root);
@@ -676,7 +720,7 @@ fn candidate(
                         }
                         a
                     };
-                    let lane = lane(p, &i.result.ty).ok_or_else(|| boxed_read(p, &i.result.ty))?;
+                    let lane = lane(p, &i.result.ty).ok_or("boxed-element")?;
                     let guarded = ranges.guard(a, k, d, &mut arrays)
                         || proofs.enabled && scope.index(a, k, bi);
                     if guarded {
@@ -691,8 +735,8 @@ fn candidate(
                             }
                             arrays.indirect.insert(d);
                         }
-                        if row.refs != 0 && targets.contains(&a) {
-                            return Err("mixed-row-write");
+                        if row.refs != 0 {
+                            arrays.elements.insert(d, (a, k));
                         }
                         arrays.rows.insert(d, row);
                         if !targets.contains(&a)
@@ -710,6 +754,10 @@ fn candidate(
                     arrays.lanes.insert(a, lane);
                 }
                 Op::Field(x, _) if arrays.rows.contains_key(x) && regs.contains_key(&d) => {}
+                Op::Field(x, k) if arrays.rows.get(x).is_some_and(|row| row.owns(k.0)) => {
+                    let element = *arrays.elements.get(x).ok_or("mixed-row-read")?;
+                    arrays.children.insert(d, (element, k.0));
+                }
                 Op::Field(x, k)
                     if matches!(i.result.ty, IrTy::Array(_))
                         && plan.values[x] == Repr::BoxedAdt
@@ -724,10 +772,13 @@ fn candidate(
                 }
                 Op::Record(fields) if fields.iter().all(|(_, v)| regs.contains_key(v)) => {
                     let row = Row::of(p, &i.result.ty).ok_or("element-type")?;
-                    if row.refs != 0 {
-                        return Err("mixed-row-write");
-                    }
                     arrays.rows.insert(d, row);
+                }
+                Op::Record(fields) => {
+                    let (row, element) = rebuilt(p, &i.result.ty, fields, regs, &arrays.children)
+                        .ok_or("mixed-row-write")?;
+                    arrays.rows.insert(d, row);
+                    arrays.elements.insert(d, element);
                 }
                 // Only the depth check of an inlined leaf call. A failure
                 // leaves the loop like a failed poll.
@@ -871,7 +922,7 @@ fn switch_loop(
         ops += b.instructions.len();
         if ops > MAX_OPS
             || b.unwind.is_some()
-            || !bp.tokens.is_empty()
+            || !bp.tokens.iter().all(|t| carried(plan, &chain, t))
             || bp.exits.iter().any(|e| !e.acquire.is_empty())
             || b.params.len() > 12
             || b.params.iter().any(|d| !regs.contains_key(&d.id))
@@ -965,11 +1016,12 @@ fn switch_loop(
 
 pub(super) fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
     Some(match ty {
-        IrTy::Int => Lane::Int,
+        // A scalar value fills a word, too.
+        IrTy::Int | IrTy::Char => Lane::Int,
         IrTy::Bool => Lane::Bool,
         IrTy::F64 => Lane::F64,
         IrTy::F32 => Lane::F32,
-        _ => Lane::Row(Row::of(p, ty)?),
+        _ => Lane::Row(Row::element(p, ty)?),
     })
 }
 
@@ -1019,7 +1071,8 @@ pub(super) struct Promotion {
     pub rows: BTreeMap<ValueId, Vec<(Variable, Type)>>,
     /// Whether AXPY may take pairs, tested in the cloned header.
     pub pairs: Option<Value>,
-    pub writeback: Vec<(ValueId, Value)>,
+    /// Carried records and their storage, if they have any.
+    pub writeback: Vec<(ValueId, Option<Value>)>,
     pub invariants: BTreeSet<ValueId>,
     pub indirect: BTreeSet<ValueId>,
     pub fallback: Option<Block>,

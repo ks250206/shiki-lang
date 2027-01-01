@@ -204,7 +204,15 @@ pub(super) fn convention(
     let result = result
         .and_then(|v| values.get(&v).copied())
         .or_else(|| Pass::of(&f.signature.result, None, true))?;
-    if params.iter().flat_map(|p| p.lanes()).count() > MAX_ARGUMENT_WORDS {
+    // Records of scalars usually leave their boxes. `fits_stack` has the
+    // final word once the others are known to be few.
+    let boxed = f.blocks[0].params.iter().zip(&params);
+    if boxed
+        .filter(|(d, _)| !fields::Fields::of(p, &d.ty).is_ok_and(|s| s.scalar()))
+        .map(|(_, pass)| pass.lanes().count())
+        .sum::<usize>()
+        > MAX_ARGUMENT_WORDS
+    {
         return None;
     }
     let pins = plan.escape.pinned.clone();
@@ -238,13 +246,98 @@ pub(super) struct Layout {
     pub pins: BTreeSet<ValueId>,
     pub scratch: usize,
     constructors: Vec<(ValueId, usize)>,
-    needs_fields: bool,
+    pub(super) needs_fields: bool,
 }
 
 pub(super) struct Bundles {
     pub values: BTreeMap<ValueId, Pass>,
     pub vars: BTreeMap<ValueId, (Pass, Vec<Variable>)>,
     pub pins: BTreeSet<ValueId>,
+}
+
+/// ADR 0425: 10,000 activations on an 8 MiB native stack. Reserve 320 B for
+/// saves, alignment, helper temporaries and outgoing arguments.
+pub(super) const BUDGET: usize = 768;
+/// The same for a function of which only one activation exists at a time. Its
+/// frame does not multiply with the depth of a recursion (#1245).
+pub(super) const SINGLE_BUDGET: usize = 2048;
+const OVERHEAD: usize = 320;
+
+/// The native stack that one activation of a framed function may need. Its
+/// boxes live in Slots, but the scalars do not, nor do unboxed records.
+pub(super) fn framed_stack(
+    f: &Function,
+    shapes: &fields::Shapes,
+    calls: &[Result<DirectCall, Exclusion>],
+) -> usize {
+    let mut widths = BTreeMap::new();
+    let (mut area, mut outgoing) = (0, 0);
+    for b in &f.blocks {
+        for d in b
+            .params
+            .iter()
+            .chain(b.instructions.iter().map(|i| &i.result))
+        {
+            let words = match (&d.ty, shapes.get(&d.id)) {
+                (_, Some(shape)) => shape.len(),
+                (IrTy::Int | IrTy::Bool | IrTy::Char | IrTy::F64 | IrTy::F32, _) => 1,
+                _ => continue,
+            };
+            widths.insert(d.id, words);
+        }
+        for i in &b.instructions {
+            if let Op::Call {
+                target: Callee::Direct(id),
+                ..
+            } = i.op
+                && let Some(Ok(call)) = calls.get(id.0)
+            {
+                let extra = call.lanes().count().saturating_sub(MAX_ARGUMENT_WORDS);
+                outgoing = outgoing.max(extra);
+                if !call.registers {
+                    area = area.max(call.result.lanes().count());
+                }
+            }
+        }
+    }
+    let total = |words: usize| OVERHEAD + 8 * (words + area + outgoing);
+    let all = total(widths.values().sum());
+    if all <= BUDGET {
+        return all;
+    }
+    let width = |v: &ValueId| widths.get(v).copied().unwrap_or(0);
+    let live_in = ir::seq::live_in(f, |v| widths.contains_key(&v));
+    let mut most = 0;
+    for block in &f.blocks {
+        let mut live: BTreeSet<_> = ir::successors(block)
+            .into_iter()
+            .flat_map(|id| live_in[id.0].iter().copied())
+            .collect();
+        live.extend(ir::seq::exit_uses(&block.terminator.as_ref().unwrap().kind));
+        let mut words = live.iter().map(width).sum::<usize>();
+        for inst in block.instructions.iter().rev() {
+            let d = inst.result.id;
+            if !live.contains(&d) {
+                most = most.max(words + width(&d));
+            }
+            for v in ir::seq::operands(&inst.op) {
+                if live.insert(v) {
+                    words += width(&v);
+                }
+            }
+            most = most.max(words);
+            if live.remove(&d) {
+                words -= width(&d);
+            }
+        }
+        let params = block.params.iter().filter(|d| !live.contains(&d.id));
+        most = most.max(words + params.map(|d| width(&d.id)).sum::<usize>());
+    }
+    total(most)
+}
+
+pub(super) fn over_budget(bytes: usize) -> bool {
+    bytes > BUDGET
 }
 
 impl Layout {
@@ -258,7 +351,7 @@ impl Layout {
             }
         }
         self.scratch <= MAX_OPERANDS + 1
-            && (!self.needs_fields || matches!(result,Pass::Fields(s) if s.owner.is_some()))
+            && (!self.needs_fields || matches!(result,Pass::Fields(s) if !s.scalar()))
             && plan.blocks.iter().all(|b| {
                 b.exits
                     .iter()
@@ -284,14 +377,19 @@ impl Layout {
         &self,
         f: &Function,
         plan: &abi::Frame,
+        params: &[Pass],
         calls: &[Result<DirectCall, Exclusion>],
+        budget: usize,
     ) -> bool {
-        // ADR 0425: 10,000 activations on an 8 MiB native stack. Reserve
-        // 320 B for saves, alignment, helper temporaries and outgoing args.
-        const BUDGET: usize = 768;
-        const OVERHEAD: usize = 320;
         let mut area = 0;
-        let mut widths = BTreeMap::new();
+        let mut outgoing = 0;
+        // Only the words which a caller passes exist.
+        let mut widths: BTreeMap<_, _> = f.blocks[0]
+            .params
+            .iter()
+            .zip(params)
+            .map(|(d, pass)| (d.id, pass.lanes().count()))
+            .collect();
         for i in f.blocks.iter().flat_map(|b| &b.instructions) {
             if let Op::Call {
                 target: Callee::Direct(id),
@@ -299,11 +397,10 @@ impl Layout {
             } = i.op
                 && let Some(Ok(call)) = calls.get(id.0)
             {
-                // A legacy scalar callee may have more arguments than
-                // the heap convention permits in its outgoing area.
-                if call.lanes().count() > MAX_ARGUMENT_WORDS {
-                    return false;
-                }
+                // OVERHEAD covers the outgoing area of 12 arguments with any
+                // number of registers. Charge each further word.
+                let extra = call.lanes().count().saturating_sub(MAX_ARGUMENT_WORDS);
+                outgoing = outgoing.max(extra * 8);
                 let words = call.result.lanes().count();
                 widths.insert(i.result.id, words);
                 if !call.registers {
@@ -311,7 +408,7 @@ impl Layout {
                 }
             }
         }
-        let fixed = OVERHEAD + self.scratch_bytes() + area;
+        let fixed = OVERHEAD + self.scratch_bytes() + area + outgoing;
         let width = |id: &ValueId| {
             widths.get(id).copied().unwrap_or_else(|| {
                 self.values
@@ -319,7 +416,7 @@ impl Layout {
                     .map_or(MAX_ARGUMENT_WORDS + 1, |p| p.lanes().count())
             })
         };
-        if fixed + 8 * self.values.keys().map(width).sum::<usize>() <= BUDGET {
+        if fixed + 8 * self.values.keys().map(width).sum::<usize>() <= budget {
             return true;
         }
         let split = self.values.values().any(|p| matches!(p, Pass::Fields(_)));
@@ -330,21 +427,22 @@ impl Layout {
                 .flat_map(|id| live_in[id.0].iter().copied())
                 .collect();
             live.extend(ir::seq::exit_uses(&block.terminator.as_ref().unwrap().kind));
-            // Cleanup reads only the owner, not the pointer, length or
-            // scalar siblings of a dead bundle. Reserve that word even on
+            // Cleanup reads only the owners, not the pointer, length or
+            // scalar siblings of a dead bundle. Reserve those words even on
             // failure. Charge the remaining lanes for their SSA lifetimes.
+            let owned = |v: &ValueId| self.values.get(v).map_or(0, |p| p.owner_lanes().len());
             let owners: BTreeSet<_> = bp
                 .inputs
                 .iter()
                 .copied()
                 .chain(bp.steps.iter().map(|s| s.result))
-                .filter(|v| self.values.get(v).is_some_and(|p| p.owner_lane().is_some()))
+                .filter(|v| owned(v) > 0)
                 .collect();
             let reserved = |v: &ValueId| {
                 if !owners.contains(v) {
                     0
                 } else if split {
-                    1
+                    owned(v)
                 } else {
                     width(v)
                 }
@@ -353,7 +451,7 @@ impl Layout {
             let mut bytes = fixed
                 + 8 * (owners.iter().map(reserved).sum::<usize>()
                     + live.iter().map(extra).sum::<usize>());
-            if bytes > BUDGET {
+            if bytes > budget {
                 return false;
             }
             for inst in block.instructions.iter().rev() {
@@ -368,7 +466,7 @@ impl Layout {
                 if live.remove(&d) {
                     bytes -= size;
                 }
-                if bytes + size > BUDGET {
+                if bytes + size > budget {
                     return false;
                 }
                 bytes -= 8 * reserved(&d);
@@ -402,11 +500,13 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn forget(&mut self, id: ValueId) {
         let zero = self.body.b.ins().iconst(I64, 0);
         if let Some(h) = &self.heap {
-            if !h.pins.contains(&id)
-                && let Some(var) = self.owner_var(id)
-            {
-                self.body.b.def_var(var, zero);
+            if !h.pins.contains(&id) {
+                for var in self.owner_vars(id) {
+                    self.body.b.def_var(var, zero);
+                }
             }
+        } else if let Some((shape, _)) = self.fields.get(&id) {
+            self.forget_fields(id, 0..shape.len());
         } else {
             let at = self.address(id);
             self.body
@@ -415,23 +515,26 @@ impl<M: Module> Slots<'_, '_, M> {
                 .store(MemFlagsData::new(), zero, at, OWNER);
         }
     }
-    fn owner_var(&self, id: ValueId) -> Option<Variable> {
+    fn owner_vars(&self, id: ValueId) -> Vec<Variable> {
         if let Some((shape, vars)) = self.fields.get(&id) {
-            return vars.get(usize::from(shape.owner?)).copied();
+            return shape.owners().map(|k| vars[k]).collect();
         }
-        self.heap.as_ref()?.vars.get(&id)?.1.first().copied()
+        let bundle = self.heap.as_ref().and_then(|h| h.vars.get(&id));
+        bundle.into_iter().map(|(_, vars)| vars[0]).collect()
     }
     pub(super) fn drop_owner(&mut self, id: ValueId) {
         let h = self.heap.as_ref().unwrap();
         if h.pins.contains(&id) || self.literals.contains(&id) {
             return;
         }
-        let Some(var) = self.owner_var(id) else {
-            return;
-        };
-        let owner = self.body.b.use_var(var);
-        self.body.helper("shiki_rt_release", &[self.counts, owner]);
-        self.forget(id);
+        let vars = self.owner_vars(id);
+        for &var in &vars {
+            let owner = self.body.b.use_var(var);
+            self.body.helper("shiki_rt_release", &[self.counts, owner]);
+        }
+        if !vars.is_empty() {
+            self.forget(id);
+        }
     }
     /// Only after a successful read, with the child already retained or
     /// copied. The ownership plan includes unwind inputs in last-use
@@ -674,7 +777,6 @@ impl<M: Module> Slots<'_, '_, M> {
     // views add two lanes in the tail. Read those directly, without
     // expanding a temporary Slot at every match edge.
     pub(super) fn heap_field(&mut self, source: ValueId, k: usize, pass: Pass) -> Vec<Value> {
-        use shiki_rt::layout::{DESC_ARITY, DESC_KINDS, H_DESC, ROWS, STORAGE, TYPED};
         let ptr = self.load(source, PTR, I64);
         let flags = MemFlagsData::new();
         if let Pass::Scalar(ty) = pass
@@ -692,15 +794,13 @@ impl<M: Module> Slots<'_, '_, M> {
             return self.unpack(addr, pass);
         }
         let owner = self.load(source, OWNER, I64);
+        match pass {
+            Pass::Boxed(5) | Pass::View(_) => return self.record_view(owner, ptr, k).to_vec(),
+            Pass::Scalar(ty) => return vec![self.record_scalar(owner, ptr, k, ty)],
+            _ => {}
+        }
+        let (_, typed) = self.record_storage(owner);
         let b = &mut self.body.b;
-        let desc = b.ins().load(I64, flags, owner, H_DESC);
-        let storage = b.ins().uload8(I32, flags, desc, STORAGE);
-        let diff = b.ins().iadd_imm_s(storage, -i64::from(TYPED));
-        let typed = b.ins().icmp_imm_s(
-            IntCC::UnsignedLessThanOrEqual,
-            diff,
-            i64::from(ROWS - TYPED),
-        );
         let first = (k * 8) as i32;
         let slot = k as i32 * STRIDE;
         if pass == Pass::RowVariant {
@@ -729,17 +829,55 @@ impl<M: Module> Slots<'_, '_, M> {
             b.switch_to_block(join);
             return b.block_params(join).to_vec();
         }
-        if !matches!(pass, Pass::Boxed(5) | Pass::View(_)) {
-            let (ty, off) = if let Pass::Scalar(ty) = pass {
-                (ty, 0)
-            } else {
-                (I64, OWNER)
-            };
-            let wide = b.ins().iadd_imm_s(ptr, i64::from(slot + off));
-            let narrow = b.ins().iadd_imm_s(ptr, i64::from(first));
-            let addr = b.ins().select(typed, narrow, wide);
-            return vec![b.ins().load(ty, flags, addr, 0)];
+        let wide = b.ins().iadd_imm_s(ptr, i64::from(slot + OWNER));
+        let narrow = b.ins().iadd_imm_s(ptr, i64::from(first));
+        let addr = b.ins().select(typed, narrow, wide);
+        vec![b.ins().load(I64, flags, addr, 0)]
+    }
+
+    /// The descriptor of a record, and whether it has one word per field.
+    fn record_storage(&mut self, owner: Value) -> (Value, Value) {
+        use shiki_rt::layout::{H_DESC, ROWS, STORAGE, TYPED};
+        let flags = MemFlagsData::new();
+        let b = &mut self.body.b;
+        let desc = b.ins().load(I64, flags, owner, H_DESC);
+        let storage = b.ins().uload8(I32, flags, desc, STORAGE);
+        let diff = b.ins().iadd_imm_s(storage, -i64::from(TYPED));
+        let typed = b.ins().icmp_imm_s(
+            IntCC::UnsignedLessThanOrEqual,
+            diff,
+            i64::from(ROWS - TYPED),
+        );
+        (desc, typed)
+    }
+
+    /// A scalar field of the record at `ptr`.
+    pub(super) fn record_scalar(&mut self, owner: Value, ptr: Value, k: usize, ty: Type) -> Value {
+        let flags = MemFlagsData::new();
+        if k >= 8 {
+            // A compact record has at most eight fields.
+            let at = STRIDE * k as i32;
+            return self.body.b.ins().load(ty, flags, ptr, at);
         }
+        let (_, typed) = self.record_storage(owner);
+        let b = &mut self.body.b;
+        let wide = b.ins().iadd_imm_s(ptr, i64::from(k as i32 * STRIDE));
+        let narrow = b.ins().iadd_imm_s(ptr, 8 * k as i64);
+        let addr = b.ins().select(typed, narrow, wide);
+        b.ins().load(ty, flags, addr, 0)
+    }
+
+    /// The owner, the pointer and the length of a field with a view.
+    pub(super) fn record_view(&mut self, owner: Value, ptr: Value, k: usize) -> [Value; 3] {
+        use shiki_rt::layout::{DESC_ARITY, DESC_KINDS};
+        let flags = MemFlagsData::new();
+        let slot = k as i32 * STRIDE;
+        if k >= 8 {
+            return [OWNER, PTR, LEN]
+                .map(|off| self.body.b.ins().load(I64, flags, ptr, slot + off));
+        }
+        let (desc, typed) = self.record_storage(owner);
+        let b = &mut self.body.b;
         let mut offset = b.ins().uload8(I64, flags, desc, DESC_ARITY);
         for j in 0..k {
             let kind = b.ins().uload8(I64, flags, desc, DESC_KINDS + j as i32);
@@ -756,11 +894,11 @@ impl<M: Module> Slots<'_, '_, M> {
         let tail = b.ins().ishl_imm_u(offset, 3);
         let tail = b.ins().iadd(ptr, tail);
         let wide = b.ins().iadd_imm_s(ptr, i64::from(slot + OWNER));
-        let narrow = b.ins().iadd_imm_s(ptr, i64::from(first));
+        let narrow = b.ins().iadd_imm_s(ptr, 8 * k as i64);
         let addr = b.ins().select(typed, narrow, wide);
         let wide_tail = b.ins().iadd_imm_s(ptr, i64::from(slot + PTR));
         let tail = b.ins().select(typed, tail, wide_tail);
-        vec![
+        [
             b.ins().load(I64, flags, addr, 0),
             b.ins().load(I64, flags, tail, 0),
             b.ins().load(I64, flags, tail, 8),
@@ -856,12 +994,10 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.lanes(src, pass)
                 }
             };
-            if let Some(owner) = pass.owner_lane()
-                && retain
-                && !literal
-                && !self.heap.as_ref().unwrap().pins.contains(&d.id)
-            {
-                self.retain_owner(values[owner]);
+            if retain && !literal && !self.heap.as_ref().unwrap().pins.contains(&d.id) {
+                for owner in pass.owner_lanes() {
+                    self.retain_owner(values[owner]);
+                }
             }
             copies.push((d.id, pass, values));
         }

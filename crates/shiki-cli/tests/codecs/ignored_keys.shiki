@@ -1,0 +1,109 @@
+// Issue #1247. Unknown keys of a lenient record: duplicates in every spelling,
+// more of them than the decoder keeps in place, and malformed values. Every
+// target must print the values, messages and positions of the interpreter.
+struct Row { id: Int, name: Option[String] }
+
+@serde(allow_unknown_fields)
+struct Open { id: Int, next: Option[Row] }
+
+struct Nothing {}
+
+fn row(text: String) effects { Console } {
+  let strict: Result[Row, String] = Json.decode(text)
+  let lenient: Result[Row, String] = Json.decode_lenient(text)
+  match (strict, lenient) {
+    (Err(a), Err(b)) => println(if a == b { "! " + a } else { "! " + a + " | " + b }),
+    (Err(a), Ok(b)) => println("! " + a + " | " + b.id.to_string() + " " + b.name.unwrap_or("-")),
+    (Ok(a), _) => println(a.id.to_string() + " " + a.name.unwrap_or("-")),
+  }
+}
+fn open(text: String) effects { Console } {
+  let strict: Result[Open, String] = Json.decode(text)
+  let lenient: Result[Open, String] = Json.decode_lenient(text)
+  for r in [strict, lenient] {
+    match r {
+      Ok(x) => println(x.id.to_string() + " " + (match x.next { Some(y) => y.id.to_string(), None => "-" })),
+      Err(e) => println("! " + e),
+    }
+  }
+}
+fn nothing(text: String) effects { Console } {
+  let r: Result[Nothing, String] = Json.decode_lenient(text)
+  println(match r { Ok(_) => "nothing", Err(e) => "! " + e })
+}
+// `n` unknown members, then `tail`.
+fn many(n: Int, tail: String) -> String {
+  let mut out = "{\"id\":1"
+  for i in 0..<n { out += ",\"u" + i.to_string() + "\":" + (match i % 5 { 0 => "[1,{\"u0\":2}]", 1 => "\"x\"", 2 => "{}", 3 => "-1.5e3", _ => "null" }) }
+  out + tail + "}"
+}
+
+fn main() effects { Console } {
+  // One name twice, spelled with or without escapes.
+  let names = [
+    ("a", "\\u0061"),
+    ("id", "\\u0069d"),
+    ("name", "nam\\u0065"),
+    ("", ""),
+    ("é", "\\u00E9"),
+    ("é😀", "é\\ud83d\\uDE00"),
+    ("/", "\\/"),
+    ("b\\n", "b\\u000a"),
+    ("q\\\"", "q\\u0022"),
+  ]
+  for (plain, escaped) in names {
+    for (x, y) in [(plain, plain), (plain, escaped), (escaped, plain), (escaped, escaped), (plain, plain + "z"), (plain + "y", plain + "z")] {
+      row("{\"id\":7,\"" + x + "\":1,\"" + y + "\":2}")
+      row("{\"" + x + "\":1,\"id\":7,\"" + y + "\" : 2 }")
+      open("{\"id\":7,\"next\":{\"id\":8,\"" + x + "\":0},\"" + x + "\":1,\"" + y + "\":2}")
+      nothing("{\"" + x + "\":1,\"" + y + "\":2}")
+    }
+  }
+  // Around eight keys the places move to a set. A repeated key is found in
+  // either, also when the key that moves them is the repeated or an escaped one.
+  for n in [1, 2, 7, 8, 9, 10, 17, 40] {
+    row(many(n, ""))
+    row(many(n, ",\"name\":\"z\""))
+    for k in [0, 1, 6, 7, 8, 9, 16, 39] {
+      row(many(n, ",\"u" + k.to_string() + "\":1"))
+      row(many(n, ",\"\\u0075" + k.to_string() + "\":1"))
+      row(many(n, ",\"\\u0076\":1,\"u" + k.to_string() + "\":1,\"v\":1"))
+    }
+    row(many(n, ",\"v\":1,\"\\u0076\":1"))
+    row(many(n, ",\"v\":1,\"id\":1"))
+  }
+  // Lengths around the longest name kept in place, which differ at the end.
+  for n in [126, 127, 128, 129, 300] {
+    let long = "k".repeat(n)
+    for tail in ["", "x", "\\u0078"] {
+      row("{\"id\":1,\"" + long + "\":1,\"" + long + tail + "\":2}")
+      row("{\"id\":1,\"" + long + "x\":1,\"" + long + tail + "\":2,\"" + long + "y\":3}")
+    }
+  }
+  // Nested values: the depth limit, each malformed form, each truncation.
+  for n in [63, 64, 65] {
+    row("{\"id\":1,\"u\":" + "[".repeat(n) + "1" + "]".repeat(n) + "}")
+    row("{\"id\":1,\"u\":" + "{\"a\":".repeat(n) + "1" + "}".repeat(n) + "}")
+  }
+  let bad = [
+    "", "tru", "nul", "fals", "truex", "True", "01", "-", "1.", ".5", "1e", "1e+", "--1", "+1", "1.5.2", "[1,]", "[,1]", "[1 2]", "[1", "[}",
+    "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{\"a\" 1}", "{a:1}", "{\"a\":1 \"b\":2}", "{\"a\":1]", "{1:2}", "{\"a\\x\":1}", "{\"a\\u00e9\":[\"\\n\"]}",
+    "\"", "\"a", "\"\\", "\"\\x\"", "\"\\u12\"", "\"\\u12G4\"", "\"\\uD800\"", "\"\\uD800\\n\"", "\"\\uD800\\u0041\"", "\"\\uDC00\"", "\"\\ud83d\\ude00\"",
+    "\"a\tb\"", "\"\\u0000\"", "[[[]],[{}],{\"a\":[]}]", " [ 1 , { \"a\" : [ true , false , null ] } ] ", "{\"a\":1,\"a\":2}",
+  ]
+  for b in bad {
+    row("{\"id\":1,\"u\":" + b + "}")
+    row("{\"id\":1,\"u\":[" + b + "],\"v\":" + b + "}")
+    row("{\"id\":1,\"u\":{\"k\":" + b + "}}")
+    row("{\"u\\u0031\":" + b + ",\"id\":1}")
+  }
+  let seed = " { \"u\" : { \"a\" : [ 1.5 , \"\\u00e9\\n\" , { } ] , \"b\\t\" : null } , \"id\" : 3 , \"v\":[true], \"w\" : -2e1 } "
+  for i in 0..=seed.len() {
+    let head = seed.substring(0, i).unwrap()
+    row(head)
+    if i < seed.len() {
+      let tail = seed.substring(i + 1, seed.len()).unwrap()
+      for c in ["", "x", "\"", "}", ",", ":", "\\", "0"] { row(head + c + tail) }
+    }
+  }
+}

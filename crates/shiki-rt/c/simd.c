@@ -59,7 +59,8 @@ static double simd_canonical(double d) {
 }
 // A SIMD argument is a logical window. Never treat packed bytes as Slots.
 static const int64_t *simd_words(Slot src, size_t base, size_t n, int64_t *scratch) {
-  if (storage(src.owner) == int_lanes) return (const int64_t *)src.ptr + base;
+  if (storage(src.owner) == int_lanes || storage(src.owner) == char_lanes)
+    return (const int64_t *)src.ptr + base;
   if (storage(src.owner) == bool_lanes) {
     const uint8_t *lanes = (const uint8_t *)src.ptr + base;
     for (size_t i = 0; i < n; ++i) scratch[i] = lanes[i];
@@ -328,7 +329,7 @@ static U simd_int(Context *ctx, Frame *f, const Site *s, U op, U kind) {
 static Storage simd_layout(Slot v) {
   if (v.kind != ARRAY || !v.owner) return SLOT_STORAGE;
   Storage d = storage(v.owner);
-  return d == int_lanes || d == bool_lanes || real_storage(v) ? d : SLOT_STORAGE;
+  return d == int_lanes || d == bool_lanes || d == char_lanes || real_storage(v) ? d : SLOT_STORAGE;
 }
 static int simd_scalar_is(Slot v, U kind) { return v.kind == kind && !v.inner; }
 /* Lanes [base, base + n) of v, or a broadcast scalar, in the layout `d`. */
@@ -349,7 +350,8 @@ static void simd_put(Counts *counts, Header *h, size_t at, Slot v, size_t base, 
   }
 }
 static int simd_same_kind(Slot v, Storage d) {
-  U kind = d == int_lanes ? INTEGER : d == bool_lanes ? BOOLEAN : FLOAT64;
+  U kind = d == int_lanes ? INTEGER : d == bool_lanes ? BOOLEAN :
+           d == char_lanes ? CHARACTER : FLOAT64;
   Slot ignored;
   size_t n;
   if (v.kind != ARRAY) return simd_scalar_is(v, kind);

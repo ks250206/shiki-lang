@@ -115,7 +115,7 @@ static int windowed(Slot xs) {
     if (xs.kind != ARRAY) return 0;
     Storage d = storage(h);
     if (compact(d)) return 1;
-    if (d == int_lanes || d == wide_lanes) return description(h)->stride == sizeof(int64_t);
+    if (d == int_lanes || d == char_lanes || d == wide_lanes) return description(h)->stride == sizeof(int64_t);
     if (d == bool_lanes) return description(h)->stride == sizeof(uint8_t);
     if (d == narrow_lanes || d == f32_lanes) return description(h)->stride == sizeof(float);
     if (d == complex_lanes) return description(h)->stride == sizeof(ComplexPair);
@@ -256,8 +256,8 @@ static void worker_join(Worker *w) {
 
 // Private descriptors of lanes that own no other object.
 static int dense(Storage d) {
-    return d == int_lanes || d == bool_lanes || d == wide_lanes || d == narrow_lanes ||
-           d == f32_lanes || d == complex_lanes;
+    return d == int_lanes || d == bool_lanes || d == char_lanes || d == wide_lanes ||
+           d == narrow_lanes || d == f32_lanes || d == complex_lanes;
 }
 static int is_double(Storage d) { return d == wide_lanes || d == narrow_lanes; }
 

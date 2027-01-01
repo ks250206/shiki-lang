@@ -1,0 +1,48 @@
+// #1248: records with several references beside records with one, over the
+// joins of functions with and without a frame. The last call divides by zero.
+struct Side { xs: Array[Int], at: Int }
+struct Both { left: Side, right: Side, n: Int }
+struct Log { names: Array[String], marks: Array[Int], last: String, n: Int }
+
+fn step(s: Side, k: Int) -> Side {
+  if s.at % 3 == 2 { Side { xs: s.xs.push(k), at: 0 } } else { Side { xs: s.xs, at: s.at + 1 } }
+}
+// The parts of a pair leave it one by one, and some of them come back.
+fn swap(b: Both, k: Int) -> Both {
+  let mut s = b.left
+  let t = b.right
+  if k % 2 == 0 { s = step(t, k) }
+  if k % 5 == 4 { return Both { left: s, right: s, n: b.n + 1 } }
+  Both { left: t, right: s, n: b.n + s.at }
+}
+fn zip(n: Int, xs: Array[Int]) -> Both effects { Console } {
+  let mut b = Both { left: Side { xs, at: 0 }, right: Side { xs: [1], at: 1 }, n: 0 }
+  let mut kept = b
+  defer { println(("kept", kept.left.xs, kept.right.at, kept.n)) }
+  for i in 0..<n {
+    let mut one = if i % 3 == 0 { b.left } else { b.right }
+    for j in 0..<2 { one = step(one, i * j) }
+    b = if i % 4 == 3 { Both { left: one, right: b.left, n: b.n } } else { swap(b, i) }
+    if i % 7 == 2 { kept = b }
+  }
+  b
+}
+fn log(n: Int, at: Int) -> Log effects { Console } {
+  let mut l = Log { names: ["a" + n.to_string()], marks: [], last: "", n: 0 }
+  let mut tail = (0, l.names)
+  defer { println(("log", l.names.len(), l.marks, l.last, tail.1.len())) }
+  for i in 0..<n {
+    let name = l.names[i]
+    l = Log { names: l.names.push(name + "é"), marks: l.marks.push(100 / (at - i)), last: name, n: l.n + name.byte_len() }
+    tail = if i % 2 == 0 { (l.n, l.names) } else { (tail.0 + 1, tail.1) }
+  }
+  Log { names: tail.1, marks: l.marks, last: l.last, n: tail.0 }
+}
+fn main() effects { Console } {
+  let xs = [5, 6]
+  let b = zip(23, xs)
+  println((b.left.xs, b.left.at, b.right.xs, b.right.at, b.n, xs))
+  let l = log(6, 9)
+  println((l.names, l.marks, l.last, l.n))
+  println(log(9, 4).n)
+}

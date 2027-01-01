@@ -9,6 +9,10 @@
 use super::*;
 use cranelift_codegen::ir::condcodes::FloatCC;
 
+/// The type of a reference in a record that a loop copy keeps in registers.
+/// It stays in its array: the copy neither loads nor stores it.
+pub(super) const IN_ROW: Type = cranelift_codegen::ir::types::INVALID;
+
 // Slot kinds of `memory.c`.
 const CLOSURE: i64 = 8;
 const TAG: i64 = 10;
@@ -23,6 +27,8 @@ pub(super) enum Route {
     Closure,
     /// Copy a child Slot of a record or an environment.
     Project,
+    /// Move a child out of a record, or keep the storage of a dead one.
+    Take,
     /// Copy an element of an array which stores Slots.
     Index,
     /// Equality of two strings.
@@ -45,8 +51,15 @@ impl Route {
         step: &abi::Step,
     ) -> Option<Self> {
         use ir::intrinsic::Intrinsic::{CharFrom, ValueCmp, ValueEq};
+        if (step.take || step.acquire.is_some())
+            && plan.rc_elision
+            && matches!(i.op, Op::Field(x, _) if !complex.contains(&x))
+            && Self::child(p, plan, i).is_some()
+        {
+            return Some(Self::Take);
+        }
         // Only the generic operations keep or take a reuse token (#617), or
-        // move a child out of its container (#659).
+        // move a child out of its container (#659), where no type names both.
         if step.acquire.is_some() || step.consume.is_some() || step.take {
             return None;
         }
@@ -57,6 +70,15 @@ impl Route {
             && step.args.contains(&Action::Move(env))
         {
             return Some(Self::Closure);
+        }
+        // The same for the last field of a record which may be compact.
+        if step.last_projection
+            && matches!(i.op, Op::Field(_, k) if k.0 < 8)
+            && matches!(i.result.ty, IrTy::Adt(..))
+            && plan.values[&i.result.id] == Repr::BoxedAdt
+            && Self::child(p, plan, i).is_none()
+        {
+            return None;
         }
         // A consumed operand needs the ordinary commit after the operation.
         if step.args.iter().any(|a| matches!(a, Action::Move(_))) {
@@ -100,6 +122,22 @@ impl Route {
                 return built.then_some(Self::Variant);
             }
             _ => return None,
+        })
+    }
+
+    /// The layout of an owned field of a record which can be compact (#1245).
+    fn child(p: &Program<Function>, plan: &abi::Frame, i: &Instruction) -> Option<direct::Pass> {
+        let Op::Field(x, k) = i.op else { return None };
+        let owned = matches!(
+            i.result.ty,
+            IrTy::Array(_) | IrTy::String | IrTy::Octets | IrTy::Adt(..)
+        );
+        if !owned || k.0 >= 8 || plan.values[&x] != Repr::BoxedAdt {
+            return None;
+        }
+        heap::pass(p, &i.result.ty, plan.values[&i.result.id]).filter(|pass| {
+            use direct::Pass::{Boxed, RowVariant, View};
+            matches!(pass, View(_) | Boxed(_) | RowVariant)
         })
     }
 
@@ -185,11 +223,36 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.mark_loan(d, out);
                     return Ok(true);
                 }
+                // The box dies here, so its child need not become shared.
+                let join = if self.rc
+                    && step.last_projection
+                    && let Some(pass) = Route::child(p, plan, i)
+                    && !self.loans.contains(&d)
+                {
+                    Some(self.move_child(x, k.0, d, pass, step)?)
+                } else {
+                    None
+                };
                 let src = self.field_address(x, k.0);
                 // Same rule as operation 11: a dead aggregate must not keep
                 // the projected value shared.
                 let last = self.rc && step.last_projection;
                 self.project(d, src, last.then_some(x));
+                if let Some(join) = join {
+                    self.body.b.ins().jump(join, &[]);
+                    self.body.b.switch_to_block(join);
+                }
+            }
+            (Route::Take, &Op::Field(x, k)) => {
+                if self.loans.contains(&d) || self.loans.contains(&x) {
+                    return Ok(false);
+                }
+                let pass = Route::child(p, plan, i).unwrap();
+                let join = self.move_child(x, k.0, d, pass, step)?;
+                let repr = plan.values[&d];
+                let status = self.value(p, i, step, repr, vec![x])?;
+                self.body.b.ins().brif(status, failure, &[], join, &[]);
+                self.body.b.switch_to_block(join);
             }
             (Route::Index, &Op::Index(x, at)) => {
                 let index = self.read(at);
@@ -282,6 +345,54 @@ impl<M: Module> Slots<'_, '_, M> {
             _ => unreachable!("route of another operation"),
         }
         Ok(true)
+    }
+
+    /// Move field `k` out of a compact record that nobody else can see, as
+    /// `take_field` does, and continue in the returned block. Then a dead
+    /// record is a token, or free. Every other record continues here.
+    fn move_child(
+        &mut self,
+        x: ValueId,
+        k: usize,
+        d: ValueId,
+        pass: direct::Pass,
+        step: &abi::Step,
+    ) -> Result<Block, Error> {
+        use shiki_rt::layout::{H_DESC, STORAGE, TYPED};
+        let b = &mut self.body.b;
+        let (slow, join) = (b.create_block(), b.create_block());
+        b.set_cold_block(slow);
+        let owner = self.load(x, scalar::OWNER, I64);
+        let borrowed = self.load(x, scalar::BORROWED, I32);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let desc = b.ins().load(I64, flags, owner, H_DESC);
+        let storage = b.ins().uload8(I32, flags, desc, STORAGE);
+        let typed = b.ins().icmp_imm_s(IntCC::Equal, storage, i64::from(TYPED));
+        let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
+        let valid = b.ins().band(typed, owned);
+        self.require(valid, slow);
+        let strong = self.strong(owner);
+        let unique = self.body.b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
+        self.require(unique, slow);
+        let lanes = self.heap_field(x, k, pass);
+        let fields = self.load(x, scalar::PTR, I64);
+        let b = &mut self.body.b;
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().store(flags, zero, fields, 8 * k as i32);
+        let out = self.address(d);
+        self.materialize(out, pass, &lanes)?;
+        if let Some(t) = step.acquire {
+            let at = self.address(x);
+            let n = self.body.number(t.fields);
+            self.body.helper("shiki_rt_detach", &[self.frame, at, n]);
+        } else if step.last_projection {
+            self.body.helper("shiki_rt_release", &[self.counts, owner]);
+            self.forget(x);
+        }
+        self.body.b.ins().jump(join, &[]);
+        self.body.b.switch_to_block(slow);
+        Ok(join)
     }
 
     /// A word whose signed order is the order of `value_compare`. For F64 that
@@ -378,6 +489,9 @@ fn record(p: &Program<Function>, ty: &IrTy) -> bool {
 #[derive(Default)]
 pub(super) struct Reads {
     pub scalar: BTreeMap<ValueId, Vec<(ValueId, usize)>>,
+    /// Child records of such a row, or of a child, of which only fields are
+    /// read as well. Their scalars are part of the same snapshot.
+    pub children: BTreeMap<ValueId, Vec<(ValueId, usize)>>,
     pub loaded: BTreeSet<ValueId>,
     pub views: BTreeMap<ValueId, usize>,
     pub tuples: BTreeMap<ValueId, usize>,
@@ -428,6 +542,63 @@ fn projection_call(p: &Program<Function>, op: &Op, v: ValueId, budget: &mut usiz
         }
     }
     true
+}
+
+/// The records inside the elements in `rows` of which only fields are read,
+/// for elements without any other use. They need no reference of their own.
+fn nested_rows(
+    p: &Program<Function>,
+    f: &Function,
+    regs: &BTreeMap<ValueId, scalar::Register>,
+    rows: &BTreeMap<ValueId, (ValueId, usize)>,
+) -> BTreeSet<ValueId> {
+    let mut parents = BTreeMap::new();
+    let mut invalid = BTreeSet::new();
+    for b in &f.blocks {
+        for i in &b.instructions {
+            match i.op {
+                Op::Field(..) if regs.contains_key(&i.result.id) => {}
+                Op::Field(x, _) if named(p, &i.result.ty).is_some() => {
+                    parents.insert(i.result.id, x);
+                }
+                _ => invalid.extend(ir::seq::operands(&i.op)),
+            }
+        }
+        invalid.extend(ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind));
+    }
+    // One other use of a child or of its parent needs the whole element.
+    let mut pending: Vec<_> = invalid.iter().copied().collect();
+    while let Some(v) = pending.pop() {
+        if let Some(&x) = parents.get(&v)
+            && invalid.insert(x)
+        {
+            pending.push(x);
+        }
+    }
+    let inside = |mut v: ValueId| {
+        while let Some(&x) = parents.get(&v) {
+            if invalid.contains(&v) {
+                return false;
+            }
+            v = x;
+        }
+        rows.contains_key(&v) && !invalid.contains(&v)
+    };
+    parents.keys().copied().filter(|&v| inside(v)).collect()
+}
+
+/// The fields of an ordinary record.
+fn named<'a>(p: &'a Program<Function>, ty: &IrTy) -> Option<&'a [ir::Field]> {
+    let IrTy::Adt(id, _) = ty else { return None };
+    let adt = &p.adts[id.0];
+    let Shape::Record(fields) = &adt.shape else {
+        return None;
+    };
+    let plain = !adt.has_reserved_name()
+        && !fields
+            .iter()
+            .any(|f| matches!(f.item.name.as_str(), "0" | "@inner"));
+    plain.then_some(fields)
 }
 
 // Snapshot both indexed tuples in registers at their original bounds
@@ -508,13 +679,7 @@ pub(super) fn projections(
         }
         if let Op::Index(source, index) = i.op
             && regs.contains_key(&index)
-            && record(p, &i.result.ty)
-            && let IrTy::Adt(id, _) = i.result.ty
-            && !p.adts[id.0].has_reserved_name()
-            && let Shape::Record(fields) = &p.adts[id.0].shape
-            && !fields
-                .iter()
-                .any(|f| matches!(f.item.name.as_str(), "0" | "@inner"))
+            && let Some(fields) = named(p, &i.result.ty)
         {
             reads.scalar.insert(i.result.id, Vec::new());
             arrays.insert(i.result.id, (source, fields.len()));
@@ -523,6 +688,7 @@ pub(super) fn projections(
     if arrays.is_empty() && reads.scalar.is_empty() {
         return reads;
     }
+    let nested = nested_rows(p, f, regs, &arrays);
     let mut call_budget = 256;
     for b in &f.blocks {
         for i in &b.instructions {
@@ -530,7 +696,13 @@ pub(super) fn projections(
                 if regs.contains_key(&i.result.id) {
                     if let Some(fields) = reads.scalar.get_mut(&x) {
                         fields.push((i.result.id, k.0));
+                    } else if nested.contains(&x) {
+                        reads.scalar.insert(x, vec![(i.result.id, k.0)]);
                     }
+                } else if nested.contains(&i.result.id) {
+                    let children = reads.children.entry(x).or_default();
+                    children.push((i.result.id, k.0));
+                    reads.loaded.insert(i.result.id);
                 } else {
                     reads.scalar.remove(&x);
                 }
@@ -595,6 +767,52 @@ impl<M: Module> Slots<'_, '_, M> {
     /// Projection-only records have three lanes in both calling conventions.
     /// The owner of an embedded row is the array, even for a nonzero slice.
     pub(super) fn row_view(&mut self, id: ValueId, source: ValueId, at: Value, n: usize) {
+        let (h, data) = self.row_owner(source, at);
+        let len = self.body.b.ins().iconst(I64, n as i64);
+        if !self.loans.contains(&id) {
+            self.retain_owner(h);
+        }
+        if self.heap.is_some() {
+            self.bind(id, direct::Pass::Boxed(5), &[h, data, len]);
+        } else {
+            let out = self.address(id);
+            let zero = self.body.b.ins().iconst(I64, 0);
+            self.fill(out, 5, 0, zero, [h, data, len]);
+            self.mark_loan(id, out);
+        }
+    }
+
+    /// Load the scalars of an element and of the records inside it. Nothing
+    /// can change or release them between the check of the index and the loads.
+    pub(super) fn row_snapshot(&mut self, id: ValueId, source: ValueId, at: Value, reads: &Reads) {
+        if !reads.children.contains_key(&id) {
+            let fields = &reads.scalar[&id];
+            if !fields.is_empty() {
+                self.row_fields(id, source, at, fields);
+            }
+            return;
+        }
+        let mut pending = vec![(id, self.row_owner(source, at))];
+        while let Some((id, (owner, ptr))) = pending.pop() {
+            for &(dst, k) in reads.scalar.get(&id).into_iter().flatten() {
+                let ty = self.regs[&dst].ty;
+                let value = if self.packed.contains(&id) {
+                    let flags = MemFlagsData::new();
+                    self.body.b.ins().load(ty, flags, ptr, 8 * k as i32)
+                } else {
+                    self.record_scalar(owner, ptr, k, ty)
+                };
+                self.define(dst, value);
+            }
+            for &(dst, k) in reads.children.get(&id).into_iter().flatten() {
+                let lanes = self.record_view(owner, ptr, k);
+                pending.push((dst, (lanes[0], lanes[1])));
+            }
+        }
+    }
+
+    /// The owner and the fields of an element.
+    fn row_owner(&mut self, source: ValueId, at: Value) -> (Value, Value) {
         use scalar::{LANE_WIDTH, OWNER, PTR, STRIDE};
         let owner = self.load(source, OWNER, I64);
         let ptr = self.load(source, PTR, I64);
@@ -615,18 +833,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let fields = b.ins().load(I64, flags, row, PTR);
         b.ins().jump(join, &[child.into(), fields.into()]);
         b.switch_to_block(join);
-        let len = b.ins().iconst(I64, n as i64);
-        if !self.loans.contains(&id) {
-            self.retain_owner(h);
-        }
-        if self.heap.is_some() {
-            self.bind(id, direct::Pass::Boxed(5), &[h, data, len]);
-        } else {
-            let out = self.address(id);
-            let zero = self.body.b.ins().iconst(I64, 0);
-            self.fill(out, 5, 0, zero, [h, data, len]);
-            self.mark_loan(id, out);
-        }
+        (h, data)
     }
 }
 
@@ -677,6 +884,9 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn load_row(&mut self, fields: &[(cranelift_frontend::Variable, Type)], ptr: Value) {
         let b = &mut self.body.b;
         for (k, &(var, ty)) in fields.iter().enumerate() {
+            if ty == IN_ROW {
+                continue;
+            }
             let value = b
                 .ins()
                 .load(ty, MemFlagsData::trusted(), ptr, (k * 8) as i32);
@@ -686,7 +896,10 @@ impl<M: Module> Slots<'_, '_, M> {
 
     pub(super) fn store_row(&mut self, id: ValueId, ptr: Value) {
         let b = &mut self.body.b;
-        for (k, &(var, _)) in self.promoted.rows[&id].iter().enumerate() {
+        for (k, &(var, ty)) in self.promoted.rows[&id].iter().enumerate() {
+            if ty == IN_ROW {
+                continue;
+            }
             let value = b.use_var(var);
             b.ins()
                 .store(MemFlagsData::trusted(), value, ptr, (k * 8) as i32);
@@ -729,11 +942,17 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             Op::Field(..) if self.promoted.buffers.contains_key(&d) => {}
             &Op::Field(x, k) if self.promoted.rows.contains_key(&x) => {
-                let value = self.body.b.use_var(self.promoted.rows[&x][k.0].0);
-                self.define(d, value);
+                let (var, ty) = self.promoted.rows[&x][k.0];
+                if ty != IN_ROW {
+                    let value = self.body.b.use_var(var);
+                    self.define(d, value);
+                }
             }
             Op::Record(fields) if self.promoted.rows.contains_key(&d) => {
                 for &(k, v) in fields {
+                    if self.promoted.rows[&d][k.0].1 == IN_ROW {
+                        continue;
+                    }
                     // A record is an observable boundary for arithmetic NaNs.
                     let value = self.read(v);
                     self.body.b.def_var(self.promoted.rows[&d][k.0].0, value);

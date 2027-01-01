@@ -69,6 +69,8 @@ pub(super) struct Region {
     pub displaced: BTreeMap<usize, Vec<(ValueId, ValueId)>>,
     /// The records which the copy keeps in registers.
     pub rows: BTreeMap<ValueId, Row>,
+    /// The references inside such records. They stay in their array.
+    pub children: Children,
     pub need: Option<hoist::Need>,
     /// Conditions behind which an access or a checked result needs no check.
     pub guards: Vec<reach::Guard>,
@@ -200,6 +202,7 @@ pub(super) fn analyze(
                 names: arrays.names,
                 displaced: arrays.displaced,
                 rows: arrays.rows,
+                children: arrays.children,
             },
         );
     }
@@ -297,50 +300,101 @@ struct Arrays {
     names: Names,
     displaced: BTreeMap<usize, Vec<(ValueId, ValueId)>>,
     rows: BTreeMap<ValueId, Row>,
+    children: Children,
 }
 
-/// The records of scalars which the loop reads from an array or builds, by
-/// value. None if one of them is used in any other way than by reading a
-/// field or by storing it into an array of the loop: the copy has no Slot from
-/// which an exit, a handler or a call could take it.
-fn virtual_rows(x: &Context<'_>, body: &BTreeSet<usize>) -> Option<BTreeMap<ValueId, Row>> {
+/// The array and the index of an element, and a field of it.
+type Children = BTreeMap<ValueId, ((ValueId, ValueId), usize)>;
+
+/// The records which the loop keeps in registers, with [`version::Arrays`].
+#[derive(Default)]
+struct Rows {
+    rows: BTreeMap<ValueId, Row>,
+    elements: BTreeMap<ValueId, (ValueId, ValueId)>,
+    children: Children,
+}
+
+/// The records which the loop reads from an array or builds, by value. Refuse
+/// if one of them is used in any other way than by reading a scalar or by
+/// storing it into an array of the loop: the copy has no Slot from which an
+/// exit, a handler or a call could take it. A reference inside may only go
+/// back into the same field of the same element (#1245).
+fn virtual_rows(x: &Context<'_>, body: &BTreeSet<usize>) -> Result<Rows, Reason> {
     let scalar = |v: &ValueId| x.regs.contains_key(v);
-    let mut rows = BTreeMap::new();
-    for i in body.iter().flat_map(|&b| &x.f.blocks[b].instructions) {
-        let built = match &i.op {
-            Op::Index(..) => true,
-            Op::Record(fields) => fields.iter().all(|(_, v)| scalar(v)),
-            _ => false,
-        };
-        if built
-            && !scalar(&i.result.id)
-            && let Some(row) = Row::of(x.p, &i.result.ty)
-            && row.refs == 0
-        {
-            rows.insert(i.result.id, row);
+    let mut out = Rows::default();
+    let blocks = x.order.iter().filter(|b| body.contains(b));
+    for i in blocks.flat_map(|&b| &x.f.blocks[b].instructions) {
+        let id = i.result.id;
+        if scalar(&id) {
+            continue;
+        }
+        match &i.op {
+            &Op::Index(a, k) => {
+                if let Some(row) = Row::element(x.p, &i.result.ty) {
+                    out.rows.insert(id, row);
+                    if row.refs != 0 {
+                        out.elements.insert(id, (a, k));
+                    }
+                }
+            }
+            &Op::Field(r, k) => {
+                if let Some(&element) = out.elements.get(&r)
+                    && out.rows[&r].owns(k.0)
+                {
+                    out.children.insert(id, (element, k.0));
+                }
+            }
+            Op::Record(fields) if fields.iter().all(|(_, v)| scalar(v)) => {
+                if let Some(row) = Row::of(x.p, &i.result.ty) {
+                    out.rows.insert(id, row);
+                }
+            }
+            Op::Record(fields) => {
+                let ty = &i.result.ty;
+                if let Some((row, element)) =
+                    version::rebuilt(x.p, ty, fields, x.regs, &out.children)
+                {
+                    out.rows.insert(id, row);
+                    out.elements.insert(id, element);
+                }
+            }
+            _ => {}
         }
     }
+    let Rows { rows, children, .. } = &out;
     if rows.is_empty() {
-        return Some(rows);
+        return Ok(out);
     }
+    let escapes = |used: &[ValueId]| {
+        used.iter().find_map(|v| match rows.get(v) {
+            Some(row) if row.refs == 0 => Some("row-escapes"),
+            None if !children.contains_key(v) => None,
+            _ => Some("mixed-row-read"),
+        })
+    };
     for (bi, b) in x.f.blocks.iter().enumerate() {
         let inside = body.contains(&bi);
         for i in &b.instructions {
             let used = match i.op {
-                Op::Field(..) if inside && scalar(&i.result.id) => continue,
+                Op::Field(..)
+                    if inside && (scalar(&i.result.id) || children.contains_key(&i.result.id)) =>
+                {
+                    continue;
+                }
+                Op::Record(_) if inside && rows.contains_key(&i.result.id) => continue,
                 Op::Update { source, index, .. } if inside => vec![source, index],
                 _ => seq::operands(&i.op),
             };
-            if used.iter().any(|v| rows.contains_key(v)) {
-                return None;
+            if let Some(reason) = escapes(&used) {
+                return Err(reason);
             }
         }
-        let exit = &b.terminator.as_ref()?.kind;
-        if seq::exit_uses(exit).iter().any(|v| rows.contains_key(v)) {
-            return None;
+        let exit = &b.terminator.as_ref().unwrap().kind;
+        if let Some(reason) = escapes(&seq::exit_uses(exit)) {
+            return Err(reason);
         }
     }
-    Some(rows)
+    Ok(out)
 }
 
 fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<Arrays, Reason> {
@@ -365,7 +419,11 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
             b.params.iter().chain(results).map(|d| d.id)
         })
         .collect();
-    let rows = virtual_rows(x, body).ok_or("row-escapes")?;
+    let Rows {
+        rows,
+        elements,
+        children,
+    } = virtual_rows(x, body)?;
     let mut lanes = BTreeMap::new();
     let mut writes = BTreeSet::new();
     let mut displaced = BTreeMap::new();
@@ -386,7 +444,8 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
         if !f.inline_path(bi).starts_with(path) {
             return Err("inlined-path");
         }
-        if !bp.tokens.iter().all(token) {
+        let carried = |t: &abi::Token| version::carried(plan, body, t);
+        if !bp.tokens.iter().all(|t| token(t) || carried(t)) {
             return Err("reuse-token");
         }
         if block
@@ -399,7 +458,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
         for (at, (i, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             // Nothing may be released, detached or built in place here. Only
             // the records in registers have no storage to do that with.
-            let held = |v: &ValueId| !rows.contains_key(v);
+            let held = |v: &ValueId| !rows.contains_key(v) && !children.contains_key(v);
             let source = match i.op {
                 Op::Field(source, _) => Some(source),
                 _ => None,
@@ -447,6 +506,14 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
                         _ => "boxed-store",
                     });
                 }
+                if let Lane::Row(row) = lane
+                    && row.refs != 0
+                    && !elements
+                        .get(&value)
+                        .is_some_and(|(a, k)| *k == index && names.get(a) == Some(&root))
+                {
+                    return Err("mixed-row-write");
+                }
                 lanes.insert(root, lane);
                 writes.insert(root);
                 names.insert(i.result.id, root);
@@ -458,9 +525,9 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
             if matches!(i.op, Op::NativeCallCheck(_)) {
                 continue;
             }
-            if !rows.contains_key(&i.result.id) && !scalar::inlined(i, plan, x.regs) {
+            if held(&i.result.id) && !scalar::inlined(i, plan, x.regs) {
                 return Err(match i.op {
-                    Op::Index(..) => version::boxed_read(x.p, &i.result.ty),
+                    Op::Index(..) => "boxed-element",
                     _ => version::operation_reason(&i.op),
                 });
             }
@@ -472,9 +539,8 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
             };
             match i.op {
                 Op::Index(a, k) => {
-                    let lane = version::lane(x.p, &i.result.ty)
-                        .ok_or_else(|| version::boxed_read(x.p, &i.result.ty))?;
-                    // A record with array fields has no registers.
+                    let lane = version::lane(x.p, &i.result.ty).ok_or("boxed-element")?;
+                    // A tuple with references has no registers.
                     if matches!(lane, Lane::Row(_)) != rows.contains_key(&i.result.id)
                         || !x.regs.contains_key(&k)
                     {
@@ -488,6 +554,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
                     names.insert(a, root(a).ok_or("loop-local-array")?);
                 }
                 Op::Field(r, _) if rows.contains_key(&r) => {}
+                Op::Record(_) if rows.contains_key(&i.result.id) => {}
                 _ if seq::operands(&i.op).iter().all(|v| x.regs.contains_key(v)) => {}
                 _ => return Err(version::operation_reason(&i.op)),
             }
@@ -509,8 +576,9 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
         for (e, transfer) in edges.into_iter().zip(&bp.exits) {
             let target = e.target.0;
             if !body.contains(&target) {
+                let passing = |v: &ValueId| bp.tokens.iter().any(|t| t.slot == *v && carried(t));
                 if !transfer.acquire.is_empty()
-                    || !transfer.abandon.iter().all(|v| rows.contains_key(v))
+                    || !(transfer.abandon.iter()).all(|v| rows.contains_key(v) || passing(v))
                     || plan.blocks[target].tokens.iter().any(token)
                 {
                     return Err("ownership-change");
@@ -545,7 +613,9 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
             // the records in registers.
             let stale = |v: &ValueId| {
                 let current = names.get(v).and_then(|root| next.get(root));
-                current.is_some_and(|name| name != v) || rows.contains_key(v)
+                current.is_some_and(|name| name != v)
+                    || rows.contains_key(v)
+                    || children.contains_key(v)
             };
             if !x.map.dead(plan, f, bi, e.target, false).iter().all(stale) {
                 return Err("ownership-change");
@@ -577,6 +647,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
         names,
         displaced,
         rows,
+        children,
     })
 }
 

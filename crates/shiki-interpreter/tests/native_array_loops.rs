@@ -313,8 +313,9 @@ fn main() {
     assert_eq!(real.matches("fadd").count(), 2);
     let flags = funcs.next().unwrap();
     assert_eq!(flags.matches("uload8").count(), 2, "{flags}");
-    let slots = funcs.next().unwrap();
-    assert_eq!(stride_loads(slots), 1, "{slots}");
+    // Packed characters have a copy of the loop, too (#1247).
+    let chars = funcs.next().unwrap();
+    assert_eq!(stride_loads(chars), 2, "{chars}");
     let single = funcs.next().unwrap();
     assert_eq!(stride_loads(single), 2, "{single}");
 }

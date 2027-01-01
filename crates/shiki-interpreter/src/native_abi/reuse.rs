@@ -162,8 +162,8 @@ fn types(f: &Function) -> BTreeMap<ValueId, &IrTy> {
         .collect()
 }
 
-/// Where a token goes from one acquire: blocks which hold it on entry, in
-/// topological order, and the constructor each path ends in.
+/// Where a token goes from one acquire: blocks which hold it on entry and the
+/// constructor each path ends in.
 struct Route {
     held: Vec<usize>,
     consumers: BTreeMap<usize, usize>,
@@ -260,8 +260,54 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
+    /// The loop at `header` if it can carry a token from its entry to its
+    /// exits: all of its blocks hold the token, and none may use it. Of the
+    /// blocks already `seen`, those in `through` pass it on.
+    fn around(
+        &self,
+        header: usize,
+        seen: &BTreeSet<usize>,
+        through: &BTreeSet<usize>,
+    ) -> Option<BTreeSet<usize>> {
+        let f = self.sizes.f;
+        let preds = &self.sizes.preds;
+        let mut body = BTreeSet::from([header]);
+        let mut work = vec![];
+        for p in &preds[header] {
+            let p = (*p)?;
+            if !seen.contains(&p) {
+                work.push(p);
+            } else if !through.contains(&p) {
+                return None;
+            }
+        }
+        while let Some(b) = work.pop() {
+            if !body.insert(b) {
+                continue;
+            }
+            // Another way in would not have the token.
+            if b == 0 || preds[b].is_empty() || seen.contains(&b) || body.len() > REGION {
+                return None;
+            }
+            for p in &preds[b] {
+                work.push((*p)?);
+            }
+        }
+        let operations = &self.sizes.shapes.program.operations;
+        let idle = body.iter().all(|&b| {
+            // A tree walk borrows its nodes only where no storage is reused.
+            let walks = selector(&f.blocks[b]).is_some_and(|v| {
+                let repr = self.frame.values.get(&v);
+                repr.is_none_or(|r| r.mode(false) == PassMode::Own)
+            });
+            let calls = &f.blocks[b].instructions;
+            !walks && !calls.iter().any(|i| suspends(operations, &i.op))
+        });
+        idle.then_some(body)
+    }
+
     /// Follow the token from step `from` of `start`. It enters a block only
-    /// if every incoming edge holds it, so it never enters a loop header.
+    /// if every incoming edge holds it, and a loop only as a whole.
     fn route(&self, token: Token, start: usize, from: usize, entry: bool) -> Option<Route> {
         let shapes = self.sizes.shapes;
         let mut order = vec![];
@@ -269,8 +315,42 @@ impl Pass<'_> {
         let mut consumers = BTreeMap::new();
         let mut arrived: BTreeMap<usize, usize> = BTreeMap::new();
         let mut work = vec![(start, from)];
-        while let Some((b, from)) = work.pop() {
+        let mut seen = BTreeSet::new();
+        let mut carried = BTreeSet::new();
+        loop {
+            let Some((b, from)) = work.pop() else {
+                // Only back edges can still be missing now.
+                let waiting = arrived.iter().filter(|(b, _)| !seen.contains(*b));
+                let Some(body) = waiting
+                    .map(|(&b, _)| b)
+                    .find_map(|b| self.around(b, &seen, &through))
+                else {
+                    break;
+                };
+                if order.len() + body.len() > REGION {
+                    return None;
+                }
+                seen.extend(&body);
+                order.extend(&body);
+                through.extend(&body);
+                for &b in &body {
+                    for e in &self.frame.blocks[b].exits {
+                        if let Destination::Block(s) = e.target
+                            && !body.contains(&s.0)
+                        {
+                            let n = arrived.entry(s.0).or_default();
+                            *n += 1;
+                            if *n == self.sizes.preds[s.0].len() && s.0 != start {
+                                work.push((s.0, 0));
+                            }
+                        }
+                    }
+                }
+                carried.extend(body);
+                continue;
+            };
             order.push(b);
+            seen.insert(b);
             if order.len() > REGION {
                 return None;
             }
@@ -308,16 +388,22 @@ impl Pass<'_> {
                 }
             }
         }
-        // Keep only the blocks from which some path still consumes it.
+        // Keep only the blocks from which some path still consumes it. The
+        // order is topological but for the inside of a loop.
         let mut needed = BTreeSet::new();
-        for &b in order.iter().rev() {
-            let next = through.contains(&b)
-                && self.frame.blocks[b]
-                    .exits
-                    .iter()
-                    .any(|e| matches!(e.target, Destination::Block(s) if needed.contains(&s.0)));
-            if next || consumers.contains_key(&b) {
-                needed.insert(b);
+        loop {
+            let before = needed.len();
+            for &b in order.iter().rev() {
+                let next = through.contains(&b)
+                    && self.frame.blocks[b].exits.iter().any(
+                        |e| matches!(e.target, Destination::Block(s) if needed.contains(&s.0)),
+                    );
+                if next || consumers.contains_key(&b) {
+                    needed.insert(b);
+                }
+            }
+            if carried.is_empty() || needed.len() == before {
+                break;
             }
         }
         if !needed.contains(&start) {

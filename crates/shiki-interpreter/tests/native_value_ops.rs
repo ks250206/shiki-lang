@@ -1817,9 +1817,10 @@ fn counted_loops_read_virtual_array_fields() {
         let seen = run(&jit);
         assert!(seen.error.is_none(), "{disable}: {:?}", seen.error);
         assert_eq!(seen.output, "14\n24\n10.25\n20.5\n4\n", "{disable}");
-        // Only the two arrays are allocated. Borrowed reads add no retains.
+        // Only the two arrays are allocated. Borrowed reads add no retains,
+        // and the returned records move them.
         assert_eq!(seen.counts.alloc_count, 2, "{disable}");
-        assert_eq!(seen.counts.retain_count, 2, "{disable}");
+        assert_eq!(seen.counts.retain_count, 0, "{disable}");
     }
 
     // A failed length guard replays the loop with a borrowed view in a Slot.

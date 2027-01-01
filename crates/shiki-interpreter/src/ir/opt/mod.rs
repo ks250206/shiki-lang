@@ -602,6 +602,10 @@ fn expand_and_verify<'p>(
     if rows::flatten(program) {
         verify(program)?;
     }
+    // Only the ownership passes of the native plan move fields out of a record.
+    if config.rc_elision && sroa::states::run(program) {
+        verify(program)?;
+    }
     // CSE has forwarded the inlined return parameters. A mixed join
     // can now feed the caller's switch without another aggregate copy.
     let (_, folded) = verify_native_counted(program, &remaining)?;

@@ -149,12 +149,12 @@ pub(super) fn analyze(
             if early[bi][start..=at].iter().any(|e| !e.arrays.is_empty()) {
                 continue;
             }
-            // The last projection of a scalarized row left its token
-            // empty. The bypassed view never donates storage either. A
+            // The last projection of a scalarized row, or of a record inside
+            // it, left its token empty. The bypassed view never donates storage either. A
             // different spent owner still needs the constructor's drop.
-            let token = steps[at]
-                .consume
-                .filter(|v| Some(*v) != view && !reads.scalar.contains_key(v));
+            let token = steps[at].consume.filter(|v| {
+                Some(*v) != view && !reads.scalar.contains_key(v) && !reads.children.contains_key(v)
+            });
             stores.insert(
                 instructions[start].result.id,
                 Store {

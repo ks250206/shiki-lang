@@ -1,0 +1,56 @@
+// #1246: the record that a loop carries goes straight into a join behind it,
+// where only its fields are read.
+struct State { sum: Int, last: Int }
+struct Real { sum: F64, n: Int }
+fn counted(xs: Array[Int], go: Bool) -> Int {
+  let mut s = State { sum: 100, last: -1 }
+  let t = if go {
+    for i in 0..<xs.len() { s = State { sum: s.sum + xs[i], last: i } }
+    s
+  } else { State { sum: 7, last: 8 } }
+  t.sum * 10 + t.last
+}
+// The record also goes into an array, so it has a box.
+fn boxed(xs: Array[Int], go: Bool) -> (Int, Int) {
+  let mut s = State { sum: 100, last: -1 }
+  let t = if go {
+    for i in 0..<xs.len() { s = State { sum: s.sum + xs[i], last: i } }
+    s
+  } else { State { sum: 7, last: 8 } }
+  let kept = [s, s]
+  (t.sum * 10 + t.last, kept[1].sum + kept.len())
+}
+fn rows(xs: Array[State], go: Bool) -> Int {
+  let mut s = State { sum: 1, last: 2 }
+  let t = if go {
+    for i in 0..<xs.len() { s = State { sum: s.sum * 3 + xs[i].sum, last: s.last + xs[i].last } }
+    s
+  } else { State { sum: 7, last: 8 } }
+  t.sum * 10 + t.last
+}
+fn reals(xs: Array[F64], go: Bool) -> F64 {
+  let mut s = Real { sum: 0.5, n: 0 }
+  let t = if go {
+    for i in 0..<xs.len() { s = Real { sum: s.sum * 0.5 + xs[i], n: s.n + 1 } }
+    s
+  } else { Real { sum: 7.0, n: 8 } }
+  t.sum + t.n.to_f64()
+}
+// Not a counted loop.
+fn general(xs: Array[Int], go: Bool) -> Int {
+  let mut s = State { sum: 100, last: -1 }
+  let mut i = 0
+  let t = if go {
+    while i < xs.len() && s.sum < 109 { s = State { sum: s.sum + xs[i], last: i }; i += 1 + xs[i] % 2 }
+    s
+  } else { State { sum: 7, last: 8 } }
+  t.sum * 10 + t.last
+}
+fn main() effects { Console } {
+  let xs = [1, 2, 3, 4, 5]
+  let states = [State { sum: 1, last: 2 }, State { sum: 3, last: 4 }, State { sum: 5, last: 6 }]
+  for go in [true, false] {
+    println((counted(xs, go), boxed(xs, go), rows(states, go), reals([1.5, 2.5, 3.5], go), general(xs, go)))
+  }
+  println((counted([], true), boxed([], true), rows([], true)))
+}

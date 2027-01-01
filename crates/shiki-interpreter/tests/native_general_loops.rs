@@ -1812,8 +1812,10 @@ fn main() {
 }
 "#,
     );
-    for n in 0..4 {
-        assert_eq!(promoted_rows(&cycles(&clif, n)).len(), 0, "{n}: {clif}");
+    // The loop of `last` carries the fields of its record, so none of its rows
+    // leaves. The record itself is built behind the loop (#1244).
+    for (n, rows) in [(0, 0), (1, 1), (2, 0), (3, 0)] {
+        assert_eq!(promoted_rows(&cycles(&clif, n)).len(), rows, "{n}: {clif}");
     }
 }
 
