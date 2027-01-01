@@ -1498,9 +1498,9 @@ fn consuming_callbacks_grow_in_linear_time() {
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
 
-// `format` bounds its output by three bytes a UTF-16 unit and measures the
-// UTF-8 size only past that bound, so growing a text through `format` is
-// linear; measuring every argument took seconds here (ADR 0214).
+// `format` bounds its output by three bytes a UTF-16 unit. Past that bound,
+// after 35,000 rounds here, it adds the size of the new part to the one of the
+// text before. Measuring the whole text in each round took a minute (ADR 0214).
 #[test]
 #[ignore = "requires Node.js 24"]
 fn format_grows_a_text_in_linear_time() {
@@ -1510,7 +1510,7 @@ fn format_grows_a_text_in_linear_time() {
         dir.join("grow.shiki"),
         "fn main() effects { Console } {
   let mut s = \"\"
-  for i in 0..<12000 {
+  for i in 0..<90000 {
     s = format(\"{}{}\", s, \"abcdefghi\u{E9}\")
   }
   println((s.len(), s.byte_len()))
@@ -1527,8 +1527,114 @@ fn format_grows_a_text_in_linear_time() {
         .arg(dir.join("grow.mjs"))
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "(120000, 132000)\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "(900000, 990000)\n");
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+/// A text of exactly 1 MiB passes and one more byte traps, whatever a
+/// character takes in UTF-8 and UTF-16 and whether the text before was joined.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn format_keeps_the_exact_limit() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for c in ["a", "\u{E9}", "\u{3042}", "\u{1F600}"] {
+        let count = (1 << 20) / c.len() - 2;
+        let rest = "x".repeat((1 << 20) - count * c.len() - c.len());
+        fs::write(
+            dir.join("limit.shiki"),
+            format!(
+                "fn main() effects {{ Console }} {{
+  let s = format(\"{{}}{{}}\", \"{c}\".repeat({count}), \"{c}\")
+  let t = format(\"{{}}{{}}\", s, \"{rest}\")
+  println((t.len(), t.byte_len()))
+  println(format(\"{{}}-{{}}\", s, \"{rest}\").len())
+}}
+"
+            ),
+        )
+        .unwrap();
+        success(cli(
+            dir,
+            &["build", "limit.shiki", "--target", "js", "-o", "limit.mjs"],
+        ));
+        let out = Command::new("node")
+            .arg(dir.join("limit.mjs"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{c}");
+        let length = count + 1 + rest.len();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("({length}, 1048576)\n")
+        );
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains("SHK-R007") && error.contains("output length"),
+            "{error}"
+        );
+    }
+
+    // The width counts characters, so a fill can take more bytes than it says.
+    // The bound of a field that skips the check has to allow for that. Stage 0
+    // has neither `format` on its default Native route nor U64 on JavaScript.
+    let mut fields = vec![
+        ("{:\u{1F600}>262144}", "1", 4 * 262_143 + 1),
+        ("{:\u{1F600}<262144.2}", "1.5", 4 * 262_140 + 4),
+        ("{:\u{1F600}^#262144x}", "255", 4 * 262_140 + 4),
+        ("{:\u{1F600}>262144}", "\"a\"", 4 * 262_143 + 1),
+        ("{:\u{3042}>349525}", "1", 3 * 349_524 + 1),
+        ("{:\u{E9}>524288}", "1", 2 * 524_287 + 1),
+    ];
+    let mut targets = vec![("js", "field.mjs")];
+    if has_stage2() {
+        fields.push(("{:\u{1F600}>262144}", "1u64", 4 * 262_143 + 1));
+        targets.push(("native", "field.exe"));
+    }
+    let targets = &targets;
+    std::thread::scope(|scope| {
+        for (i, (field, value, size)) in fields.into_iter().enumerate() {
+            let dir = dir.join(format!("field{i}"));
+            scope.spawn(move || {
+                fs::create_dir(&dir).unwrap();
+                let rest = "x".repeat((1 << 20) - size);
+                let source = format!(
+                    "fn main() effects {{ Console }} {{
+  println(format(\"{field}{rest}\", {value}).byte_len())
+  println(format(\"{field}{rest}x\", {value}).byte_len())
+}}
+"
+                );
+                fs::write(dir.join("field.shiki"), source).unwrap();
+                for &(target, output) in targets {
+                    success(cli(
+                        &dir,
+                        &["build", "field.shiki", "--target", target, "-o", output],
+                    ));
+                    let mut run = Command::new(if target == "js" {
+                        "node".into()
+                    } else {
+                        dir.join(output)
+                    });
+                    if target == "js" {
+                        run.arg(dir.join(output));
+                    }
+                    let out = run.output().unwrap();
+                    assert!(!out.status.success(), "{target} {field} {value}");
+                    assert_eq!(
+                        String::from_utf8_lossy(&out.stdout),
+                        "1048576\n",
+                        "{target} {field} {value}"
+                    );
+                    let error = String::from_utf8_lossy(&out.stderr);
+                    assert!(
+                        error.contains("SHK-R007") && error.contains("output length"),
+                        "{target} {field} {value}: {error}"
+                    );
+                }
+            });
+        }
+    });
 }
 
 #[test]
