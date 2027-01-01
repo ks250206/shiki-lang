@@ -2759,3 +2759,24 @@ fn set_probes_keep_values_and_ownership() {
     let stage = stage.unwrap_or_default();
     trapping_fixture(src, Some(&stage), &modes);
 }
+
+/// #1257: the optimizations of #1253 to #1256 and #1258 on the same values.
+#[test]
+fn combined_optimizations_keep_values_and_ownership() {
+    let stage = env::var_os("SHIKI_TEST_STAGE2").map(|p| fs::canonicalize(p).unwrap());
+    if stage.is_none() && !cfg!(shiki_embedded_stage2) {
+        return;
+    }
+    let src = include_str!("fixtures/sequences/combined.shiki");
+    let modes = [
+        ("none", "none"),
+        ("inline", "none"),
+        ("composite-calls", "none"),
+        ("bce", "none"),
+        ("rc-elision", "none"),
+        ("none", "value-ops"),
+    ];
+    let stage = stage.unwrap_or_default();
+    let calls = trapping_fixture(src, Some(&stage), &modes);
+    assert!(calls[0] < calls[5], "{calls:?}");
+}

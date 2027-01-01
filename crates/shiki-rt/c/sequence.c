@@ -1987,8 +1987,10 @@ done:
 // active tape, too little call depth, cancellation, no memory) it releases
 // what it built and answers SIMD_FALLBACK. The body in serde.shiki or
 // regex.shiki then runs from the start and alone words every diagnostic.
-#if !defined(SHIKI_NO_CHECKED_ARRAY) || !defined(SHIKI_NO_JSON_DOM) || \
-    !defined(SHIKI_NO_JSON_QUOTE) || !defined(SHIKI_NO_REGEX_GROUPS)
+// The bootstrap compiler has no parse_f64 and leaves json_dom out.
+#if !defined(SHIKI_NO_CHECKED_ARRAY) || !defined(SHIKI_NO_JSON_QUOTE) || \
+    !defined(SHIKI_NO_REGEX_GROUPS) || \
+    (!defined(SHIKI_NO_JSON_DOM) && !defined(SHIKI_COMPILER_NUMBERS))
 #ifdef SHIKI_TASKS
 static int seq_can_pack(const Context *ctx);
 #else
@@ -1998,7 +2000,8 @@ static int seq_can_pack(const Context *ctx) {
 #endif
 #endif
 
-#if !defined(SHIKI_NO_JSON_DOM) || !defined(SHIKI_NO_JSON_QUOTE) || !defined(SHIKI_NO_REGEX_GROUPS)
+#if !defined(SHIKI_NO_JSON_QUOTE) || !defined(SHIKI_NO_REGEX_GROUPS) || \
+    (!defined(SHIKI_NO_JSON_DOM) && !defined(SHIKI_COMPILER_NUMBERS))
 // Whether the calls of the portable body, `frames` deep, could not trap.
 static int format_headroom(const Context *ctx, const Frame *f, U frames) {
   // A task context has no fast entry limit, but the same call depth.
@@ -2007,7 +2010,8 @@ static int format_headroom(const Context *ctx, const Frame *f, U frames) {
 }
 #endif
 
-#if !defined(SHIKI_NO_JSON_DOM) || !defined(SHIKI_NO_JSON_QUOTE)
+#if !defined(SHIKI_NO_JSON_QUOTE) || \
+    (!defined(SHIKI_NO_JSON_DOM) && !defined(SHIKI_COMPILER_NUMBERS))
 // The first quote, backslash or control character at or after `i`. In the
 // word test a borrow can only flag bytes above a true hit, so a word without
 // a flag has none, on either byte order.

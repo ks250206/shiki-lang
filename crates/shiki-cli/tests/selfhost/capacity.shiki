@@ -94,9 +94,15 @@ fn owners() effects { Console } {
 fn prefixed(t: String, read: Int, long: Bool) -> String {
   let mut s = String.with_capacity(500)
   for c in t.chars() { s = s.push_char(c) }
-  if read == 0 { assert s.len() == 150 }
-  if read == 1 { assert s.get(149) == t.get(149) }
-  if read == 2 { assert s.substring(120, 140) == t.substring(120, 140) }
+  if read == 0 {
+    assert s.len() == 150
+  }
+  if read == 1 {
+    assert s.get(149) == t.get(149)
+  }
+  if read == 2 {
+    assert s.substring(120, 140) == t.substring(120, 140)
+  }
   if long { "aaaa" + s } else { "abc" + s }
 }
 fn prefixes() effects { Console } {

@@ -24,7 +24,9 @@ fn total(nodes: Array[Node], at: Int) -> Int {
 }
 
 fn paint(mut rows: Array[Wide], n: Int) -> Array[Wide] {
-  if n == 0 { return rows }
+  if n == 0 {
+    return rows
+  }
   let k = n % rows.len()
   let old = rows[k]
   rows[k] = Wide { a: old.a + n, b: -old.b, c: !old.c, d: old.d, e: old.e, f: 0.0 / old.f }
@@ -32,14 +34,18 @@ fn paint(mut rows: Array[Wide], n: Int) -> Array[Wide] {
 }
 
 fn snapshots(mut rows: Array[Wide], n: Int, mut kept: Array[Array[Wide]]) -> Array[Array[Wide]] {
-  if n == 0 { return kept.push(rows) }
+  if n == 0 {
+    return kept.push(rows)
+  }
   kept = kept.push(rows)
   rows[n % 2] = Wide { a: n, b: 1.5, c: true, d: '水', e: n * n, f: -0.0 }
   snapshots(rows, n - 1, kept)
 }
 
 fn poke(mut nodes: Array[Node], at: Int, n: Int) -> Array[Node] {
-  if n == 0 { return nodes }
+  if n == 0 {
+    return nodes
+  }
   nodes[at] = Node { item: n, left: 10 / (n - 1), right: at }
   poke(nodes, at, n - 1)
 }

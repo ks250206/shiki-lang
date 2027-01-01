@@ -1,0 +1,118 @@
+// #1257: the optimizations of v0.15.2 on the same values. Records with maps,
+// sets, cells and documents cross private boundaries into copied loops, and
+// reserved buffers take the rows and characters that these write. `kept`
+// makes some writes copy first. The last call divides by zero.
+import std.regex
+import std.serde
+
+@derive(Eq, Display)
+struct Dot { x: Int, y: Int, on: Bool }
+struct Shop {
+  index: Map[String, Int], seen: Set[Int], hits: Cell[Int], doc: serde.Value, dots: Array[Dot], log: String, n: Int
+}
+struct Arena { dots: Array[Dot], seen: Set[Int], doc: serde.Value, n: Int }
+struct User { name: String, age: Int }
+
+fn half(n: Int) -> Int { n / 2 }
+fn show(s: Shop) effects { Console, State } {
+  println((s.index, s.seen, s.hits.get(), s.doc, s.n))
+  println((s.dots, s.log, s.log.byte_len()))
+}
+
+impl Shop {
+  // Updates rows in place, selects between two arms, and leaves the copy of
+  // the loop where the array grows.
+  fn paint(self: Self, order: Array[Int]) -> Self {
+    let mut dots = self.dots
+    let mut s = self.n
+    let mut i = 0
+    while i < order.len() {
+      let k = order[i]
+      let d = dots[k]
+      s = if s & 1 == 0 { half(s) } else { s * 3 + 1 }
+      dots[k] = Dot { x: d.y, y: d.x + s % 7, on: !d.on }
+      if dots[k] == dots[0] && i > 0 { dots = dots.push(Dot { x: i, y: k, on: false }) }
+      i += 1
+    }
+    Shop { index: self.index, seen: self.seen, hits: self.hits, doc: self.doc, dots: dots, log: self.log, n: s }
+  }
+  // Reads an array of a record that stays outside of the loop.
+  fn weigh(self: Self, order: Array[Int]) -> Int {
+    let mut t = 0
+    for i in 0..<order.len() {
+      let d = self.dots[order[i]]
+      t = if d.on { t + d.x } else { t - d.y }
+    }
+    t
+  }
+  fn note(self: Self, i: Int) -> Self effects { State } {
+    self.hits.set(self.hits.get() + i)
+    let key = "k" + (i % 4).to_string()
+    let index = if self.index.contains_key(key) { self.index.insert(key, self.index.get(key).unwrap() + i) } else { self.index.insert(key, 1) }
+    let seen = if self.seen.contains(i % 5) { self.seen } else { self.seen.insert(i % 5) }
+    let doc = if i % 3 == 0 { serde.parse_json("[" + i.to_string() + ",null,{\"a\":[2.5,\"q\\u0041\\n\"]}]").unwrap() } else if i % 3 == 1 { serde.Value.List([self.doc, serde.Value.Null]) } else { self.doc }
+    let mut log = self.log
+    for c in key.chars() { log = log.push_char(c).push_char('式') }
+    Shop { index: index, seen: seen, hits: self.hits, doc: doc, dots: self.dots, log: log, n: self.n + 1 }
+  }
+}
+
+fn open(room: Int, c: Cell[Int]) -> Shop {
+  let mut dots: Array[Dot] = Array.with_capacity(room)
+  for i in 0..<5 { dots = dots.push(Dot { x: i, y: i * i, on: i % 2 == 0 }) }
+  Shop { index: Map.new(), seen: Set.new(), hits: c, doc: serde.Value.Null, dots: dots, log: String.with_capacity(room), n: 27 }
+}
+
+fn plant(a: Arena, depth: Int) -> Arena {
+  let at = a.dots.len()
+  let mut dots = a.dots.push(Dot { x: depth, y: a.n, on: false })
+  if depth == 0 {
+    return Arena { dots: dots, seen: a.seen, doc: a.doc, n: a.n + 1 }
+  }
+  let left = plant(Arena { dots: dots, seen: a.seen, doc: a.doc, n: a.n + 1 }, depth - 1)
+  let right = plant(left, depth - 1)
+  dots = right.dots
+  dots[at] = Dot { x: left.n, y: right.n, on: true }
+  Arena { dots: dots, seen: right.seen, doc: left.doc, n: right.n }
+}
+
+fn parse(text: String) -> Result[User, String] {
+  if text.byte_len() > 2 { Ok(User { name: text, age: text.byte_len() }) } else { Err(text) }
+}
+// The payload of `Ok` and the default reach one block.
+fn load(text: String) -> User { parse(text).unwrap_or(User { name: "anon", age: 0 }) }
+
+fn run(start: Shop, rounds: Int, last: Int) -> Shop effects { Console, State } {
+  let mut s = start
+  let mut kept: Array[Shop] = Array.with_capacity(2)
+  let order = [0, 3, 1, 1, 4, 2, 0, 3]
+  for i in 0..<rounds {
+    s = s.note(i).paint(order)
+    if i % 4 == 1 { kept = kept.push(s) }
+    println((i, s.weigh(order), 60 / (last - i)))
+  }
+  for k in kept { show(k) }
+  s
+}
+
+fn main() effects { Console, State } {
+  let c = Cell.new(0)
+  for room in [0, 1, 64] {
+    let first = open(room, c)
+    show(run(first, 10, 99))
+    show(first)
+  }
+  let empty: Array[Dot] = Array.with_capacity(40)
+  let seed = Arena { dots: empty, seen: Set.new().insert(4), doc: serde.parse_json("{\"x\":null}").unwrap(), n: 0 }
+  let a = plant(seed, 5)
+  let b = plant(a, 2)
+  println((seed.dots, a.dots.len(), b.dots.len(), a.dots == b.dots, a.doc == b.doc, b.seen))
+  println((b.dots, b.doc))
+  println(regex.captures_all("(k)(x)?", "k1kx").unwrap())
+  println(open(3, c).log.push_char('"').push_char('\n') + serde.Value.Text("a\"\n").to_json())
+  for name in ["x", "user"] {
+    let u = load(name)
+    println((u.name, u.age))
+  }
+  show(run(open(8, c), 9, 6))
+}

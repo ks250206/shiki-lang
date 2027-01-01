@@ -64,14 +64,18 @@ fn run(start: Desk, n: Int, last: Int) -> Desk effects { Console, State } {
     if i % 5 == 2 { kept = kept.push(s) }
     // The same row, tree and cell in two records.
     if i % 5 == 4 { s = Desk { index: kept[0].index, seen: s.seen, hits: s.hits, jobs: kept[0].jobs, tree: kept[0].tree, chain: s.chain, maybe: Some("again"), rows: [s.rows[1], kept[0].rows[0]], n: s.n, x: s.x } }
-    if read(s) % last == 7 { return s }
+    if read(s) % last == 7 {
+      return s
+    }
     s = Desk { index: s.index, seen: s.seen, hits: s.hits, jobs: s.jobs, tree: s.tree, chain: s.chain, maybe: s.maybe, rows: s.rows, n: s.n + 100 / (last - i), x: s.x }
   }
   for k in kept { show(k) }
   s
 }
 fn down(d: Desk, n: Int) -> Desk effects { State } {
-  if n == 0 { return d }
+  if n == 0 {
+    return d
+  }
   let r = down(d.note(n), n - 1)
   Desk { index: r.index, seen: r.seen, hits: r.hits, jobs: r.jobs, tree: d.tree, chain: r.chain, maybe: r.maybe, rows: r.rows, n: r.n + r.index.len(), x: r.x }
 }

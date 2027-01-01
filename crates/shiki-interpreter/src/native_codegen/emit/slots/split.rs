@@ -216,7 +216,9 @@ fn collect(
         let mut implicit = vec![0; f.blocks.len()];
         for b in blocks(n) {
             for (e, _) in map::edges(&b.terminator.as_ref().unwrap().kind) {
-                implicit[e.target.0] = f.blocks[e.target.0].params.len() - e.args.len();
+                // Another edge to the same block can pass the payload itself.
+                let n = &mut implicit[e.target.0];
+                *n = (*n).max(f.blocks[e.target.0].params.len() - e.args.len());
             }
         }
         for h in blocks(n).filter_map(|b| b.unwind) {
