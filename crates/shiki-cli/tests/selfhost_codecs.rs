@@ -441,11 +441,21 @@ fn main() effects { Console } {
         include_str!("codecs/untagged_budget_json.shiki")
     };
     let t_b4 = std::time::Instant::now();
-    verify_source_parity(dir, stage, "b4_untagged_budget", b4_untagged_dos);
+    let b4_exe = verify_source_parity(dir, stage, "b4_untagged_budget", b4_untagged_dos);
+    // Mostly the native build (about 10 s on an idle machine, over 30 s when CI runs four tests
+    // at once). Exponential backtracking over 80 levels would never finish, so this is only a backstop.
     assert!(
-        t_b4.elapsed().as_secs() < 30,
+        t_b4.elapsed().as_secs() < 90,
         "untagged-enum budget test took too long: {:?}",
         t_b4.elapsed()
+    );
+    // The decoding alone takes about 0.5 s. Time it without the build, so a slow decoder cannot hide.
+    let t_b4_run = std::time::Instant::now();
+    success(Command::new(&b4_exe).current_dir(dir).output().unwrap());
+    assert!(
+        t_b4_run.elapsed().as_secs() < 10,
+        "untagged-enum budget decoding took too long: {:?}",
+        t_b4_run.elapsed()
     );
 
     // B5: Linear O(n) scaling of csv.open_text / csv.next_text on 3,000 rows

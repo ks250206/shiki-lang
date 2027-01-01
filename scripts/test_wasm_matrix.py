@@ -10,8 +10,11 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1292,6 +1295,55 @@ class Evaluation(unittest.TestCase):
                     row = runner.run_wasmgc(item, stage, stage.dir / "out.wasm")
                 self.assertEqual(row["diagnostic"]["message"], message + "; grant it with --policy FILE")
                 self.assertEqual(row["stdout"], "before\n")
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_node_runner_finishes_partial_writes(self):
+        """A full pipe takes a part of the bytes or none of them. Neither may lose output."""
+        script = """
+const sent = { 1: [], 2: [] };
+let calls = 0;
+const fs = { writeSync(fd, data, off, length) {
+  if (!Buffer.isBuffer(data)) throw new Error("a string write cannot be resumed at a byte offset");
+  if (++calls % 3 === 0) throw Object.assign(new Error("try again"), { code: "EAGAIN" });
+  const n = Math.min(length, 7);  // 7 splits the characters of the text
+  sent[fd].push(Buffer.from(data.subarray(off, off + n)));
+  return n;
+} };
+""" + runner.WRITE_ALL + r"""
+const text = "a\u00e9\u5f0f\u{1f600}\n".repeat(50);
+writeAll(1, text); writeAll(2, "err"); writeAll(1, "");
+let fatal = null;
+fs.writeSync = () => { throw Object.assign(new Error("closed"), { code: "EPIPE" }); };
+try { writeAll(1, "x"); } catch (e) { fatal = e.code; }
+console.log(JSON.stringify([Buffer.concat(sent[1]).toString() === text, Buffer.concat(sent[2]).toString(), fatal]));
+"""
+        p = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout), [True, "err", "EPIPE"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_node_runner_delivers_all_output_through_a_nonblocking_pipe(self):
+        """The real runner, with a host that only prints, against a small pipe and a slow reader."""
+        text = "0123456789abcde\n" * 20000
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "run.mjs").write_text(runner.NODE_RUNNER % (runner.NODE_STACK, runner.WRITE_ALL), encoding="utf-8")
+            (tmp / "host.mjs").write_text(
+                'export async function run(_, o) { o.stdout("0123456789abcde\\n".repeat(20000)); return { ok: true }; }\n',
+                encoding="utf-8")
+            (tmp / "out.wasm").write_bytes(b"")
+            read, write = os.pipe()
+            os.set_blocking(write, False)
+            with open(read, "rb") as pipe:
+                p = subprocess.Popen(["node", tmp / "run.mjs", tmp / "host.mjs", tmp / "out.wasm", tmp / "report",
+                                      "", ""], stdout=write, stderr=subprocess.PIPE)
+                os.close(write)
+                time.sleep(0.5)  # Let the pipe fill up first.
+                out = pipe.read()
+                _, err = p.communicate(timeout=60)
+        self.assertEqual((p.returncode, err), (0, b""))
+        self.assertEqual(out, text.encode())
+        self.assertNotRegex(runner.NODE_RUNNER, r"writeSync\([12],")
 
     def test_wasmtime_stack_matches_cli(self):
         host = (matrix.ROOT / "crates/shiki-cli/src/compiler_host.rs").read_text("utf-8")

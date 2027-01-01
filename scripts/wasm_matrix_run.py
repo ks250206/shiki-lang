@@ -35,6 +35,19 @@ WASMGC_HOST = ROOT / "crates/shiki-cli/src/backend/wasmgc/host.mjs"
 # The bundled runner exports the address of the program it interprets (backend/bundle.rs).
 RUNNER_MARKERS = [b"SHIKI_BUNDLE"]
 VISIBLE = {"HOME": "/matrix", "SHIKI_MATRIX_VISIBLE": "matrix value", "SHIKI_MODE": "matrix"}
+# A pipe can take only a part of the text, or none of it for now (backend/wasmgc.js has the same loop).
+WRITE_ALL = """const writeAll = (fd, text) => {
+    const buf = Buffer.from(text, "utf8");
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    for (let off = 0; off < buf.length; ) {
+      try {
+        off += fs.writeSync(fd, buf, off, buf.length - off);
+      } catch (e) {
+        if (e.code !== "EAGAIN") throw e;
+        Atomics.wait(wait, 0, 0, 1);
+      }
+    }
+  };"""
 # The way `shiki run --target wasm-gc` starts its host (backend/wasmgc.js).
 NODE_RUNNER = """import { Worker, isMainThread, workerData } from "node:worker_threads";
 if (isMainThread) {
@@ -44,12 +57,13 @@ if (isMainThread) {
 } else {
   const fs = await import("node:fs");
   const [host, path, report, clock, entropy] = workerData;
+  %s
   const { run } = await import(host);
   const result = await run(fs.readFileSync(path), {
     permissions: { async: true, clock: true, entropy: true },
     denyClockReads: clock !== "allow", denyEntropyReads: entropy !== "allow",
     jsStringBuiltins: "auto", allowJsStringPolyfill: true,
-    stdout: text => fs.writeSync(1, text), stderr: text => fs.writeSync(2, text),
+    stdout: text => writeAll(1, text), stderr: text => writeAll(2, text),
   });
   if (!result.ok) { fs.writeFileSync(report, JSON.stringify(result.trap)); process.exitCode = 1; }
 }
@@ -469,7 +483,7 @@ def build(item, target, stage, cli):
 
 def run_wasmgc(item, stage, artifact):
     runner, report = stage.dir / "run.mjs", stage.dir / "trap.json"
-    runner.write_text(NODE_RUNNER % NODE_STACK, encoding="utf-8")
+    runner.write_text(NODE_RUNNER % (NODE_STACK, WRITE_ALL), encoding="utf-8")
     # Match the CLI default only when no policy was supplied.
     clock = stage.policy is None or item["grants"].get("clock") is True
     entropy = item.get("grants", {}).get("random") is True
