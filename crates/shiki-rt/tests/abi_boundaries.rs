@@ -462,7 +462,8 @@ fn value_operations_under_sanitizers() {
         "-fsanitize=address,undefined",
         "-fno-sanitize-recover=undefined",
     ];
-    let env = [("ASAN_OPTIONS", "abort_on_error=1")];
+    let options = "abort_on_error=1:detect_stack_use_after_return=1";
+    let env = [("ASAN_OPTIONS", options)];
     c_harness("tests/hotpaths.c", "hotpaths-asan", &flags, &env);
 }
 

@@ -1,0 +1,126 @@
+// #1246: tuples and records of scalars and one reference, carried around
+// loops and passed through calls. The last call divides by zero.
+struct Reader { bytes: Array[Int], at: Int, bit: Int }
+struct Writer { word: Int, bits: Int, out: Array[Int], total: Int }
+struct Names { n: Int, names: Array[String] }
+struct Deep { left: Reader, low: Int, high: Int }
+
+fn bit(r: Reader) -> (Int, Reader) {
+  let mut s = r
+  if s.at >= s.bytes.len() { return (-1, s) }
+  let v = (s.bytes[s.at] / pow2(7 - s.bit)) % 2
+  if s.bit == 7 { s = Reader { bytes: s.bytes, at: s.at + 1, bit: 0 } } else { s = Reader { bytes: s.bytes, at: s.at, bit: s.bit + 1 } }
+  (v, s)
+}
+fn pow2(n: Int) -> Int { let mut r = 1; for _ in 0..<n { r *= 2 }; r }
+fn put(w: Writer, b: Int) -> Writer {
+  let word = w.word * 2 + b
+  if w.bits == 7 {
+    Writer { word: 0, bits: 0, out: w.out.push(word), total: w.total + 1 }
+  } else {
+    Writer { word: word, bits: w.bits + 1, out: w.out, total: w.total + 1 }
+  }
+}
+fn copy(data: Array[Int]) -> Array[Int] {
+  let mut r = Reader { bytes: data, at: 0, bit: 0 }
+  let mut w = Writer { word: 0, bits: 0, out: [], total: 0 }
+  loop {
+    let (b, next) = bit(r)
+    r = next
+    if b < 0 { break }
+    w = put(w, 1 - b)
+  }
+  w.out
+}
+// A tuple of scalars and one array, over branches and early returns.
+fn walk(xs: Array[Int], stop: Int) -> (Int, Int, Int, Array[Int]) {
+  let mut s = (0, 1, 2, xs)
+  for i in 0..<12 {
+    let (a, b, c, d) = s
+    if a + b == stop { return (a, b, c, d.push(-1)) }
+    s = if i % 3 == 0 { (b, c, a + i, d.push(a)) } else if i % 3 == 1 { (c, a, b, d) } else { (a + 1, b + 1, c, xs) }
+  }
+  s
+}
+fn twice(s: (Int, Array[Int])) -> (Int, Array[Int]) { let (n, a) = s; (n * 2 % 1000, a.push(n)) }
+fn direct(n: Int) -> (Int, Array[Int]) {
+  let mut s = (3, [0])
+  for i in 0..<n { s = twice(s); if i % 5 == 4 { s = (s.0 + 1, [s.0]) } }
+  s
+}
+// Snapshots of the whole state stay as they were.
+fn shared(n: Int) -> Int {
+  let mut s = (0, [7])
+  let mut kept: Array[(Int, Array[Int])] = []
+  for i in 0..<n {
+    if i % 4 == 0 { kept = kept.push(s) }
+    let mut a = s.1
+    a[0] = a[0] + i
+    s = (s.0 + a[0] % 13, if i % 2 == 0 { a.push(i) } else { a })
+  }
+  let mut sum = s.0 + s.1.len()
+  for (k, a) in kept { sum = (sum * 31 + k + a[0] + a.len()) % 1000003 }
+  sum
+}
+fn names(n: Int) -> Names {
+  let mut s = Names { n: 0, names: ["x"] }
+  let first = s
+  for i in 0..<n {
+    s = Names { n: s.n + s.names[i].byte_len(), names: s.names.push("n" + i.to_string()) }
+    if s.n > 40 { return if i % 2 == 0 { s } else { first } }
+  }
+  s
+}
+fn deep(data: Array[Int], n: Int) -> (Int, Int, Int) {
+  let mut s = Deep { left: Reader { bytes: data, at: 0, bit: 0 }, low: 1, high: 100 }
+  for _ in 0..<n {
+    let (b, r) = bit(s.left)
+    s = Deep { left: r, low: (s.low * 3 + b) % 101, high: s.high + s.low }
+  }
+  (s.low, s.high, s.left.at * 8 + s.left.bit)
+}
+fn count(s: (Int, String), n: Int) -> (Int, String) {
+  if n == 0 { s } else { count((s.0 + s.1.byte_len(), if n % 2 == 0 { s.1 } else { s.1 + "é" }), n - 1) }
+}
+fn nested(n: Int) -> Int {
+  let mut acc = (0, 0, [1, 2, 3])
+  for i in 0..<n {
+    let mut inner = (i, acc.2)
+    for j in 0..<3 {
+      let mut a = inner.1
+      a[j] = a[j] + inner.0
+      inner = (inner.0 + 1, a)
+    }
+    acc = (acc.0 + inner.0, acc.1 + inner.1[2] % 7, if i % 3 == 0 { acc.2 } else { inner.1 })
+  }
+  acc.0 + acc.1 * 1000 + acc.2[0]
+}
+fn option(n: Int) -> Int {
+  let mut s: (Int, Option[String]) = (0, None)
+  for i in 0..<n {
+    s = match s.1 { Some(t) => (s.0 + t.byte_len(), if i % 4 == 0 { None } else { Some(t + "a") }), None => (s.0 + 1, Some("z")) }
+  }
+  s.0
+}
+fn idle(n: Int) -> Int {
+  let mut s = (0, "lost" + n.to_string())
+  for i in 0..<n { s = (s.0 + i, s.1) }
+  s.0
+}
+fn trap(n: Int, at: Int) -> (Int, Array[String]) effects { Console } {
+  let mut s = (1, ["a" + n.to_string()])
+  defer { println(("state", s.0, s.1.len())) }
+  for i in 0..<n { s = (s.0 + 100 / (at - i), s.1.push(s.1[i])) }
+  s
+}
+fn main() effects { Console } {
+  let data = [104, 101, 108, 0, 255, 44, 170, 85]
+  println(copy(data))
+  println(data.len())
+  let xs = [5, 6]
+  for stop in [3, 9, 1, 100] { println(walk(xs, stop)) }
+  println((xs, direct(20), shared(60), nested(20), option(30), idle(9)))
+  println((names(3).names, names(30).n, names(31).names.len(), deep(data, 50), deep(data, 500)))
+  println((count((0, "q"), 9), trap(5, 9)))
+  println(trap(9, 4))
+}

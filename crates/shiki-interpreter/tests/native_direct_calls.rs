@@ -1602,3 +1602,282 @@ fn main() effects { Console } {
     assert!(run.counts.frame_count < 12, "{:?}", run.counts);
     assert!(run.counts.retain_count < 12, "{:?}", run.counts);
 }
+
+/// Every engine on a program whose state mixes scalars and one reference
+/// (#1246). The boxes of the generic path may go, nothing else may change.
+fn mixed(src: &str) -> (Run, Run) {
+    on_big_stack(|| {
+        let ast = parse(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let checked = check(&ast).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let mut out = vec![];
+        let expected = checked.run(&mut out).map(|_| ());
+        let out = String::from_utf8(out).unwrap();
+        let mut last = None;
+        for (disable, repr, tail) in [
+            ("none", NativeOptConfig::all(), true),
+            ("inline,rc-elision", NativeOptConfig::none(), false),
+            ("inline,slot-compression", NativeOptConfig::all(), true),
+            ("inline,reuse", NativeOptConfig::all(), true),
+            ("inline", NativeOptConfig::all(), true),
+        ] {
+            let off = format!("{disable},composite-calls");
+            let new = native(&checked, disable, repr, tail, None);
+            let old = native(&checked, &off, repr, tail, None);
+            for r in [&new, &old] {
+                let c = &r.counts;
+                assert_eq!(r.output, out, "{disable}\n{src}");
+                assert_eq!(failure(&r.result), failure(&expected), "{disable}\n{src}");
+                assert_eq!(c.alloc_count, c.free_count, "{disable}: {c:?}\n{src}");
+                assert_eq!(
+                    c.alloc_count + c.retain_count,
+                    c.release_count,
+                    "{disable}: {c:?}\n{src}"
+                );
+            }
+            assert!(
+                new.counts.alloc_count <= old.counts.alloc_count,
+                "{disable}\n{src}"
+            );
+            last = Some((new, old));
+        }
+        last.unwrap()
+    })
+}
+
+#[test]
+fn mixed_state_keeps_snapshots_early_returns_and_traps() {
+    let (new, old) = mixed(include_str!("fixtures/mixed_state.shiki"));
+    assert_eq!(new.result.as_ref().unwrap_err().code, "SHK-R002");
+    assert!(new.output.ends_with("(\"state\", 209, 5)\n"));
+    assert!(new.counts.alloc_count < old.counts.alloc_count);
+    assert!(new.counts.frame_count < old.counts.frame_count);
+}
+
+#[test]
+fn mixed_state_needs_no_box_in_a_loop_or_a_call() {
+    // Each element takes one call with a mixed argument and a mixed result.
+    let run = |n: usize| {
+        let (new, old) = mixed(&format!(
+            r#"struct Source {{ xs: Array[Int], at: Int, seen: Int }}
+fn next(s: Source) -> (Int, Source) {{
+  let x = if s.at < s.xs.len() {{ s.xs[s.at] }} else {{ 0 }}
+  (x, Source {{ xs: s.xs, at: s.at + 1, seen: s.seen + x % 2 }})
+}}
+fn add(s: (Int, Int, Int, Array[Int]), x: Int) -> (Int, Int, Int, Array[Int]) {{
+  let (a, b, c, ys) = s
+  let mut ys = ys
+  ys[x % 8] = a
+  (b, c, (a + x) % 1009, ys)
+}}
+fn main() effects {{ Console }} {{
+  let mut s = Source {{ xs: [3, 1, 4, 1, 5], at: 0, seen: 0 }}
+  let mut t = (1, 2, 3, [0, 0, 0, 0, 0, 0, 0, 0])
+  for i in 0..<{n} {{
+    let (x, rest) = next(s)
+    s = rest
+    t = add(t, x + i % 3)
+  }}
+  println((s.at, s.seen, t.0, t.3))
+}}
+"#
+        ));
+        new.result.as_ref().unwrap();
+        for name in ["next", "add"] {
+            assert!(new.of(name).frameless && !old.of(name).frameless, "{name}");
+        }
+        (new.counts, old.counts)
+    };
+    let ((few, _), (many, generic)) = (run(100), run(1100));
+    assert_eq!(few.alloc_count, many.alloc_count);
+    assert_eq!(few.retain_count, many.retain_count);
+    assert_eq!(few.frame_count, many.frame_count);
+    assert!(generic.frame_count >= 2200, "{generic:?}");
+}
+
+/// Expressions over the mixed states `s` and `t` of one loop.
+impl Gen {
+    fn word(&mut self, d: u64) -> String {
+        match self.below(if d == 0 { 5 } else { 10 }) {
+            0 => format!("{}", self.below(9)),
+            1 => "n".into(),
+            2 => "i".into(),
+            3 => "s.0".into(),
+            4 => "t.1".into(),
+            5 => format!("(({} + {}) % 97)", self.word(d - 1), self.word(d - 1)),
+            6 => format!("{}.len()", self.row(d - 1)),
+            7 => format!("({} - {})", self.word(d - 1), self.word(d - 1)),
+            8 => format!("{}[0]", self.row(d - 1)),
+            _ => format!("(60 / ({} % 9 - 4))", self.word(d - 1)),
+        }
+    }
+    fn row(&mut self, d: u64) -> String {
+        match self.below(if d == 0 { 2 } else { 6 }) {
+            0 => "s.2".into(),
+            1 => "t.2".into(),
+            2 | 3 => format!("{}.push({})", self.row(d - 1), self.word(d - 1)),
+            4 => format!("[{}]", self.word(d - 1)),
+            _ => format!(
+                "(if {} < {} {{ {} }} else {{ {} }})",
+                self.word(d - 1),
+                self.word(d - 1),
+                self.row(d - 1),
+                self.row(d - 1)
+            ),
+        }
+    }
+    fn state(&mut self, d: u64) -> String {
+        match self.below(if d == 0 { 2 } else { 7 }) {
+            0 => "s".into(),
+            1 => "t".into(),
+            2 | 3 => format!("({}, {}, {})", self.word(d), self.word(d), self.row(d)),
+            4 => format!(
+                "(match f{}(n - 1, {}, {}, {}) {{ (a, b, c) => (b, a, c) }})",
+                self.below(3),
+                self.word(d - 1),
+                self.word(d - 1),
+                self.row(d - 1)
+            ),
+            5 => format!("g({}, {})", self.state(d - 1), self.word(d - 1)),
+            _ => format!(
+                "(if {} < {} {{ {} }} else {{ {} }})",
+                self.word(d - 1),
+                self.word(d - 1),
+                self.state(d - 1),
+                self.state(d - 1)
+            ),
+        }
+    }
+    fn step(&mut self, d: u64) -> String {
+        match self.below(if d == 0 { 5 } else { 8 }) {
+            0 => format!("s = {}", self.state(2)),
+            1 => format!("t = {}", self.state(2)),
+            2 => format!("kept = kept.push({})", self.row(1)),
+            3 => format!("let (a, b, c) = {}\n    s = (b, a, c)", self.state(1)),
+            4 => format!(
+                "let mut a = {}\n    a[0] = {}\n    t = (s.1, t.0, a)",
+                self.row(1),
+                self.word(1)
+            ),
+            5 => format!(
+                "if {} < {} {{ return ({}, {}, {}) }}",
+                self.word(1),
+                self.word(1),
+                self.word(1),
+                self.word(1),
+                self.row(1)
+            ),
+            6 => format!(
+                "for i in 0..<{} {{\n    {}\n    }}",
+                self.below(3) + 1,
+                self.step(d - 1)
+            ),
+            _ => format!(
+                "if {} < {} {{ {} }} else {{ {} }}",
+                self.word(1),
+                self.word(1),
+                self.step(d - 1),
+                self.step(d - 1)
+            ),
+        }
+    }
+}
+
+#[test]
+fn random_mixed_state() {
+    let seeds = std::env::var("SHIKI_MIXED_SEEDS").map_or(16, |n| n.parse().unwrap());
+    let (mut traps, mut saved) = (0, 0);
+    for seed in 1..=seeds {
+        let mut g = Gen(u64::wrapping_mul(seed, 0x9e37_79b9_7f4a_7c15) | 1);
+        let mut src = String::from(
+            "fn g(s: (Int, Int, Array[Int]), k: Int) -> (Int, Int, Array[Int]) {\n  let (a, b, c) = s\n  if k % 3 == 0 { s } else { (b, a + k, c.push(k)) }\n}\n",
+        );
+        for f in 0..3 {
+            src += &format!(
+                "fn f{f}(n: Int, x: Int, y: Int, xs: Array[Int]) -> (Int, Int, Array[Int]) {{\n  if n <= 0 {{ return (y, x, xs) }}\n  let mut s = (x, y, xs)\n  let mut t = (n, 1, [n, 2])\n  let mut kept: Array[Array[Int]] = []\n  for i in 0..<4 {{\n    {}\n    {}\n  }}\n  for k in kept {{ s = (s.0 + k.len(), s.1 + k[0] % 11, t.2) }}\n  let i = 0\n  let (a, b, c) = {}\n  (a, b, c)\n}}\n",
+                g.step(2),
+                g.step(1),
+                g.state(1),
+            );
+        }
+        src += "fn main() effects { Console } {\n  let xs = [7]\n  defer { println(xs) }\n  for n in 0..<3 {\n    let (a, b, c) = f0(n, 1, 2, xs)\n    println((a, b, c))\n    let (a, b, c) = f1(n, n, 0, [n])\n    println((a, b, c))\n    let (a, b, c) = f2(n, 3, n, xs)\n    println((a, b, c))\n  }\n}\n";
+        let (new, old) = mixed(&src);
+        traps += u64::from(new.result.is_err());
+        saved += old.counts.alloc_count - new.counts.alloc_count;
+    }
+    println!("{traps} of {seeds} programs trap, {saved} boxes saved");
+    assert!((1..seeds).contains(&traps), "{traps}");
+    assert!(saved > 50, "{saved}");
+}
+
+/// Let each branch to an empty block pass the arguments of its jump itself.
+/// The frontend puts such a block on every exit of a loop.
+fn thread_exits(p: &mut ir::Program<ir::core::Function>) {
+    use ir::core::Exit;
+    for f in &mut p.functions {
+        let jumps: Vec<_> = f
+            .blocks
+            .iter()
+            .map(|b| match &b.terminator.as_ref()?.kind {
+                Exit::Jump(e) if b.params.is_empty() && b.instructions.is_empty() => {
+                    Some((e.target, e.args.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for b in &mut f.blocks {
+            if let Exit::Branch { else_, .. } = &mut b.terminator.as_mut().unwrap().kind
+                && let Some((target, args)) = &jumps[else_.target.0]
+            {
+                else_.target = *target;
+                else_.args.clone_from(args);
+            }
+        }
+    }
+}
+
+/// #1246: a versioned loop that leaves straight into a join of records in
+/// registers passes the fields of its last iteration, not those before it.
+#[test]
+fn loop_exits_pass_the_last_state_to_a_virtual_join() {
+    let src = include_str!("fixtures/loop_exit_state.shiki");
+    on_big_stack(|| {
+        let ast = parse(src).unwrap();
+        let checked = check(&ast).unwrap();
+        let mut out = vec![];
+        checked.run(&mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        // The loops of object files: the vectors of the JIT replace versioning.
+        let config = NativeOptConfig {
+            simd: false,
+            ..NativeOptConfig::all()
+        };
+        for disable in [
+            "inline,escape-analysis",
+            "inline,escape-analysis,composite-calls",
+            "inline,escape-analysis,slot-compression",
+            "inline,escape-analysis,reuse",
+            "inline,escape-analysis,bounds-check-elim",
+            "inline,escape-analysis,rc-elision",
+        ] {
+            let mut core =
+                ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+            let opt = OptConfig::from_disable_list(disable).unwrap();
+            verify_aot(&mut core, &opt).unwrap();
+            thread_exits(&mut core);
+            let verified = ir::verify(&core).unwrap();
+            let jit = jit::compile_verified_with_opt(&verified, config, &opt).unwrap();
+            let mut c = Counts::default();
+            let mut output = vec![];
+            let main = jit.function("main").unwrap();
+            jit.call_with_output(main, None, &mut c, Some(&mut output))
+                .unwrap();
+            assert_eq!(String::from_utf8(output).unwrap(), out, "{disable}");
+            assert_eq!(c.alloc_count, c.free_count, "{disable}: {c:?}");
+            assert_eq!(
+                c.alloc_count + c.retain_count,
+                c.release_count,
+                "{disable}: {c:?}"
+            );
+        }
+    });
+}

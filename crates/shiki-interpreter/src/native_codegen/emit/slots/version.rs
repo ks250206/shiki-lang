@@ -1070,7 +1070,8 @@ pub(super) struct Promotion {
     pub rows: BTreeMap<ValueId, Vec<(Variable, Type)>>,
     /// Whether AXPY may take pairs, tested in the cloned header.
     pub pairs: Option<Value>,
-    pub writeback: Vec<(ValueId, Value)>,
+    /// Carried records and their storage, if they have any.
+    pub writeback: Vec<(ValueId, Option<Value>)>,
     pub invariants: BTreeSet<ValueId>,
     pub indirect: BTreeSet<ValueId>,
     pub fallback: Option<Block>,

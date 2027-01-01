@@ -887,6 +887,15 @@ impl<M: Module> Slots<'_, '_, M> {
         let start = l.chunk.as_ref().map_or(l.blocks[&l.first], |c| c.again);
         promotion.rows = self.declare_rows(&l.arrays.rows);
         for &id in l.arrays.carried.keys() {
+            if let Some(&(shape, _)) = self.fields.get(&id) {
+                // Already in registers, so there is no storage to check.
+                let lanes = self.field_lanes(id, shape);
+                for (&(var, _), lane) in promotion.rows[&id].iter().zip(lanes) {
+                    self.body.b.def_var(var, lane);
+                }
+                promotion.writeback.push((id, None));
+                continue;
+            }
             let data = self.load(id, PTR, I64);
             let owner = self.load(id, OWNER, I64);
             let borrowed = self.load(id, BORROWED, I32);
@@ -894,7 +903,7 @@ impl<M: Module> Slots<'_, '_, M> {
             self.require(unique, fallback);
             self.guard_row(owner, l.arrays.rows[&id], false, fallback);
             self.load_row(&promotion.rows[&id], data);
-            promotion.writeback.push((id, data));
+            promotion.writeback.push((id, Some(data)));
         }
         for (pos, (&source, &lane)) in l.arrays.lanes.iter().enumerate() {
             let [owner, data, len] = if let Some(&(parent, k)) = l.arrays.projections.get(&source) {

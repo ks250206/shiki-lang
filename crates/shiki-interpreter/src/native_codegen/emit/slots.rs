@@ -24,6 +24,7 @@ mod general;
 mod heap;
 mod hoist;
 mod indirect;
+mod keyed;
 mod map;
 mod payload;
 mod probes;
@@ -45,7 +46,11 @@ use project::Route;
 pub(in crate::native_codegen) fn imports(
     m: &mut impl Module,
     value_ops: bool,
+    p: &Program<Function>,
 ) -> Result<(), Error> {
+    if value_ops && p.functions.iter().any(|f| keyed::edit(p, f).is_some()) {
+        import(m, "shiki_rt_heap")?;
+    }
     for name in [
         "shiki_rt_effect",
         "shiki_rt_retain",
@@ -287,6 +292,11 @@ struct Slots<'a, 'b, M> {
     row_target: Option<(ValueId, ValueId)>,
     row_slot: Option<cranelift_codegen::ir::StackSlot>,
     field_slot: Option<cranelift_codegen::ir::StackSlot>,
+    /// The fields of a heap item, and the instruction that moves it (#1246).
+    item_slot: Option<cranelift_codegen::ir::StackSlot>,
+    heap_at: usize,
+    /// What the fast edge of that instruction finds in the Slots.
+    heap_synced: Option<BTreeSet<ValueId>>,
     frame: Value,
     pinned_args: BTreeMap<ValueId, Value>,
     counts: Value,
@@ -586,6 +596,19 @@ impl<M: Module> Body<'_, '_, M> {
     }
     pub(super) fn number(&mut self, n: usize) -> Value {
         self.b.ins().iconst(I32, n as u32 as i64)
+    }
+    /// The distance of a shared descriptor from the next Site. It keeps both
+    /// position independent, in the JIT and in object files.
+    fn describe(&mut self, shape: &[u8]) -> Result<i64, Error> {
+        let offset = if let Some(&offset) = self.rt.shapes.get(shape) {
+            offset
+        } else {
+            let offset = self.intern(shape)?;
+            self.rt.shapes.insert(shape.to_vec(), offset);
+            offset
+        };
+        let (_, pool) = self.rt.slot_pool.as_ref().unwrap();
+        Ok(offset - pool.len().next_multiple_of(8) as i64)
     }
 }
 impl<M: Module> Slots<'_, '_, M> {
@@ -1104,7 +1127,8 @@ impl<M: Module> Slots<'_, '_, M> {
             .into_iter()
             .map(|v| self.map.slot(v).0)
             .collect();
-        // A virtual record never crosses an edge here, so it can only die.
+        // Only a virtual record with a single owner crosses an edge here, so the
+        // further Slots of a record can only die.
         for &v in dead {
             words.extend(self.map.siblings(v));
         }
@@ -1533,23 +1557,7 @@ impl<M: Module> Slots<'_, '_, M> {
             .as_ref()
             .is_some_and(|d| d[shiki_rt::layout::DESC_REFS as usize] == 0);
         if let Some(shape) = &shape {
-            let offset = if let Some(&offset) = self.body.rt.shapes.get(shape) {
-                offset
-            } else {
-                let offset = self.body.intern(shape)?;
-                self.body.rt.shapes.insert(shape.clone(), offset);
-                offset
-            };
-            let site = self
-                .body
-                .rt
-                .slot_pool
-                .as_ref()
-                .unwrap()
-                .1
-                .len()
-                .next_multiple_of(8);
-            data = (offset - site as i64).to_ne_bytes().to_vec();
+            data = self.body.describe(shape)?.to_ne_bytes().to_vec();
         }
         // Move flags precede descriptor bytes. Pad for the Dyn method table.
         // Use physical field order (record fields can be reordered).
@@ -2656,6 +2664,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         rotations,
         tag_names,
         field_slot: None,
+        item_slot: None,
+        heap_at: 0,
+        heap_synced: None,
         row_slot: None,
         stage_row: false,
         row_target: None,
@@ -2881,6 +2892,30 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         BTreeMap::new()
     };
+    let heaps = if frameless || tracking || !s.rc || !config.value_ops {
+        keyed::Matches::default()
+    } else {
+        let context = keyed::Context {
+            p,
+            f,
+            plan,
+            early: &early,
+            payloads: &payloads,
+            reads: &row_reads,
+        };
+        context.matches(&mut s, |from, to| {
+            !polled.contains(&(from, to))
+                && [from, to].iter().all(|b| {
+                    !versioned.contains(b)
+                        && !counted_blocks.contains_key(b)
+                        && !loops.contains_key(b)
+                        && !regions.contains_key(b)
+                        && !dots.contains_key(b)
+                        && !simd_candidates.contains_key(b)
+                })
+                && f.inline_path(from) == f.inline_path(to)
+        })
+    };
     // Entry tests carried along plain jumps, by target. A target emitted
     // before its predecessor finds none and tests again.
     let chained = straight_line(f, &order);
@@ -3087,6 +3122,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let mut store_join = None;
         for (at, (inst, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             let d = &inst.result;
+            s.join_heap(&heaps, bi, at);
             if active.is_none()
                 && let Some(store) = stores.get(&d.id)
             {
@@ -3250,6 +3286,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.transfer(&[], &[], 0, unread, &[], &[])?;
                 }
                 continue;
+            }
+            if layout.is_none()
+                && !tracking
+                && config.value_ops
+                && let Some(edit) = keyed::called(p, &inst.op)
+            {
+                s.heap_at = at;
+                s.heap_edit(p, f, plan, bi, edit, &heaps, &blocks, failure)?;
             }
             let effect = match inst.op {
                 Op::Handle(id, ..) => Some((id, 0)),
@@ -3486,6 +3530,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                                 _ => unreachable!("verified call transfer"),
                             }
                         })
+                        // The box of a virtual item exists for this call only.
+                        .zip(&args)
+                        .map(|(code, v)| if s.fields.contains_key(v) { 1 } else { code })
                         .collect()
                 };
                 let kernel = kernels.get(&d.id).map(|&op| {
@@ -3708,7 +3755,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             s.transfer(&[], &[], 0, unread, &[], &[])?;
         }
+        s.join_heap(&heaps, bi, block.instructions.len());
         let t = block.terminator.as_ref().unwrap();
+        // The fast edge of a heap leaves before the stores of the slow path.
+        if let Some(synced) = s.heap_synced.take() {
+            s.synced.retain(|v| synced.contains(v));
+        }
         // A versioned loop emits its blocks more than once, and only some
         // copies need a store (#612). Do not rely on the stores of any copy.
         if let Some(flow) = &mut s.flow
@@ -4011,6 +4063,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.body.b.ins().jump(dest, &[]);
                 continue;
             }
+            let mut abandoned = vec![];
+            let stripped = s.virtual_tokens(transfer, &mut abandoned);
+            let transfer = stripped.as_ref().unwrap_or(transfer);
             let mut edge = Copies::new(f, e, selector, transfer, &s.regs, &payloads);
             let mut copies: Vec<_> = edge
                 .regs
@@ -4062,6 +4117,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     for (id, value) in copies {
                         s.define_edge(id, value);
                     }
+                    // A copy carries its virtual records in its own registers.
+                    debug_assert!(f.blocks[e.target.0].params.iter().all(|d| {
+                        !s.fields.contains_key(&d.id) || s.promoted.rows.contains_key(&d.id)
+                    }));
                     if let Some(c) = next {
                         s.next_in_chunk(c);
                     } else {
@@ -4070,12 +4129,19 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     continue;
                 }
                 for (id, ptr) in s.promoted.writeback.clone() {
-                    s.store_row(id, ptr);
+                    if let Some(ptr) = ptr {
+                        s.store_row(id, ptr);
+                    } else {
+                        s.restore_fields(id);
+                    }
                 }
                 if let version::Version::General(r) = v {
                     s.settle(&r.displaced[&bi]);
                 }
             }
+            // The records of a copy are back in their own registers and boxes
+            // only now. Before, they have the values from before the loop.
+            let records = s.edge_records(f, e, &mut edge, &mut abandoned);
             // Stage every register source before the first move, release or
             // phi definition. Even a dying selector can alias a destination.
             for &(dst, k) in &edge.loads {
@@ -4089,8 +4155,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             let kept = edge.keep_in_place(&s.map, transfer);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);
+            dead.extend(abandoned);
             dead.retain(|v| {
-                !kept.contains(v) && !s.cursors.contains_key(v) && !payloads.unused.contains(v)
+                !kept.contains(v)
+                    && !s.cursors.contains_key(v)
+                    && !payloads.unused.contains(v)
+                    && s.fields.get(v).is_none_or(|(shape, _)| !shape.scalar())
             });
             // The records of a general copy never had an owner in their Slots.
             if let Some(version::Version::General(r)) = active {
@@ -4170,6 +4240,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             for (id, value) in copies {
                 s.define_edge(id, value);
+            }
+            for (id, lanes) in records {
+                s.define_fields(id, &lanes);
             }
             if let Some(c) = next {
                 s.next_in_chunk(c);
@@ -4377,31 +4450,56 @@ fn enum_layout(p: &Program<Function>, ty: &IrTy) -> Option<Vec<u8>> {
     (table[2] > 0).then_some(table)
 }
 
-/// A static Desc has no relocation. Its name follows its null name word.
-/// The runtime verifies fields with more than one physical representation
-/// (including tracked floats, byte views and unboxed variants).
+/// The descriptor of a record or a tuple of scalars, without an instance.
+fn flat_descriptor(p: &Program<Function>, ty: &IrTy) -> Option<Vec<u8>> {
+    let IrTy::Adt(id, _) = ty else { return None };
+    let adt = &p.adts[id.0];
+    let Shape::Record(fields) = &adt.shape else {
+        return None;
+    };
+    let shape = describe(p, ty, fields, &record_descriptor(adt), true)?;
+    (shape[shiki_rt::layout::DESC_REFS as usize] == 0).then_some(shape)
+}
+
 fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec<u8>> {
-    use shiki_rt::layout::{
-        DESC_ALIGN, DESC_ARITY, DESC_DEPTH, DESC_KINDS, DESC_REFS, DESC_SIZE, STORAGE, TYPED,
-        VIEW_SIZE,
-    };
-    let IrTy::Adt(id, ref args) = i.result.ty else {
+    let IrTy::Adt(id, _) = i.result.ty else {
         return None;
     };
-    let tuple = p.adts[id.0].item.name == shiki_syntax::TUPLE;
-    if tuple {
-        version::Row::of(p, &i.result.ty)?;
-    } else if p.adts[id.0].has_reserved_name()
-        || matches!(name.first(), None | Some(b'@' | b'$' | b'<' | 0))
-    {
-        return None;
-    }
     let fields = match (&p.adts[id.0].shape, &i.op) {
         (Shape::Record(fields), Op::Record(_)) => fields,
         (Shape::Enum(cases), Op::Variant(tag, _)) => &cases[tag.0].1,
         _ => return None,
     };
-    let layout = enum_layout(p, &i.result.ty);
+    describe(p, &i.result.ty, fields, name, false)
+}
+
+/// A static Desc has no relocation. Its name follows its null name word.
+/// The runtime verifies fields with more than one physical representation
+/// (including tracked floats, byte views and unboxed variants).
+/// `exact` also substitutes the type arguments of a named record.
+fn describe(
+    p: &Program<Function>,
+    ty: &IrTy,
+    fields: &[ir::Field],
+    name: &[u8],
+    exact: bool,
+) -> Option<Vec<u8>> {
+    use shiki_rt::layout::{
+        DESC_ALIGN, DESC_ARITY, DESC_DEPTH, DESC_KINDS, DESC_REFS, DESC_SIZE, STORAGE, TYPED,
+        VIEW_SIZE,
+    };
+    let IrTy::Adt(id, args) = ty else {
+        return None;
+    };
+    let tuple = p.adts[id.0].item.name == shiki_syntax::TUPLE;
+    if tuple {
+        version::Row::of(p, ty)?;
+    } else if p.adts[id.0].has_reserved_name()
+        || matches!(name.first(), None | Some(b'@' | b'$' | b'<' | 0))
+    {
+        return None;
+    }
+    let layout = enum_layout(p, ty);
     if fields.is_empty() || fields.len() > 8 {
         return None;
     }
@@ -4412,7 +4510,7 @@ fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec
     bytes[DESC_ALIGN as usize] = 8;
     let mut stride = 0u16;
     for (j, f) in fields.iter().enumerate() {
-        let ty = if tuple || layout.is_some() {
+        let ty = if tuple || exact || layout.is_some() {
             ir::subst(&f.ty, args)
         } else {
             f.ty.clone()

@@ -2072,6 +2072,174 @@ fn main() effects { Console } {
     }
 }
 
+/// A compiler driver with ASan and UBSan, if its programs run on this host.
+#[cfg(target_os = "linux")]
+fn sanitizer(dir: &Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let cc = dir.join("cc-san");
+    let flags = "-fsanitize=address,undefined -fno-sanitize-recover=undefined";
+    fs::write(&cc, format!("#!/bin/sh\nexec cc {flags} \"$@\"\n")).unwrap();
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(dir.join("probe.c"), "int main(void) { return 0; }\n").unwrap();
+    let mut probe = Command::new(&cc);
+    probe.current_dir(dir).args(["probe.c", "-o", "probe.exe"]);
+    let built = probe.status().is_ok_and(|s| s.success());
+    let runs = || Command::new(dir.join("probe.exe")).status();
+    (built && runs().is_ok_and(|s| s.success())).then_some(cc)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sanitizer(_: &Path) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// #1246: `push` and `pop` of a keyed heap in place, against the calls of the
+/// prelude functions that they replace.
+#[test]
+fn keyed_heap_edits_keep_values_traps_and_ownership() {
+    let stage = env::var_os("SHIKI_TEST_STAGE2").map(|p| fs::canonicalize(p).unwrap());
+    if stage.is_none() && !cfg!(shiki_embedded_stage2) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let san = sanitizer(dir);
+    let make = |exe: &str, disable: &str, cc: Option<&Path>| {
+        let mut cmd = build(dir, exe);
+        if let Some(bin) = &stage {
+            cmd.env("SHIKI_STAGE2_BIN", bin);
+        }
+        if let Some(cc) = cc {
+            cmd.env("CC", cc);
+        }
+        cmd.env("SHIKI_NATIVE_OPT_DISABLE", disable);
+        cmd.env("SHIKI_NATIVE_INSTRUMENT", "1");
+        success(cmd.arg("--release").output().unwrap());
+    };
+    // The output with the trap and its backtrace, then the references.
+    let run = |exe: &str, args: &[&str]| {
+        let out = Command::new(dir.join(exe))
+            .args(args)
+            .env("SHIKI_BACKTRACE", "full")
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .env(
+                "ASAN_OPTIONS",
+                "detect_leaks=1:detect_stack_use_after_return=1",
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("Sanitizer"), "{stderr}");
+        assert!(!stderr.contains("runtime error"), "{stderr}");
+        let count = |key: &str| -> usize {
+            stderr
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix(key))
+                .unwrap_or_else(|| panic!("{stderr}"))
+                .parse()
+                .unwrap()
+        };
+        let (alloc, retain) = (count("alloc_count="), count("retain_count="));
+        assert_eq!(alloc, count("free_count="), "{stderr}");
+        assert_eq!(alloc + retain, count("release_count="), "{stderr}");
+        let errors: Vec<_> = stderr
+            .lines()
+            .filter(|l| !l.contains("_count="))
+            .map(str::to_owned)
+            .collect();
+        ((out.status.code(), out.stdout, errors), (alloc, retain))
+    };
+    let loops = r#"struct Cell { cost: Int, at: Int, seen: Bool }
+struct Job { cost: Int, name: String }
+fn cells(n: Int) -> Int {
+  let mut h = BinaryHeap.min_by_key(fn(c: Cell) { c.cost })
+  for i in 0..<8 { h = h.push(Cell { cost: i, at: i, seen: false }) }
+  let mut sum = 0
+  for i in 0..<n {
+    if let Some((c, rest)) = h.pop() {
+      h = rest.push(Cell { cost: c.cost + i % 5, at: c.at, seen: !c.seen })
+      sum = (sum * 3 + c.at) % 1000003
+    }
+  }
+  sum
+}
+fn jobs(n: Int) -> Int {
+  let mut h = BinaryHeap.max_by_key(fn(j: Job) { j.cost })
+  for i in 0..<8 { h = h.push(Job { cost: i, name: "j" + i.to_string() }) }
+  let mut sum = 0
+  for i in 0..<n {
+    if let Some((j, rest)) = h.pop() {
+      sum = (sum * 3 + j.name.byte_len()) % 1000003
+      h = rest.push(j)
+    }
+  }
+  sum
+}
+async fn main() -> Result[Unit, String] effects { Async, Console, Environment } {
+  let args = await Cli.args()?
+  let n = args[1].to_int().unwrap()
+  println(if args[0] == "cells" { cells(n) } else { jobs(n) })
+  Ok(())
+}
+"#;
+    fs::write(dir.join("式.shiki"), loops).unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| make("loops.exe", "", None));
+        scope.spawn(|| make("calls.exe", "value-ops", None));
+    });
+    // Each round pops and pushes one item. A flat one stays in registers. One
+    // with a reference leaves its row in the array for a box of its own, which
+    // goes back there.
+    for (kind, item) in [("cells", 0), ("jobs", 1)] {
+        let (few, a) = run("loops.exe", &[kind, "100"]);
+        let (many, b) = run("loops.exe", &[kind, "2100"]);
+        let (calls, c) = run("calls.exe", &[kind, "2100"]);
+        assert_eq!((few.0, many.0), (Some(0), Some(0)));
+        assert_eq!(many, calls, "{kind}");
+        let item = 2000 * item;
+        assert_eq!((a.0 + item, a.1 + item), b, "{kind}");
+        assert!(c.0 >= b.0 + 3 * 2000, "{kind}: {b:?} {c:?}");
+    }
+    for (source, args, trap) in [
+        (
+            include_str!("fixtures/sequences/keyed_heap_edits.shiki"),
+            &[""][..],
+            false,
+        ),
+        (
+            include_str!("fixtures/sequences/keyed_heap_generic.shiki"),
+            &[""][..],
+            false,
+        ),
+        (
+            include_str!("fixtures/sequences/keyed_heap_traps.shiki"),
+            &["push", "unwrap", "item", "cell"][..],
+            true,
+        ),
+    ] {
+        fs::write(dir.join("式.shiki"), source).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| make("new.exe", "", None));
+            scope.spawn(|| make("old.exe", "value-ops", None));
+            if let Some(cc) = &san {
+                scope.spawn(|| make("san.exe", "", Some(cc)));
+            }
+        });
+        for args in args {
+            let (new, a) = run("new.exe", &[args]);
+            let (old, b) = run("old.exe", &[args]);
+            assert_eq!(new, old, "{args:?}");
+            assert!(a.0 <= b.0, "{args:?}: {a:?} {b:?}");
+            if trap {
+                assert_ne!(new.0, Some(0), "{args:?}");
+            }
+            if san.is_some() {
+                assert_eq!(run("san.exe", &[args]), (new, a), "{args:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn tuple_sort_and_char_text_match_interpreter() {
     let stage = env::var_os("SHIKI_TEST_STAGE2").map(|p| fs::canonicalize(p).unwrap());
@@ -2294,7 +2462,7 @@ fn counted_loops_read_virtual_array_fields() {
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.success(), "{disable}: {stderr}");
         assert_eq!(out.stdout, b"14\n24\n10.25\n20.5\n4\n", "{disable}");
-        assert_eq!(field_counts(&stderr), (2, 2), "{disable}: {stderr}");
+        assert_eq!(field_counts(&stderr), (2, 0), "{disable}: {stderr}");
     }
 }
 
@@ -2446,6 +2614,47 @@ fn main() effects { Console } {
             ("println(scan(v, -1))", Some(("SHK-R007", ["at", "scan"]))),
         ] {
             s.spawn(move || run(call, trap));
+        }
+    });
+}
+
+/// #1246: loop-carried and returned records of scalars and one reference.
+#[test]
+fn mixed_state_keeps_its_references_under_sanitizers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = include_str!("../../shiki-interpreter/tests/fixtures/mixed_state.shiki");
+    fs::write(dir.join("式.shiki"), src).unwrap();
+    let san = sanitizer(dir);
+    let expected = Command::new(CLI)
+        .current_dir(dir)
+        .args(["run", "式.shiki", "--target", "interpreter"])
+        .output()
+        .unwrap();
+    let modes = ["none", "inline", "inline,slot-compression", "inline,reuse"];
+    std::thread::scope(|scope| {
+        for (n, disable) in modes.iter().enumerate() {
+            let (san, expected) = (&san, &expected);
+            scope.spawn(move || {
+                let exe = format!("mixed{n}.exe");
+                let mut cmd = build(dir, &exe);
+                if let Some(cc) = san {
+                    cmd.env("CC", cc);
+                }
+                cmd.env("SHIKI_OPT_DISABLE", disable);
+                success(cmd.env("SHIKI_NATIVE_INSTRUMENT", "1").output().unwrap());
+                let out = Command::new(dir.join(&exe))
+                    .env("SHIKI_NATIVE_COUNTS", "full")
+                    .env("ASAN_OPTIONS", "detect_leaks=1")
+                    .output()
+                    .unwrap();
+                let stderr = String::from_utf8(out.stderr).unwrap();
+                assert_eq!(out.stdout, expected.stdout, "{disable}: {stderr}");
+                assert!(stderr.contains("SHK-R002"), "{disable}: {stderr}");
+                assert!(!stderr.contains("Sanitizer"), "{disable}: {stderr}");
+                assert!(!stderr.contains("runtime error"), "{disable}: {stderr}");
+                field_counts(&stderr);
+            });
         }
     });
 }

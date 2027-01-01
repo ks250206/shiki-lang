@@ -203,6 +203,7 @@ pub(super) fn select(
     p: &Program<Function>,
     plans: &[abi::Frame],
     calls: &mut [Result<DirectCall, Exclusion>],
+    value_ops: bool,
     narrow: impl Fn(usize) -> bool,
 ) -> Vec<Shapes> {
     let mut graph = Constraints::default();
@@ -247,13 +248,17 @@ pub(super) fn select(
                     }
                 }
             };
-            if direct(n).is_some() {
+            // The frame of a Slot function receives its parameters in boxes.
+            // Any other join can carry the fields in registers.
+            if direct(n).is_some() || bi != 0 {
                 for d in &b.params {
                     candidate(d.id, &d.ty);
                 }
-                if let Exit::Return(v) = b.terminator.as_ref().unwrap().kind {
-                    results[n].get_or_insert(v);
-                }
+            }
+            if direct(n).is_some()
+                && let Exit::Return(v) = b.terminator.as_ref().unwrap().kind
+            {
+                results[n].get_or_insert(v);
             }
             for i in &b.instructions {
                 if matches!(
@@ -306,40 +311,70 @@ pub(super) fn select(
             }
         }
         if direct(n).is_none() {
-            // A framed edge may detach a real owner. Never let it see
-            // a view in place of the expected record.
-            for token in plan
-                .blocks
-                .iter()
-                .flat_map(|bp| &bp.exits)
-                .flat_map(|e| &e.acquire)
-            {
+            // A framed edge moves one reference from Slot to Slot (#1246), but
+            // a record with more keeps the others in Slots of its own (#1245).
+            for d in f.blocks.iter().skip(1).flat_map(|b| &b.params) {
+                let key = (n, d.id);
                 if graph
                     .shapes
-                    .get(&(n, token.slot))
-                    .is_some_and(|s| !s.scalar())
+                    .get(&key)
+                    .is_some_and(|s| s.owners().count() > 1)
                 {
-                    graph.reject.push(((n, token.slot), "reuse-token"));
+                    graph.reject.push((key, "framed-join-owners"));
                 }
             }
         }
     }
     for (n, f) in p.functions.iter().enumerate() {
-        if direct(n).is_some() {
-            // A flat parameter can arrive in a box. Unpacking it would
-            // lose the storage donated to a still-boxed replacement.
-            for step in plans[n].blocks.iter().flat_map(|b| &b.steps) {
-                if let Some(slot) = step.consume
-                    && graph.shapes.get(&(n, slot)).is_some_and(|s| s.flat())
-                {
-                    graph.require((n, slot), (n, step.result));
-                }
+        let joins: BTreeSet<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.params)
+            .map(|d| d.id)
+            .collect();
+        // A flat parameter can arrive in a box. Unpacking it would
+        // lose the storage donated to a still-boxed replacement.
+        for step in plans[n].blocks.iter().flat_map(|b| &b.steps) {
+            if let Some(slot) = step.consume
+                && (direct(n).is_some() || joins.contains(&slot))
+                && graph.shapes.get(&(n, slot)).is_some_and(|s| s.flat())
+            {
+                graph.require((n, slot), (n, step.result));
             }
         }
+        // A framed caller passes the fields of a flat heap item in registers.
+        let edits = value_ops && direct(n).is_none();
+        let popped = if edits {
+            keyed::popped(p, f)
+        } else {
+            BTreeSet::new()
+        };
+        let item = |graph: &Constraints, v: ValueId, ty: &IrTy| {
+            graph.shapes.get(&(n, v)).is_some_and(|s| s.flat()) && flat_descriptor(p, ty).is_some()
+        };
         for b in &f.blocks {
             for i in &b.instructions {
                 let dst = (n, i.result.id);
                 match &i.op {
+                    Op::Field(v, k)
+                        if k.0 == 0
+                            && popped.contains(v)
+                            && item(&graph, i.result.id, &i.result.ty) =>
+                    {
+                        graph.roots.push(dst);
+                    }
+                    Op::Call {
+                        target: Callee::Direct(id),
+                        args,
+                        ..
+                    } if edits
+                        && keyed::called(p, &i.op) == Some(keyed::Edit::Push)
+                        && item(&graph, args[1], &p.functions[id.0].signature.params[1].ty) =>
+                    {
+                        graph.roots.push((n, args[1]));
+                        let boxed = [dst, (n, args[0])];
+                        graph.reject.extend(boxed.map(|v| (v, "framed-callee")));
+                    }
                     Op::Record(fields) => {
                         for &(_, v) in fields {
                             // An aggregate child must itself be virtual.
@@ -404,7 +439,13 @@ pub(super) fn select(
                 let payload = payload.iter().map(|d| ((n, d.id), "switch-edge"));
                 graph.reject.extend(payload);
                 for (&v, d) in edge.args.iter().zip(explicit) {
-                    graph.together((n, v), (n, d.id));
+                    if direct(n).is_some() {
+                        graph.together((n, v), (n, d.id));
+                    } else {
+                        // A framed edge can read the fields of a box.
+                        graph.argument((n, v), (n, d.id));
+                        graph.roots.push((n, d.id));
+                    }
                 }
             }
         }
@@ -441,7 +482,7 @@ pub(super) fn select(
         }
     }
     if report {
-        // Nothing connects these to a direct call boundary.
+        // Nothing connects these to a direct call boundary or a join.
         for key in graph.shapes.keys() {
             refuse(p, key.0, "no-direct-boundary", types[key]);
         }
@@ -647,12 +688,74 @@ impl<M: Module> Slots<'_, '_, M> {
         }
     }
 
-    pub(super) fn bind_fields(&mut self, id: ValueId, shape: Fields, lanes: &[Value]) {
+    pub(super) fn define_fields(&mut self, id: ValueId, lanes: &[Value]) {
         if let Some((_, vars)) = self.fields.get(&id) {
             for (&v, &x) in vars.iter().zip(lanes) {
                 self.body.b.def_var(v, x);
             }
         }
+    }
+
+    /// Copy a record back from the registers of a versioned loop.
+    pub(super) fn restore_fields(&mut self, id: ValueId) {
+        let row = &self.promoted.rows[&id];
+        let lanes: Vec<_> = row.iter().map(|r| self.body.b.use_var(r.0)).collect();
+        self.define_fields(id, &lanes);
+    }
+
+    /// A virtual record never stores a reusable box. Take its tokens off the
+    /// edge, which then drops the view. The consumer finds an empty Slot.
+    pub(super) fn virtual_tokens(
+        &self,
+        transfer: &abi::Transfer,
+        dead: &mut Vec<ValueId>,
+    ) -> Option<abi::Transfer> {
+        let mut slots = transfer.acquire.iter().map(|t| t.slot);
+        if !slots.any(|v| self.fields.contains_key(&v)) {
+            return None;
+        }
+        let mut transfer = transfer.clone();
+        transfer.acquire.retain(|t| {
+            let taken = self.fields.contains_key(&t.slot);
+            dead.extend(taken.then_some(t.slot));
+            !taken
+        });
+        Some(transfer)
+    }
+
+    /// Read the fields of each virtual parameter on a framed edge, before the
+    /// runtime moves or releases anything. The reference to a view follows the
+    /// edge from Slot to Slot like that of any owner, and [`select`] allows
+    /// just one. A flat record has no reference, so its Slots stay empty. A
+    /// box which arrives there dies.
+    pub(super) fn edge_records(
+        &mut self,
+        f: &Function,
+        e: &ir::core::Edge,
+        edge: &mut map::Copies,
+        dead: &mut Vec<ValueId>,
+    ) -> Vec<(ValueId, Vec<Value>)> {
+        let params = &f.blocks[e.target.0].params;
+        let mut out = vec![];
+        for (d, &v) in params[params.len() - e.args.len()..].iter().zip(&e.args) {
+            let Some(&(shape, _)) = self.fields.get(&d.id) else {
+                continue;
+            };
+            out.push((d.id, self.field_lanes(v, shape)));
+            if shape.scalar()
+                && let Some(moved) = edge.discard(d.id)
+                && moved
+                && !self.fields.contains_key(&v)
+                && !dead.contains(&v)
+            {
+                dead.push(v);
+            }
+        }
+        out
+    }
+
+    pub(super) fn bind_fields(&mut self, id: ValueId, shape: Fields, lanes: &[Value]) {
+        self.define_fields(id, lanes);
         // Keep the references in the original Slot and its extra ones for the
         // runtime's ordinary edge, exception and frame cleanup. No helper
         // observes a virtual box. Its parent owns what a loan shows.
@@ -662,6 +765,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 let b = &mut self.body.b;
                 let zero = b.ins().iconst(I64, 0);
                 let flags = MemFlagsData::new();
+                // KIND and BORROWED share this word.
                 b.ins().store(flags, zero, at, scalar::KIND);
                 b.ins().store(flags, lanes[k], at, scalar::OWNER);
             }
@@ -704,6 +808,35 @@ impl<M: Module> Slots<'_, '_, M> {
         }
     }
 
+    /// The references a projection `id` holds on the views in `words` of its
+    /// record `v`. A virtual record has no others, so a record that dies here
+    /// gives them away. Returns whether nothing of the record is left.
+    fn project_views(
+        &mut self,
+        id: ValueId,
+        v: ValueId,
+        words: std::ops::Range<usize>,
+        lanes: &[Value],
+        step: &abi::Step,
+    ) -> bool {
+        let shape = self.fields[&v].0;
+        let (inside, outside): (Vec<_>, Vec<_>) = shape.owners().partition(|k| words.contains(k));
+        if inside.is_empty() || self.loans.contains(&id) {
+            return false;
+        }
+        let pinned = self.heap.as_ref().is_some_and(|h| h.pins.contains(&v));
+        let last = step.last_projection && !pinned && !self.literals.contains(&v);
+        let taken = (step.take || last) && !self.loans.contains(&v);
+        if taken {
+            self.forget_fields(v, words);
+        } else {
+            for k in inside {
+                self.retain_owner(lanes[k]);
+            }
+        }
+        taken && outside.is_empty()
+    }
+
     pub(super) fn field_op(
         &mut self,
         p: &Program<Function>,
@@ -711,6 +844,7 @@ impl<M: Module> Slots<'_, '_, M> {
         step: &abi::Step,
     ) -> Result<bool, Error> {
         let d = &inst.result;
+        let mut taken = false;
         match &inst.op {
             Op::Record(fields) => {
                 let Some(&(shape, _)) = self.fields.get(&d.id) else {
@@ -767,22 +901,32 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             Op::Field(v, k) => {
                 let Some(&(shape, _)) = self.fields.get(v) else {
-                    return Ok(false);
+                    // The item of a heap, out of the tuple of the portable
+                    // `pop`. Its box dies as soon as the fields are read, and
+                    // until then the Slot of the result is that of a box.
+                    let Some((shape, vars)) = self.fields.remove(&d.id) else {
+                        return Ok(false);
+                    };
+                    debug_assert!(self.heap.is_none() && shape.flat());
+                    let slot = self.map.slot(d.id).0 as usize;
+                    let site = self.raw_site(d.span, slot, k.0 as i64, &[*v], &[])?;
+                    self.operation(site, 11);
+                    let lanes: Vec<_> = (0..shape.len())
+                        .map(|k| self.heap_field(d.id, k, Pass::Scalar(shape.lane(k)))[0])
+                        .collect();
+                    let mut dead = vec![d.id];
+                    dead.extend(step.last_projection.then_some(*v));
+                    self.transfer(&[], &[], 0, &dead, &[], &[])?;
+                    self.fields.insert(d.id, (shape, vars));
+                    self.define_fields(d.id, &lanes);
+                    return Ok(true);
                 };
                 let range = shape
                     .range(k.0)
                     .ok_or_else(|| reject(d.span, "projection lane"))?;
                 let lanes = self.field_lanes(*v, shape);
                 let values = &lanes[range.clone()];
-                if !self.loans.contains(&d.id) {
-                    if step.take && !self.loans.contains(v) {
-                        self.forget_fields(*v, range.clone());
-                    } else {
-                        for k in shape.owners().filter(|k| range.contains(k)) {
-                            self.retain_owner(lanes[k]);
-                        }
-                    }
-                }
+                taken = self.project_views(d.id, *v, range.clone(), &lanes, step);
                 if let Some(&(child, _)) = self.fields.get(&d.id) {
                     self.bind_fields(d.id, child, values);
                 } else if shape.owners().any(|k| k == range.start) {
@@ -805,13 +949,13 @@ impl<M: Module> Slots<'_, '_, M> {
                 } else {
                     self.define(d.id, values[0]);
                 }
-                if self.heap.is_none() && step.last_projection && !shape.scalar() {
+                if self.heap.is_none() && step.last_projection && !shape.scalar() && !taken {
                     self.transfer(&[], &[], 0, &[*v], &[], &[])?;
                 }
             }
             _ => return Ok(false),
         }
-        if self.heap.is_some() {
+        if self.heap.is_some() && !taken {
             self.release_last(inst, step);
         }
         Ok(true)

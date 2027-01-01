@@ -1545,6 +1545,22 @@ static int element_matches(const Desc *d, Slot item) {
          (d->arity == other.arity && !memcmp(d->kinds, other.kinds, d->arity) &&
           (d->name == other.name || !strcmp(d->name, other.name))));
 }
+// A record in the stack frame of its caller. Only a copy of its fields may stay
+// behind in a collection (#1246).
+static int staged_record(Slot v) { return v.owner && v.owner->layout == PAYLOAD_TEMP; }
+// Move it to a block of its own, with its references. `v` stays as it is if
+// there is no memory.
+static int own_staged(Frame *f, Slot *v) {
+  Header *h = allocate_shape(f, v->owner->desc, NULL);
+  if (!h) return 0;
+  h->tag = v->owner->tag;
+  h->len = v->u.len;
+  h->depth = v->owner->depth;
+  rt_copy(f->counts, h->fields, v->ptr, h->desc->stride);
+  v->ptr = h->fields;
+  v->owner = h;
+  return 1;
+}
 static Header *new_elements(Frame *f, Desc d, size_t n) {
   Header *h = allocate_lanes(f, n, d.stride);
   if (h) {
@@ -3150,15 +3166,8 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
       if (done) return 0;
     }
     // A staged record must become an ordinary owner on the Slot fallback.
-    if (item.owner && item.owner->layout == PAYLOAD_TEMP) {
-      Header *box = allocate_shape(f, item.owner->desc, NULL);
-      if (!box) goto oom;
-      box->tag = item.owner->tag;
-      box->len = item.u.len;
-      box->depth = item.owner->depth;
-      rt_copy(f->counts, box->fields, item.ptr, box->desc->stride);
-      item.ptr = box->fields;
-      item.owner = box;
+    if (staged_record(item)) {
+      if (!own_staged(f, &item)) goto oom;
       r[s->ids[s->n - 1]] = item;
     }
     Storage integer = integer_lanes(item.kind);

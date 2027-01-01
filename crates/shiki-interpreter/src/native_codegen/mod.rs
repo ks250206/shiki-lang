@@ -1383,7 +1383,8 @@ fn generate_internal<M: Module>(
             |p, plans, unbox| {
                 let calls = conventions(p, plans, &|_| false);
                 if unbox {
-                    emit::slots::direct_calls(p, calls, max_results, plans, true)
+                    let value_ops = config.value_ops;
+                    emit::slots::direct_calls(p, calls, max_results, plans, true, true, value_ops)
                 } else {
                     (calls, vec![], Default::default())
                 }
@@ -1504,7 +1505,7 @@ fn generate_internal<M: Module>(
         })
     });
     if out.slots {
-        emit::slots::imports(m, config.value_ops)?;
+        emit::slots::imports(m, config.value_ops, program.program())?;
         let (calls, fields, _) = emit::slots::direct_calls(
             program.program(),
             conventions(program.program(), &plan.functions, &|n| {
@@ -1513,6 +1514,8 @@ fn generate_internal<M: Module>(
             max_results,
             &plan.functions,
             policy.composite_calls,
+            config.option_repr && policy.heap_calls,
+            config.value_ops,
         );
         rt.fields = fields;
         if refusal::enabled() {

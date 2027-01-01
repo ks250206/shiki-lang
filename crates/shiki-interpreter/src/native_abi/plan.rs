@@ -110,7 +110,7 @@ pub enum Kind {
     Checked,
     Total,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Transfer {
     pub target: Destination,
     pub(super) operands: Vec<ValueId>,

@@ -196,6 +196,15 @@ impl Copies {
         kept
     }
 
+    /// Drop the copy of one parameter. Report whether it was a move.
+    pub fn discard(&mut self, param: ValueId) -> Option<bool> {
+        let n = self.fields.len();
+        let i = n + self.dst[n..].iter().position(|&d| d == param)?;
+        self.src.remove(i);
+        self.dst.remove(i);
+        Some(self.moves.remove(i) == 1)
+    }
+
     /// Finalize the Site after removing in-place moves. Code 4 requests an
     /// owned projection by original field index. Dense prefixes (including
     /// every reuse edge) retain their existing encoding.
@@ -1357,11 +1366,12 @@ fn main() effects { Console } {
                         .unwrap();
                 let (p, plans) = (verified.program(), &plan.functions);
                 let calls = conventions(p, option_repr, plans, option_repr, true, |_| false);
-                let calls: Vec<_> = direct_calls(p, calls, 4, plans, option_repr)
-                    .0
-                    .into_iter()
-                    .map(Result::ok)
-                    .collect();
+                let calls: Vec<_> =
+                    direct_calls(p, calls, 4, plans, option_repr, option_repr, true)
+                        .0
+                        .into_iter()
+                        .map(Result::ok)
+                        .collect();
                 for (f, plan) in verified.program().functions.iter().zip(&plan.functions) {
                     let mut func = cranelift_codegen::ir::Function::new();
                     let mut ctx = cranelift_frontend::FunctionBuilderContext::new();

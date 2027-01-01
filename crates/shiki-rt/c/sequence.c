@@ -452,25 +452,29 @@ static int heap_place(SeqHeap *h, size_t i) {
   return after < 0 ? -1 : 1;
 }
 
-static int heap_rise(Frame *f, const Site *s, SeqHeap *h) {
+static int heap_rise(SeqHeap *h) {
   size_t last = h->items.u.len - 1;
   /* The known depth of a prefix does not survive a move (update_array_depth). */
   if (h->counted) buffer(h->items.owner)->text_len = buffer(h->items.owner)->ascii_prefix = 0;
   if (h->ranks) h->moving = h->ranks->at[last];
   memcpy(&h->hole, heap_at(h, last), h->width);
-  int ok = heap_place(h, last);
-  if (ok > 0) f->slots[s->dst] = take(&f->slots[s->ids[0]]);
-  return ok;
+  return heap_place(h, last);
 }
 
 /* The last item fills the place of the first. It mostly belongs near a leaf:
    go down along the first child to leave, which takes one comparison for
-   each level, and place it from there. */
-static int heap_sink(Frame *f, const Site *s, SeqHeap *h) {
+   each level, and place it from there. The first item moves to `top`, with
+   its references, or else dies. */
+static int heap_sink(Frame *f, SeqHeap *h, Slot *top) {
   Header *own = h->items.owner;
   size_t n = h->items.u.len - 1, i = 0;
   int ok = 1;
   U popped = h->counted ? child_depth(own, 0) + 1 : 0;
+  if (top) {
+    Slot first = array_item(h->items, 0);
+    if (!compact(storage(own))) *top = h->counted ? take(&own->fields[0]) : first;
+    else if (!detach_row(f, top, first, 1)) return -1;
+  }
   if (compact(storage(own))) drop_row(f, own, 0);
   else if (h->counted) release(f, &own->fields[0]);
   if (h->ranks) h->moving = h->ranks->at[n];
@@ -504,10 +508,13 @@ static int heap_sink(Frame *f, const Site *s, SeqHeap *h) {
       }
     }
   }
-  if (ok > 0) {
-    (void)take(&f->slots[s->ids[0]]);
-    f->slots[s->dst] = (Slot){.kind = ARRAY, .owner = own, .ptr = own->fields, .u.len = n};
-  }
+  h->items = (Slot){.kind = ARRAY, .owner = own, .ptr = own->fields, .u.len = n};
+  return ok;
+}
+
+/* The items leave the Slot of the argument for that of the result. */
+static int heap_result(Frame *f, const Site *s, int ok) {
+  if (ok > 0) f->slots[s->dst] = take(&f->slots[s->ids[0]]);
   return ok;
 }
 
@@ -582,32 +589,141 @@ static int heap_renumber(Counts *counts, HeapRanks *ranks, size_t n) {
   return 1;
 }
 
-static int heap_rise_keyed(Frame *f, const Site *s, int64_t direction) {
-  Slot *items = &f->slots[s->ids[0]], x = f->slots[s->ids[1]];
+/* Both keep `items` current, so that it can be the field of a heap. A moved
+   `x` gives up its reference, and its Slot is then empty. So does a staged
+   record that the heap has to keep in a Slot. */
+static int heap_push_keyed(Frame *f, Slot *items, Slot *x, int moved, int64_t direction) {
   size_t n = items->u.len;
-  if (!heap_edit_keyed(f, items, &x)) return -1;
+  if (!heap_edit_keyed(f, items, x)) return -1;
   Header *own = items->owner;
   HeapRanks *ranks = (HeapRanks *)buffer(own)->index;
   if (ranks->next == UINT64_MAX && !heap_renumber(f->counts, ranks, n)) return -1;
+  /* The last step that can fail before the heap has the item. */
+  if (storage(own) != ROWS && staged_record(*x)) {
+    if (!own_staged(f, x)) return -1;
+    moved = 1;
+  }
   size_t column = (size_t)(direction < 0 ? -direction : direction) - 3;
-  Slot key = column ? project(x, column - 1) : x;
+  Slot key = column ? project(*x, column - 1) : *x;
   ranks->at[n] = (HeapRank){seq_key(key.word, is_real(key)), ranks->next++};
-  if (storage(own) == ROWS) write_element(f, own, n, x);
-  else {
-    own->fields[n] = retain(f, x);
-    if (depth(x) + 1 > own->depth) own->depth = depth(x) + 1;
+  if (storage(own) == ROWS) {
+    write_element(f, own, n, *x);
+    if (moved) release(f, x);
+  } else {
+    if (depth(*x) + 1 > own->depth) own->depth = depth(*x) + 1;
+    own->fields[n] = moved && !x->borrowed ? take(x) : retain(f, *x);
   }
   items->u.len = own->len = n + 1;
   SeqHeap h;
-  if (!heap_open(&h, f, *items, direction)) return -1;
-  return heap_rise(f, s, &h);
+  return heap_open(&h, f, *items, direction) ? heap_rise(&h) : -1;
+}
+
+static int heap_pop_keyed(Frame *f, Slot *items, Slot *top, int64_t direction) {
+  SeqHeap h;
+  if (!heap_edit_keyed(f, items, NULL) || !heap_open(&h, f, *items, direction)) return -1;
+  int ok = heap_sink(f, &h, top);
+  *items = h.items;
+  return ok;
+}
+
+static int heap_rise_keyed(Frame *f, const Site *s, int64_t direction) {
+  Slot *r = f->slots;
+  return heap_result(f, s, heap_push_keyed(f, &r[s->ids[0]], &r[s->ids[1]], 0, direction));
 }
 
 static int heap_sink_keyed(Frame *f, const Site *s, int64_t direction) {
-  Slot *items = &f->slots[s->ids[0]];
-  SeqHeap h;
-  if (!heap_edit_keyed(f, items, NULL) || !heap_open(&h, f, *items, direction)) return -1;
-  return heap_sink(f, s, &h);
+  return heap_result(f, s, heap_pop_keyed(f, &f->slots[s->ids[0]], NULL, direction));
+}
+
+/* `push` and `pop` of a whole WgKeyHeap (#1246), called in place of the prelude
+   functions. A keyed heap that nothing else refers to keeps its record, and
+   the caller takes the item and the heap without a tuple or an option.
+   ids = [heap, result, item], where HEAP_NONE is an item or a result that
+   nobody reads. The fields of a flat record pass through `lanes`, and then
+   `imm` is the distance of its descriptor from the Site. So does a scalar,
+   with its kind in `dst`. An item in its Slot moves into the heap if `dst`
+   is not 0. For a pop, `dst` tells that an empty heap stays with its owner.
+   HEAP_MISS leaves the heap alone and asks for the portable body. A record in
+   `lanes` then has a box in its Slot. */
+enum { HEAP_PUSH, HEAP_POP, HEAP_BOX };
+#define HEAP_NONE UINT32_MAX
+#define HEAP_MISS SIMD_FALLBACK
+#define HEAP_EMPTY (SIMD_FALLBACK + 1)
+
+static Slot *heap_in_place(Frame *f, Slot *heap) {
+  if (heap->kind != RECORD || heap->u.len != 5 || !fixed_slots(heap) || !sole(heap) ||
+      f->chunk->tape) return NULL;
+  Slot *fields = heap->owner->fields;
+  return keyed_heap(fields[3].word) && fields[4].kind == ARRAY && !fields[4].borrowed ? fields : NULL;
+}
+
+/* The record is as deep as if it had just been built. */
+static Slot heap_moved(Slot *heap) {
+  Header *h = heap->owner;
+  /* As for "@WgKeyHeap" in shiki_rt_value: an array counts its own level. */
+  U flat = depth(h->fields[4]), d = depth(h->fields[0]) + 1;
+  h->depth = flat > d ? flat : d;
+  return take(heap);
+}
+
+static Slot heap_boxed(Header *h, const Desc *d, const int64_t *lanes) {
+  memcpy(h->fields, lanes, d->stride);
+  h->len = d->arity;
+  h->depth = 1;
+  return (Slot){.kind = *display_name(h) ? RECORD : VARIANT, .owner = h, .ptr = h->fields,
+                .u.len = h->len};
+}
+
+RT_HOT U shiki_rt_heap(Context *ctx, Frame *f, const Site *s, int64_t *lanes, U op) {
+  Slot *heap = &f->slots[s->ids[0]];
+  Slot *item = s->ids[2] == HEAP_NONE ? NULL : &f->slots[s->ids[2]];
+  const Desc *d = s->imm ? (const Desc *)((const char *)s + s->imm) : NULL;
+  Slot *fields = op == HEAP_BOX ? NULL : heap_in_place(f, heap);
+  if (f->counts) ++f->counts->opcode_count;
+  if (op == HEAP_POP) {
+    if (!fields) return HEAP_MISS;
+    Slot *items = &fields[4];
+    if (!items->u.len) {
+      if (!s->dst) release(f, heap);
+      return HEAP_EMPTY;
+    }
+    if (lanes) {
+      Slot top = array_item(*items, 0);
+      if (!d) lanes[0] = top.word;
+      else for (size_t i = 0; i < d->arity; ++i) lanes[i] = project(top, i).word;
+    }
+    Slot top = {0};
+    if (heap_pop_keyed(f, items, item && !lanes ? &top : NULL, fields[3].word) < 0) {
+      release(f, &top);
+      return report(ctx, s, 7, "allocation failed");
+    }
+    Slot rest = heap_moved(heap);
+    if (s->ids[1] == HEAP_NONE) release(f, &rest);
+    else f->slots[s->ids[1]] = rest;
+    if (item && !lanes) *item = top;
+    return 0;
+  }
+  Slot x;
+  union { FixedObject o; char bytes[sizeof(FixedObject) + SHIKI_LAYOUT_MAX_ROW]; } shell;
+  if (!lanes) x = *item;
+  else if (d) x = heap_boxed(allocate_shape(f, d, &shell.o.h), d, lanes);
+  else x = (Slot){.kind = s->dst, .word = lanes[0]};
+  /* The portable body words the error for an item that nests too deeply. */
+  if (!fields || depth(x) + 2 >= SHIKI_VALUE_DEPTH) {
+    if (lanes && d) {
+      Header *h = allocate_shape(f, d, NULL);
+      if (!h) return report(ctx, s, 7, "allocation failed");
+      *item = heap_boxed(h, d, lanes);
+    }
+    return HEAP_MISS;
+  }
+  Slot *from = lanes ? &x : item;
+  if (heap_push_keyed(f, &fields[4], from, !lanes && s->dst, fields[3].word) < 0)
+    return report(ctx, s, 7, "allocation failed");
+  Slot rest = heap_moved(heap);
+  if (s->ids[1] == HEAP_NONE) release(f, &rest);
+  else f->slots[s->ids[1]] = rest;
+  return 0;
 }
 
 static int heap_sorted_keyed(Frame *f, const Site *s, Slot xs, int64_t direction) {
@@ -2104,8 +2220,11 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
     else if (keyed_heap(direction) && op == SEQ_HEAP_SORTED) ok = heap_sorted_keyed(f, s, a, direction);
     else if (keyed_heap(direction) && op == SEQ_HEAP_SINK && a.u.len) ok = heap_sink_keyed(f, s, direction);
     else if (op == SEQ_HEAP_SORTED) ok = direction && a.owner ? heap_sorted(f, s, a, direction) : 0;
-    else if (a.u.len && heap_open(&h, f, a, direction))
-      ok = op == SEQ_HEAP_RISE ? heap_rise(f, s, &h) : heap_sink(f, s, &h);
+    else if (a.u.len && heap_open(&h, f, a, direction)) {
+      ok = op == SEQ_HEAP_RISE ? heap_rise(&h) : heap_sink(f, &h, NULL);
+      f->slots[s->ids[0]] = h.items;
+      ok = heap_result(f, s, ok);
+    }
 #endif
   } else if (op == SEQ_KEYS || op == SEQ_VALUES) {
     ok = seq_tree(f, s, a, op == SEQ_VALUES);

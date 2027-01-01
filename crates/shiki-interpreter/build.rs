@@ -60,6 +60,7 @@ static U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuff
             "seq",
             "set_int",
             "simd",
+            "heap",
         ] {
             build.define(
                 &format!("shiki_rt_{suffix}"),

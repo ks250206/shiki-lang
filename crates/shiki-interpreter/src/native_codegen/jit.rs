@@ -397,6 +397,8 @@ fn compile_verified_internal(
         fn shiki_rt_set_int();
         #[link_name = "shiki_jit_rt_simd"]
         fn shiki_rt_simd();
+        #[link_name = "shiki_jit_rt_heap"]
+        fn shiki_rt_heap();
     }
     // SAFETY: the linked C99 runtime exports this argument-free uint32_t query.
     let found = unsafe { shiki_rt_version() };
@@ -423,6 +425,7 @@ fn compile_verified_internal(
         ("shiki_rt_seq", shiki_rt_seq as *const u8),
         ("shiki_rt_set_int", shiki_rt_set_int as *const u8),
         ("shiki_rt_simd", shiki_rt_simd as *const u8),
+        ("shiki_rt_heap", shiki_rt_heap as *const u8),
     ] {
         builder.symbol(name, ptr);
     }

@@ -509,12 +509,15 @@ pub(in crate::native_codegen) type Selection = (
 );
 
 /// Choose the records that leave their boxes, for the [`conventions`] of `p`.
+/// `value_ops` lets framed functions edit keyed heaps in place.
 pub(in crate::native_codegen) fn direct_calls(
     p: &Program<Function>,
     mut out: Vec<Result<DirectCall, Exclusion>>,
     max_results: usize,
     plans: &[abi::Frame],
     composite: bool,
+    heap_calls: bool,
+    value_ops: bool,
 ) -> Selection {
     let funcs = &p.functions;
     let callers = callers(p);
@@ -532,8 +535,9 @@ pub(in crate::native_codegen) fn direct_calls(
         refusal::withdraw(refusal::Pass::Fields);
         propagate(funcs, &callers, &mut out);
         let mut selected = out.clone();
-        let shapes = if selected.iter().flatten().any(|c| c.heap.is_some()) {
-            fields::select(p, plans, &mut selected, |n| {
+        // Joins and heap items of framed functions need no direct call.
+        let shapes = if heap_calls && composite {
+            fields::select(p, plans, &mut selected, value_ops, |n| {
                 narrow.contains(&n) || callees.contains(&n)
             })
         } else {
@@ -1006,11 +1010,13 @@ mod tests {
         max_results: usize,
         plans: &[abi::Frame],
         composite: bool,
+        value_ops: bool,
         loops: bool,
         is_adapter: impl Fn(usize) -> bool,
     ) -> (Vec<Result<DirectCall, Exclusion>>, Vec<fields::Shapes>) {
         let out = conventions(p, heap_calls, plans, composite, loops, is_adapter);
-        let (calls, shapes, _) = super::direct_calls(p, out, max_results, plans, composite);
+        let (calls, shapes, _) =
+            super::direct_calls(p, out, max_results, plans, composite, heap_calls, value_ops);
         (calls, shapes)
     }
 
@@ -1030,7 +1036,7 @@ fn main() effects { Console } { println(flip(Dir.Up)) }
 "#,
         );
         let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
-        let (calls, _) = direct_calls(&p, true, 1, &plan.functions, true, true, |_| false);
+        let (calls, _) = direct_calls(&p, true, 1, &plan.functions, true, true, true, |_| false);
         let flip = p
             .functions
             .iter()
@@ -1069,6 +1075,7 @@ fn main() effects { Console } {
                 true,
                 direct_result_limit(target),
                 &plan.functions,
+                true,
                 true,
                 true,
                 |_| false,
@@ -1123,7 +1130,10 @@ fn main() effects { Console } {
             "aarch64-unknown-linux-gnu",
         ] {
             let limit = direct_result_limit(target);
-            let (calls, _) = direct_calls(&p, true, limit, &plan.functions, true, true, |_| false);
+            let (calls, _) =
+                direct_calls(&p, true, limit, &plan.functions, true, true, true, |_| {
+                    false
+                });
             let get = |name: &str| {
                 let id = p
                     .functions
@@ -1182,7 +1192,7 @@ fn main() effects { Console } {
         let verified = ir::verify(&p).unwrap();
         let mut plan = abi::lower(&verified).unwrap();
         abi::plan_moves(&verified, &mut plan);
-        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, true, |_| false);
         for (f, call) in p.functions.iter().zip(calls) {
             match f.signature.item.name.as_str() {
                 "sample" => {
@@ -1261,7 +1271,9 @@ fn other(x: F64, k: Int) -> W {{ W {{ {values} }} }}",
             ] {
                 let limit = direct_result_limit(target);
                 let (calls, _) =
-                    direct_calls(&p, true, limit, &plan.functions, true, true, |_| false);
+                    direct_calls(&p, true, limit, &plan.functions, true, true, true, |_| {
+                        false
+                    });
                 // `make`, `one`, `all`, `deep` in source order.
                 let [make, one, all, deep] = &calls[..4] else {
                     unreachable!()
@@ -1306,10 +1318,10 @@ fn main() {}
 "#,
         );
         let plan = abi::lower(&ir::verify(&p).unwrap()).unwrap();
-        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, true, |_| false);
         assert!(calls[0].as_ref().unwrap().heap.is_none());
         assert!(calls[1].as_ref().unwrap().heap.is_some());
-        let (adapters, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |n| n < 2);
+        let (adapters, _) = direct_calls(&p, true, 4, &plan.functions, true, true, true, |n| n < 2);
         for call in &adapters[..2] {
             assert!(matches!(call, Err(Exclusion::Root("ad-adapter", None))));
         }
@@ -1329,7 +1341,8 @@ fn main() {}
             for (f, name) in p.functions.iter_mut().zip(["char_offset", "array_join"]) {
                 f.signature.item.name = format!("{module}::{name}");
             }
-            let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, |_| false);
+            let (calls, _) =
+                direct_calls(&p, true, 4, &plan.functions, true, true, true, |_| false);
             let builtin = module != "user";
             assert_eq!(
                 prelude_kernel(&p, &p.functions[0], Repr::Number(Scalar::I64)),

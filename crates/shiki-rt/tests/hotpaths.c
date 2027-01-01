@@ -1,4 +1,12 @@
 #include "../c/shiki_rt.h"
+#include <stdlib.h>
+// How many more allocations succeed, or a negative number for all of them.
+static long allocations = -1;
+static int allocation_fails(void) { return allocations >= 0 && !allocations--; }
+static void *test_malloc(size_t n) { return allocation_fails() ? NULL : malloc(n); }
+static void *test_realloc(void *p, size_t n) { return allocation_fails() ? NULL : realloc(p, n); }
+#define malloc test_malloc
+#define realloc test_realloc
 #include "../c/memory.c"
 #include "../c/utf8.c"
 #include "../c/math.c"
@@ -149,6 +157,189 @@ static void keyed_heaps(Frame *f, int64_t direction) {
     release(f, &kept);
     release(f, &sorted);
   }
+  free(s);
+}
+
+static Slot empty_heap(Frame *f, int64_t direction) {
+  Header *h = allocate_fixed(f, 5);
+  assert(h);
+  h->len = 5;
+  h->depth = 1;
+  for (size_t i = 0; i < 3; ++i) h->fields[i] = number(0);
+  h->fields[3] = number(direction);
+  h->fields[4] = (Slot){.kind = ARRAY};
+  return (Slot){.kind = RECORD, .owner = h, .ptr = h->fields, .u.len = 5};
+}
+
+// An edit in place leaves the heap as deep as a record built from its fields.
+static void built_depth(Context *ctx, Slot heap) {
+  Counts counts = {0};
+  Site params = {.imm = 6};
+  Frame *f = shiki_rt_frame(ctx, NULL, NULL, &counts, &params);
+  Site *s = calloc(1, sizeof(Site) + 5 * sizeof(U) + 16);
+  assert(f && s);
+  s->dst = s->n = 5;
+  for (U i = 0; i < 5; ++i) {
+    s->ids[i] = i;
+    f->slots[i] = retain(f, heap.owner->fields[i]);
+  }
+  memcpy(s->ids + 5, "@WgKeyHeap", 11);
+  assert(!shiki_rt_value(ctx, f, s, RECORD));
+  assert(depth(heap) == depth(f->slots[5]));
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  free(s);
+}
+
+// #1246. A flat record from registers is staged on the stack of shiki_rt_heap.
+// An array of Slots has to get a block of its own instead. `first` is the item
+// that makes it such an array: a record without a descriptor for an empty heap,
+// or one that does not match the rows. Each allocation of a push fails once.
+static void staged_items(Context *ctx, int64_t direction, int first) {
+  Counts counts = {0};
+  Site params = {.imm = 4};
+  Frame *f = shiki_rt_frame(ctx, NULL, NULL, &counts, &params);
+  struct { Desc d; char name[8]; } *shape;
+  size_t at = sizeof(Site) + 4 * sizeof(U);
+  Site *s = calloc(1, at + sizeof *shape);
+  assert(f && s);
+  shape = (void *)((char *)s + at);
+  shape->d = (Desc){.stride = 16, .storage = TYPED, .arity = 2, .static_depth = 1,
+                    .alignment = 8, .kinds = {INTEGER, INTEGER}};
+  memcpy(shape->name, "Boxed", 6);
+  Slot *r = f->slots;
+  r[0] = empty_heap(f, direction);
+  Header *heap = r[0].owner;
+  built_depth(ctx, r[0]);
+  const int64_t keys[] = {5, 3, 9, 3, 1, 9};
+  size_t failures = 0;
+  for (size_t i = 0; i < 6; ++i) {
+    s->n = 3;
+    s->ids[0] = 0;
+    s->ids[1] = 1;
+    s->ids[2] = 2;
+    int64_t lanes[] = {keys[i], (int64_t)i};
+    int slot = i == (size_t)first;
+    if (slot) {
+      Header *row = allocate_fixed(f, 2);
+      assert(row);
+      row->len = 2;
+      row->depth = 1;
+      row->desc->name = "Boxed";
+      for (size_t k = 0; k < 2; ++k) row->fields[k] = number(lanes[k]);
+      r[2] = (Slot){.kind = RECORD, .owner = row, .ptr = row->fields, .u.len = 2};
+    }
+    s->imm = slot ? 0 : (int64_t)at;
+    s->dst = slot;
+    for (long n = 0;; ++n) {
+      size_t len = heap->fields[4].u.len;
+      assert(len == i && r[0].owner == heap);
+      expected_trap = 7;
+      allocations = n;
+      U code = shiki_rt_heap(ctx, f, s, slot ? NULL : lanes, HEAP_PUSH);
+      allocations = -1;
+      if (!code) { expected_trap = 0; break; }
+      assert(code != HEAP_MISS && !expected_trap && !r[1].owner);
+      assert(!len || ((HeapRanks *)buffer(heap->fields[4].owner)->index)->next == len);
+      assert(slot == !!r[2].owner);
+      ++failures;
+    }
+    assert(r[1].owner == heap && !r[0].owner && !r[2].owner);
+    r[0] = take(&r[1]);
+    built_depth(ctx, r[0]);
+    Header *items = heap->fields[4].owner;
+    assert(storage(items) == (i < (size_t)first ? ROWS : SLOT_STORAGE));
+    for (size_t j = 0; storage(items) != ROWS && j <= i; ++j)
+      assert(!staged_record(items->fields[j]));
+  }
+  assert(failures > 6);
+  const size_t order[2][6] = {{4, 1, 3, 0, 2, 5}, {2, 5, 0, 1, 3, 4}};
+  s->imm = (int64_t)at;
+  s->dst = 0;
+  for (size_t i = 0; i < 6; ++i) {
+    size_t from = order[direction < 0][i];
+    // Alternately into registers and into the Slot of the item.
+    int64_t lanes[2] = {0};
+    assert(!shiki_rt_heap(ctx, f, s, i & 1 ? NULL : lanes, HEAP_POP));
+    for (size_t k = 0; i & 1 && k < 2; ++k) lanes[k] = project(r[2], k).word;
+    assert(lanes[0] == keys[from] && lanes[1] == (int64_t)from);
+    release(f, &r[2]);
+    r[0] = take(&r[1]);
+    built_depth(ctx, r[0]);
+  }
+  assert(shiki_rt_heap(ctx, f, s, NULL, HEAP_POP) == HEAP_EMPTY && !r[0].owner);
+  shiki_rt_finish(f, NULL, NULL, NULL, UINT32_MAX, 0);
+  free(s);
+  assert(counts.alloc_count == counts.free_count);
+  assert(counts.alloc_count + counts.retain_count == counts.release_count);
+}
+
+// #1246. A whole heap in place: its record and its items keep their storage,
+// an item moves with its reference, and a shared heap stays as it is.
+static void heap_edits(Context *ctx, Frame *f, int64_t direction) {
+  Slot *r = f->slots;
+  Site *s = calloc(1, sizeof(Site) + 3 * sizeof(U));
+  assert(s);
+  s->n = 3;
+  s->ids[0] = 0;
+  s->ids[1] = 1;
+  s->ids[2] = 2;
+  r[0] = empty_heap(f, direction);
+  Header *heap = r[0].owner;
+  Slot key = text(f, "ref");
+  for (int64_t i = 0; i < 40; ++i) {
+    Header *row = allocate_fixed(f, 2);
+    assert(row);
+    row->len = 2;
+    row->depth = 1;
+    row->fields[0] = number(i * 7 % 10);
+    row->fields[1] = retain(f, key);
+    r[2] = (Slot){.kind = RECORD, .owner = row, .ptr = row->fields, .u.len = 2};
+    s->dst = (U)(i & 1); // keep the item, or move it
+    assert(!shiki_rt_heap(ctx, f, s, NULL, HEAP_PUSH));
+    assert(!r[0].owner && r[1].owner == heap && !r[2].owner == (i & 1));
+    release(f, &r[2]);
+    r[0] = take(&r[1]);
+    assert(depth(r[0]) == 2 && heap->fields[4].u.len == (size_t)i + 1);
+    built_depth(ctx, r[0]);
+  }
+  Slot snapshot = retain(f, r[0]);
+  s->dst = 0;
+  assert(shiki_rt_heap(ctx, f, s, NULL, HEAP_POP) == HEAP_MISS);
+  assert(r[0].owner == heap && !r[1].owner && !r[2].owner && heap->fields[4].u.len == 40);
+  release(f, &snapshot);
+  int64_t last = direction > 0 ? INT64_MIN : INT64_MAX;
+  for (size_t n = 40; n--;) {
+    s->ids[2] = n % 3 ? 2 : HEAP_NONE;
+    assert(!shiki_rt_heap(ctx, f, s, NULL, HEAP_POP));
+    assert(!r[0].owner && r[1].owner == heap && heap->fields[4].u.len == n);
+    if (n % 3) {
+      int64_t top = project(r[2], 0).word;
+      assert(direction > 0 ? top >= last : top <= last);
+      assert(project(r[2], 1).owner == key.owner);
+      last = top;
+      release(f, &r[2]);
+    }
+    r[0] = take(&r[1]);
+  }
+  assert(sole(&key) && depth(r[0]) == 1);
+  built_depth(ctx, r[0]);
+  s->ids[2] = 2;
+  s->dst = 1; // the empty branch still has the heap
+  assert(shiki_rt_heap(ctx, f, s, NULL, HEAP_POP) == HEAP_EMPTY && r[0].owner == heap);
+  s->dst = INTEGER;
+  for (int64_t i = 0; i < 3; ++i) {
+    // The heap orders scalars by themselves.
+    heap->fields[3] = number(direction > 0 ? 3 : -3);
+    int64_t lane = i;
+    assert(!shiki_rt_heap(ctx, f, s, &lane, HEAP_PUSH));
+    r[0] = take(&r[1]);
+  }
+  int64_t lane = -1;
+  assert(!shiki_rt_heap(ctx, f, s, &lane, HEAP_POP) && lane == (direction > 0 ? 0 : 2));
+  r[0] = take(&r[1]);
+  s->ids[1] = HEAP_NONE; // nobody reads the rest
+  assert(!shiki_rt_heap(ctx, f, s, &lane, HEAP_POP) && lane == 1 && !r[0].owner);
+  release(f, &key);
   free(s);
 }
 
@@ -2072,6 +2263,12 @@ int main(void) {
   assert(seq_key(INT64_C(0x7ff8000000000001), 1) == seq_key(-1, 1));
   keyed_heaps(root, 4);
   keyed_heaps(root, -4);
+  heap_edits(&ctx, root, 4);
+  heap_edits(&ctx, root, -4);
+  for (int first = 0; first < 4; ++first) {
+    staged_items(&ctx, 4, first);
+    staged_items(&ctx, -4, first);
+  }
   byte_concat(&ctx, root);
   deques(&ctx);
   ad_tapes(&ctx, root);

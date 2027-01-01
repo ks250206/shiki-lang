@@ -735,6 +735,12 @@ pub const SYMBOLS: &[Symbol] = &[
         args: &[Ptr, Ptr, Ptr, U32],
         result: Some(U32),
     },
+    // `push` and `pop` of a keyed heap in place (#1246).
+    Symbol {
+        name: "shiki_rt_heap",
+        args: &[Ptr, Ptr, Ptr, Ptr, U32],
+        result: Some(U32),
+    },
 ];
 
 /// Host mirror only. Cross-target code uses PointerWidth::header.
