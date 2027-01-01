@@ -24,7 +24,10 @@ static READ_ONLY: AtomicBool = AtomicBool::new(false);
 include!("takes_value.rs");
 
 pub fn disabled() -> bool {
-    DISABLED.load(Ordering::Relaxed) || env::var("SHIKI_NO_CACHE").as_deref() == Ok("1")
+    DISABLED.load(Ordering::Relaxed)
+        || env::var("SHIKI_NO_CACHE").as_deref() == Ok("1")
+        // A cached artifact skips the passes that the report describes.
+        || shiki_interpreter::ir::opt::refusal::is_requested()
 }
 
 /// The language server looks at projects without changing anything on disk, so

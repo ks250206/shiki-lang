@@ -33,7 +33,13 @@
 //! registers for the whole copy, as in [`version`]. Such a record has no owner
 //! and no Slot there, so it must not leave the loop (see [`virtual_rows`]).
 use super::*;
-use crate::ir::{opt::bounds, seq};
+use crate::ir::{
+    opt::{
+        bounds,
+        refusal::{self, Pass, Reason},
+    },
+    seq,
+};
 use version::{Lane, Row};
 
 // Every accepted block is emitted twice. The weighted budget and the number
@@ -95,6 +101,7 @@ pub(super) fn analyze(
         .iter()
         .any(|b| b.instructions.iter().any(indexed))
     {
+        version::refuse_all(x.f, Pass::GeneralLoop, "no-array-access", &taken);
         return found;
     }
     // Core may keep blocks that no path reaches, with edges into a loop. They
@@ -108,24 +115,52 @@ pub(super) fn analyze(
     for &(from, to) in x.polled {
         latches.entry(to).or_default().push(from);
     }
-    let mut loops: Vec<_> = latches
-        .into_iter()
-        .filter_map(|(header, from)| Some((header, natural_loop(&preds, header, from)?)))
-        .collect();
+    let refuse = |header, reason| version::refuse(x.f, Pass::GeneralLoop, header, reason);
+    let mut loops = Vec::new();
+    for (header, from) in latches {
+        match natural_loop(&preds, header, from) {
+            Ok(body) => loops.push((header, body)),
+            Err(reason) => refuse(header, reason),
+        }
+    }
     // Prefer the outermost loop: its guard runs least often. Two natural
     // loops are nested or disjoint, so an accepted one covers all inside.
     loops.sort_by_key(|(header, body)| (std::cmp::Reverse(body.len()), *header));
     let mut covered = BTreeSet::new();
     for (header, body) in loops {
+        // A copy of an outer loop also covers the inner one.
+        if taken(header) || covered.contains(&header) {
+            continue;
+        }
+        if body.iter().any(|&b| taken(b) || covered.contains(&b)) {
+            refuse(header, "inner-loop-copied");
+            continue;
+        }
         if counted + found.len() == version::MAX_COPIES {
-            break;
+            if !refusal::enabled() {
+                break;
+            }
+            refuse(header, "copy-limit");
+            continue;
         }
         let ops = version::cost(x.f, body.iter().copied(), 0, 0, 0);
-        if ops > budget.min(MAX_OPS) || body.iter().any(|&b| taken(b) || covered.contains(&b)) {
+        if ops > budget.min(MAX_OPS) {
+            refuse(
+                header,
+                if ops > MAX_OPS {
+                    "too-many-operations"
+                } else {
+                    "copy-budget"
+                },
+            );
             continue;
         }
-        let Some(arrays) = candidate(x, header, &body) else {
-            continue;
+        let arrays = match candidate(x, header, &body) {
+            Ok(arrays) => arrays,
+            Err(reason) => {
+                refuse(header, reason);
+                continue;
+            }
         };
         // The entry compares the owner of each written array with the others.
         let (all, written) = (arrays.lanes.len(), arrays.writes.len());
@@ -134,8 +169,10 @@ pub(super) fn analyze(
         let fields = arrays.rows.values().map(|r| r.count).sum();
         let cost = version::cost(x.f, body.iter().copied(), fields, distinct, all);
         if cost > budget {
+            refuse(header, "copy-budget");
             continue;
         }
+        refusal::accept(Pass::GeneralLoop);
         // A read-only copy repeats all checks of the original.
         let guarded = if arrays.writes.is_empty() {
             BTreeSet::new()
@@ -169,18 +206,22 @@ fn natural_loop(
     preds: &[Vec<usize>],
     header: usize,
     mut work: Vec<usize>,
-) -> Option<BTreeSet<usize>> {
+) -> Result<BTreeSet<usize>, Reason> {
     let mut body = BTreeSet::from([header]);
     while let Some(b) = work.pop() {
         if body.insert(b) {
             if body.len() > MAX_BLOCKS {
-                return None;
+                return Err("too-many-blocks");
             }
             work.extend(&preds[b]);
         }
     }
     let inside = |b: &usize| *b == header || preds[*b].iter().all(|p| body.contains(p));
-    (!body.contains(&0) && body.iter().all(inside)).then_some(body)
+    if !body.contains(&0) && body.iter().all(inside) {
+        Ok(body)
+    } else {
+        Err("irregular-control-flow")
+    }
 }
 
 /// The name of each root at one point of the loop.
@@ -239,7 +280,7 @@ fn virtual_rows(x: &Context<'_>, body: &BTreeSet<usize>) -> Option<BTreeMap<Valu
     Some(rows)
 }
 
-fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<Arrays> {
+fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<Arrays, Reason> {
     let (f, plan) = (x.f, x.plan);
     let array = |v: ValueId| matches!(plan.values[&v], Repr::Array | Repr::Slice);
     let mut names = Names::new();
@@ -247,7 +288,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
     for d in &f.blocks[header].params {
         if !x.regs.contains_key(&d.id) {
             if !array(d.id) || !plan.rc_elision {
-                return None;
+                return Err("boxed-loop-state");
             }
             start.insert(d.id, d.id);
             names.insert(d.id, d.id);
@@ -261,7 +302,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
             b.params.iter().chain(results).map(|d| d.id)
         })
         .collect();
-    let rows = virtual_rows(x, body)?;
+    let rows = virtual_rows(x, body).ok_or("row-escapes")?;
     let mut lanes = BTreeMap::new();
     let mut writes = BTreeSet::new();
     let mut displaced = BTreeMap::new();
@@ -272,19 +313,25 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
     for &bi in x.order.iter().filter(|b| body.contains(b)) {
         let block = &f.blocks[bi];
         let bp = &plan.blocks[bi];
-        let mut state = states.get(&bi)?.clone();
+        let mut state = states.get(&bi).ok_or("irregular-control-flow")?.clone();
         // A record in registers has no storage to reuse, so tokens for it
         // stay empty in the copy. An exit may abandon one but not take it.
         let token = |t: &abi::Token| rows.contains_key(&t.slot);
-        if block.unwind.is_some()
-            || f.inline_path(bi) != path
-            || !bp.tokens.iter().all(token)
-            || block
-                .params
-                .iter()
-                .any(|d| !x.regs.contains_key(&d.id) && !state.values().any(|&v| v == d.id))
+        if block.unwind.is_some() {
+            return Err("handler");
+        }
+        if f.inline_path(bi) != path {
+            return Err("inlined-path");
+        }
+        if !bp.tokens.iter().all(token) {
+            return Err("reuse-token");
+        }
+        if block
+            .params
+            .iter()
+            .any(|d| !x.regs.contains_key(&d.id) && !state.values().any(|&v| v == d.id))
         {
-            return None;
+            return Err("boxed-loop-state");
         }
         for (at, (i, step)) in block.instructions.iter().zip(&bp.steps).enumerate() {
             // Nothing may be released, detached or built in place here. Only
@@ -302,7 +349,11 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                 || step.last_borrows.iter().any(held)
                 || early.is_some_and(|e| (e.record && projected) || !e.arrays.is_empty())
             {
-                return None;
+                // Most often the operands of a call that stayed.
+                return Err(match i.op {
+                    Op::Call { .. } => "non-leaf-call",
+                    _ => "ownership-change",
+                });
             }
             if let Op::Update {
                 source,
@@ -312,20 +363,26 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
             {
                 // The one current name of a root moves on to the result. An
                 // array from outside the loop cannot be consumed in it.
-                let (&root, _) = state.iter().find(|&(_, &name)| name == source)?;
+                let (&root, _) = state
+                    .iter()
+                    .find(|&(_, &name)| name == source)
+                    .ok_or("array-from-outside")?;
                 let IrTy::Array(item) = &i.result.ty else {
-                    return None;
+                    return Err("element-type");
                 };
-                let lane = version::lane(x.p, item)?;
+                let lane = version::lane(x.p, item).ok_or("element-type")?;
                 let stored = match lane {
                     Lane::Row(_) => rows.contains_key(&value),
                     _ => x.regs.contains_key(&value),
                 };
-                if step.args.first() != Some(&Action::Move(source))
-                    || !x.regs.contains_key(&index)
-                    || !stored
-                {
-                    return None;
+                if step.args.first() != Some(&Action::Move(source)) {
+                    return Err("shared-update");
+                }
+                if !x.regs.contains_key(&index) || !stored {
+                    return Err(match lane {
+                        Lane::Row(row) if row.refs != 0 => "mixed-row-write",
+                        _ => "boxed-store",
+                    });
                 }
                 lanes.insert(root, lane);
                 writes.insert(root);
@@ -339,7 +396,10 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                 continue;
             }
             if !rows.contains_key(&i.result.id) && !scalar::inlined(i, plan, x.regs) {
-                return None;
+                return Err(match i.op {
+                    Op::Index(..) => version::boxed_read(x.p, &i.result.ty),
+                    _ => version::operation_reason(&i.op),
+                });
             }
             let root = |v: ValueId| {
                 let named = state.iter().find(|&(_, &name)| name == v);
@@ -349,29 +409,31 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
             };
             match i.op {
                 Op::Index(a, k) => {
-                    let lane = version::lane(x.p, &i.result.ty)?;
+                    let lane = version::lane(x.p, &i.result.ty)
+                        .ok_or_else(|| version::boxed_read(x.p, &i.result.ty))?;
                     // A record with array fields has no registers.
                     if matches!(lane, Lane::Row(_)) != rows.contains_key(&i.result.id)
                         || !x.regs.contains_key(&k)
                     {
-                        return None;
+                        return Err("mixed-row-read");
                     }
-                    let root = root(a)?;
+                    let root = root(a).ok_or("loop-local-array")?;
                     names.insert(a, root);
                     lanes.insert(root, lane);
                 }
                 Op::Length(a) => {
-                    names.insert(a, root(a)?);
+                    names.insert(a, root(a).ok_or("loop-local-array")?);
                 }
                 Op::Field(r, _) if rows.contains_key(&r) => {}
                 _ if seq::operands(&i.op).iter().all(|v| x.regs.contains_key(v)) => {}
-                _ => return None,
+                _ => return Err(version::operation_reason(&i.op)),
             }
         }
-        let edges = match &block.terminator.as_ref()?.kind {
+        let edges = match &block.terminator.as_ref().unwrap().kind {
             Exit::Jump(e) => vec![e],
             Exit::Branch { then_, else_, .. } => vec![then_, else_],
-            _ => return None,
+            Exit::Switch { .. } => return Err("switch"),
+            _ => return Err("early-exit"),
         };
         displaced.insert(
             bi,
@@ -388,14 +450,14 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                     || !transfer.abandon.iter().all(|v| rows.contains_key(v))
                     || plan.blocks[target].tokens.iter().any(token)
                 {
-                    return None;
+                    return Err("ownership-change");
                 }
                 continue;
             }
             if !transfer.acquire.iter().all(token)
                 || !transfer.abandon.iter().all(|v| rows.contains_key(v))
             {
-                return None;
+                return Err("ownership-change");
             }
             let mut next = state.clone();
             let mut moved = BTreeSet::new();
@@ -405,9 +467,12 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                 }
                 // A second reference, or an array from outside, would make
                 // the name of the owner ambiguous.
-                let (&root, _) = state.iter().find(|&(_, &name)| name == v)?;
+                let (&root, _) = state
+                    .iter()
+                    .find(|&(_, &name)| name == v)
+                    .ok_or("array-from-outside")?;
                 if !transfer.args.contains(&Action::Move(v)) || !moved.insert(root) {
-                    return None;
+                    return Err("shared-update");
                 }
                 names.insert(d.id, root);
                 next.insert(root, d.id);
@@ -420,25 +485,30 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Option<A
                 current.is_some_and(|name| name != v) || rows.contains_key(v)
             };
             if !x.map.dead(plan, f, bi, e.target, false).iter().all(stale) {
-                return None;
+                return Err("ownership-change");
             }
             // The header also proves here that every latch returns each
             // array under its original root.
             if states.entry(target).or_insert_with(|| next.clone()) != &next {
-                return None;
+                return Err("array-permutation");
             }
         }
     }
     let inputs = &plan.blocks[header].inputs;
     // Every copied block needs a state for its exits.
-    if displaced.len() != body.len()
-        || lanes.is_empty()
-        || lanes.len() > MAX_BUFFERS
-        || lanes.keys().any(|v| !inputs.contains(v))
-    {
-        return None;
+    if displaced.len() != body.len() {
+        return Err("irregular-control-flow");
     }
-    Some(Arrays {
+    if lanes.is_empty() {
+        return Err("no-array-access");
+    }
+    if lanes.len() > MAX_BUFFERS {
+        return Err("buffer-limit");
+    }
+    if lanes.keys().any(|v| !inputs.contains(v)) {
+        return Err("dead-owner");
+    }
+    Ok(Arrays {
         lanes,
         writes,
         names,

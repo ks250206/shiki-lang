@@ -2,6 +2,7 @@
 //! Each site describes operands only. CLIF performs calls, selects edges,
 //! polls loops and dispatches failures directly to the lexical handler.
 use super::*;
+use crate::ir::opt::refusal::{self, Pass};
 use crate::ir::{
     Program, Shape,
     core::{Instruction, LiftedKind},
@@ -2746,6 +2747,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     }
     // Counted and general loops share one budget for their copies.
     let mut copying = version::FUNCTION_BUDGET;
+    for pass in [Pass::CountedLoop, Pass::GeneralLoop] {
+        refusal::enter(pass, n, &f.signature.item.name);
+    }
     let loops = if (!frameless || layout.is_some())
         && !tracking
         && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
@@ -2764,6 +2768,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             &s.proofs,
         )
     } else {
+        let reason = if frameless { "frameless" } else { "loop-mode" };
+        version::refuse_all(f, Pass::CountedLoop, reason, |h| dots.contains_key(&h));
         BTreeMap::new()
     };
     // Other loops that access a dense array through one unchanged buffer. The
@@ -2787,6 +2793,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             dots.contains_key(&b) || loops.values().any(|l| l.blocks.contains_key(&b))
         })
     } else {
+        let reason = if frameless { "frameless" } else { "loop-mode" };
+        version::refuse_all(f, Pass::GeneralLoop, reason, |h| {
+            dots.contains_key(&h) || loops.contains_key(&h)
+        });
         BTreeMap::new()
     };
     let versioned: BTreeSet<_> = loops

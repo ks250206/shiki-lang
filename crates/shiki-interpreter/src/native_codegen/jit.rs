@@ -438,7 +438,8 @@ fn compile_verified_internal(
         }
         adapted = core;
         checked = ir::verify(&adapted)
-            .map_err(|errors| Rejection::Backend(ir::internal(&errors).message))?;
+            .map_err(|errors| Rejection::Backend(ir::internal(&errors).message))?
+            .with_report(verified.report());
         &checked
     };
     let mut module = JITModule::new(builder);

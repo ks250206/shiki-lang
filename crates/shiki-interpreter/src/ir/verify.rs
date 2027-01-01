@@ -7,17 +7,30 @@ use super::{
     Adt, AdtId, BlockId, CONSOLE_ROUTE, EffectOpId, Effects, FieldId, FnId, GroupId, IrTy, Literal,
     ModuleId, Named, Program, Shape, Span, TraitId, TypeParamId, Unsupported, ValueId, VariantId,
 };
+use crate::ir::opt::refusal::Report;
 use shiki_syntax::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Immutable evidence consumed by the VM and code generators.
 #[derive(Debug)]
-pub struct Verified<'a>(&'a Program<core::Function>);
+pub struct Verified<'a> {
+    program: &'a Program<core::Function>,
+    /// What the optimizer refused in this program, for the code generator.
+    report: Option<Box<Report>>,
+}
 
-/// The field is private to this module: [`verify`] is the only constructor.
+/// The fields are private to this module: [`verify`] is the only constructor.
 impl<'a> Verified<'a> {
     pub fn program(&self) -> &'a Program<core::Function> {
-        self.0
+        self.program
+    }
+
+    pub(crate) fn report(&self) -> Option<Box<Report>> {
+        self.report.clone()
+    }
+
+    pub(crate) fn with_report(self, report: Option<Box<Report>>) -> Self {
+        Self { report, ..self }
     }
 }
 
@@ -264,7 +277,10 @@ pub fn verify(program: &Program<core::Function>) -> Result<Verified<'_>, Vec<Vio
         FunctionCheck::new(program, FnId(index), function, &mut out).run(&borrows);
     }
     if out.is_empty() {
-        Ok(Verified(program))
+        Ok(Verified {
+            program,
+            report: None,
+        })
     } else {
         out.sort_by_key(Violation::sort_key);
         Err(out)

@@ -4,6 +4,7 @@ use crate::{
     ir::{
         self, IrTy, Unsupported,
         core::{Callee, Exit, Op},
+        opt::refusal,
     },
     native_abi::{self as abi, PointerWidth, Repr, Scalar},
 };
@@ -1306,6 +1307,7 @@ fn generate_internal<M: Module>(
     loop_mode: emit::slots::LoopMode,
     limits: bool,
 ) -> Result<Generated, Error> {
+    let report = refusal::scope(program.report());
     let parallel = parallel_execution(
         m.get_name("shiki_rt_parallel").is_some(),
         m.get_name("shiki_rt_task").is_some(),
@@ -1462,6 +1464,17 @@ fn generate_internal<M: Module>(
             |n| rt.adapters.contains_key(&n),
         );
         rt.fields = fields;
+        if refusal::enabled() {
+            for (n, (call, f)) in calls.iter().zip(funcs).enumerate() {
+                if f.declaration.is_none() {
+                    refusal::enter(refusal::Pass::DirectCall, n, &f.signature.item.name);
+                    match call {
+                        Ok(_) => refusal::accept(refusal::Pass::DirectCall),
+                        Err(e) => e.report(),
+                    }
+                }
+            }
+        }
         for call in calls {
             rt.exclusions.push(call.as_ref().err().cloned());
             rt.direct.push(call.ok());
@@ -1670,6 +1683,7 @@ fn generate_internal<M: Module>(
         let declarations = funcs.iter().filter(|f| f.declaration.is_some()).count();
         emit::slots::report(&out.slot_frames, declarations, mode == "full");
     }
+    report.finish();
     Ok(out)
 }
 

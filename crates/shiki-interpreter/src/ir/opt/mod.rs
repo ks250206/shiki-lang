@@ -18,6 +18,7 @@ mod inline;
 pub mod metrics;
 #[cfg(not(target_family = "wasm"))]
 pub mod range;
+pub mod refusal;
 mod row_hoist;
 mod rows;
 mod scalar_calls;
@@ -517,15 +518,27 @@ pub fn verify_aot_counted<'p>(
     program: &'p mut Program<core::Function>,
     config: &OptConfig,
 ) -> Result<(Verified<'p>, usize), Vec<Violation>> {
-    let (_, folded) = verify_with_inline_frames(program, config)?;
+    let (verified, folded) = verify_with_inline_frames(program, config)?;
+    let report = verified.report();
     if config.is_enabled(OptPass::TailRec) {
         tco::run_self_tail(program);
     }
-    verify(program).map(|verified| (verified, folded))
+    verify(program).map(|verified| (verified.with_report(report), folded))
 }
 
 /// Only native emitters that implement logical inline edges may use this.
+/// The result carries what the passes refused, so that several modules can be
+/// optimized before the first one is emitted.
 pub(crate) fn verify_with_inline_frames<'p>(
+    program: &'p mut Program<core::Function>,
+    config: &OptConfig,
+) -> Result<(Verified<'p>, usize), Vec<Violation>> {
+    let scope = refusal::scope(None);
+    let (verified, folded) = expand_and_verify(program, config)?;
+    Ok((verified.with_report(scope.take()), folded))
+}
+
+fn expand_and_verify<'p>(
     program: &'p mut Program<core::Function>,
     config: &OptConfig,
 ) -> Result<(Verified<'p>, usize), Vec<Violation>> {
@@ -626,7 +639,8 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
         OptPass::EscapeAnalysis => {
             let mut changed = escape::localize(program);
             let matches: Vec<_> = program.functions.iter().map(inline::combinator).collect();
-            for f in &mut program.functions {
+            for (n, f) in program.functions.iter_mut().enumerate() {
+                refusal::enter(refusal::Pass::Sroa, n, &f.signature.item.name);
                 changed |= sroa::run(f, &matches, &program.adts);
             }
             changed

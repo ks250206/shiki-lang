@@ -1,5 +1,6 @@
 //! Native CFG expansion (ADR 0422). Backends without logical inline
 //! frames retain the portable leaf-only policy of ADR 0281.
+use super::refusal::{self, Pass, Reason};
 use super::*;
 use crate::ir::{
     FnId, IrTy,
@@ -174,7 +175,7 @@ fn expanded_budget(f: &Function) -> bool {
 
 // Do not split a live reuse token across the new blocks, or replicate
 // already versionable array loops that benefit from caller-pinned inputs.
-fn cost(f: &Function, config: &OptConfig) -> usize {
+fn unsuitable(f: &Function, config: &OptConfig) -> Option<Reason> {
     let signature = &f.signature;
     // A direct call can pass the tag alone for an owned Option. Expanding
     // this match into a Slot frame would retain even the ignored payload.
@@ -195,7 +196,7 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
             .flat_map(|b| &b.instructions)
             .all(|i| matches!(i.op, Op::Literal(_)))
     {
-        return usize::MAX;
+        return Some("option-tag-match");
     }
     if signature.params.iter().any(|p| p.ty == signature.result)
         && f.blocks
@@ -209,7 +210,7 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
             .count()
             > 1
     {
-        return usize::MAX;
+        return Some("rebuilds-parameter");
     }
     if signature
         .params
@@ -222,14 +223,23 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
             match i.op {
                 Op::Call { .. } => calls += 1,
                 Op::Index(..) => indexed = true,
-                Op::Update { .. } => return usize::MAX,
+                Op::Update { .. } => return Some("array-update"),
                 _ => {}
             }
         }
-        if calls > 1 || (indexed && !bounds::counted_loops(f, &bounds::predecessors(f)).is_empty())
-        {
-            return usize::MAX;
+        if calls > 1 {
+            return Some("array-calls");
         }
+        if indexed && !bounds::counted_loops(f, &bounds::predecessors(f)).is_empty() {
+            return Some("versionable-loop");
+        }
+    }
+    None
+}
+
+fn cost(f: &Function, config: &OptConfig) -> usize {
+    if unsuitable(f, config).is_some() {
+        return usize::MAX;
     }
     let mut size = 2;
     for b in &f.blocks {
@@ -917,8 +927,10 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             }
         })
         .collect();
+    let report = refusal::enabled();
     for caller in post {
         let original = &p.functions[caller];
+        refusal::enter(Pass::Inline, caller, &original.signature.item.name);
         let library = original.signature.item.name.starts_with("std.");
         let shared = library || original.prelude_item().is_some();
         let remaining = &mut budgets[usize::from(shared)];
@@ -930,15 +942,32 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     .any(|i| matches!(i.op, Op::Call { .. } | Op::Handle(..)))
             })
         {
+            if report {
+                let reason = if reserved(p, original) {
+                    "caller-reserved"
+                } else {
+                    "module-budget"
+                };
+                refuse_calls(p, original, &cyclic_blocks(original), reason);
+            }
             continue;
         }
         let mut known = Known::default();
         known.record(p, &original.blocks);
         let mut f = clone_function(original);
         let mut live = dce::reachable_blocks(&f);
+        // Which blocks run in a loop of this caller, for the report only.
+        let mut looped = if report { cyclic_blocks(&f) } else { vec![] };
         // A call that runs once does not pay for the copy in every program
         // that imports the module.
         if library {
+            if report {
+                let once = live
+                    .iter()
+                    .zip(&looped)
+                    .map(|(live, cyclic)| *live && !cyclic);
+                refuse_calls_if(p, &f, &once.collect::<Vec<_>>(), &looped, "library-cold");
+            }
             for (live, cyclic) in live.iter_mut().zip(cyclic_blocks(&f)) {
                 *live &= cyclic;
             }
@@ -973,9 +1002,26 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                     let i = &mut f.blocks[bi].instructions[at];
                     devirtualized |= known.devirtualize(p, &mut i.op);
                     let Some((id, env)) = known.resolve(p, &i.op) else {
+                        if report && matches!(i.op, Op::Call { .. } | Op::Handle(..)) {
+                            // `resolve` keeps a known callee only for the
+                            // emitter, which matches it with a text or map probe.
+                            let reason = match i.op {
+                                Op::Call {
+                                    target: Callee::Direct(_),
+                                    ..
+                                } => "preserved-probe",
+                                _ => "unresolved-target",
+                            };
+                            refuse_call(p, &i.op, reason, looped[bi]);
+                        }
                         continue;
                     };
                     let price = costs[id.0];
+                    let refuse = |reason| {
+                        refusal::refuse(Pass::Inline, reason, || {
+                            (looped[bi], p.functions[id.0].signature.item.name.clone())
+                        });
+                    };
                     if id.0 == caller
                         || price
                             > if expanded_budget(&p.functions[id.0]) {
@@ -984,10 +1030,21 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                                 SITE
                             }
                     {
+                        if report {
+                            let g = &p.functions[id.0];
+                            refuse(if recursive[id.0] || id.0 == caller {
+                                "recursive"
+                            } else if reserved(p, g) {
+                                "callee-reserved"
+                            } else {
+                                unsuitable(g, config).unwrap_or("callee-too-large")
+                            });
+                        }
                         continue;
                     }
                     let body = &p.functions[id.0];
                     if depth > DEPTH || body.inline_paths.iter().any(|v| depth + v.len() > DEPTH) {
+                        refuse("inline-depth");
                         continue;
                     }
                     let specialized = if recursive[caller] {
@@ -1009,19 +1066,42 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
                         None => (body, price, price),
                     };
                     if debit > budget || module_debit > available {
+                        refuse(if debit > budget {
+                            "caller-budget"
+                        } else if module_debit <= *remaining {
+                            "module-reserve"
+                        } else {
+                            "module-budget"
+                        });
                         continue;
                     }
+                    refusal::accept(Pass::Inline);
                     let base = f.blocks.len();
                     splice(&mut f, bi, at, frame, body, env, &mut next);
                     known.record(p, &f.blocks[base..base + body.blocks.len()]);
                     live.extend(dce::reachable_blocks(body));
                     live.push(true);
+                    if report {
+                        // A copy runs as often as its call, or more often.
+                        let outer = looped[bi];
+                        looped.extend(cyclic_blocks(body).into_iter().map(|b| b || outer));
+                        looped.push(outer);
+                    }
                     budget -= debit;
                     *remaining -= module_debit;
                     break;
                 }
             }
             bi += 1;
+        }
+        // An exhausted budget ends the walk before these blocks.
+        if report && bi < f.blocks.len() {
+            let rest: Vec<_> = live
+                .iter()
+                .enumerate()
+                .map(|(k, l)| *l && k >= bi)
+                .collect();
+            refuse_calls_if(p, &f, &rest, &looped, "caller-budget");
         }
         if !devirtualized && f.blocks.len() == original.blocks.len() {
             continue;
@@ -1040,7 +1120,49 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
         changed = true;
         p.functions[caller] = f;
     }
+    for (name, left) in ["inline-program", "inline-library"]
+        .into_iter()
+        .zip(budgets)
+    {
+        refusal::budget(name, MODULE - left, MODULE);
+    }
     changed
+}
+
+/// Report a call that keeps its frame.
+fn refuse_call(p: &Program<Function>, op: &Op, reason: Reason, looped: bool) {
+    refusal::refuse(Pass::Inline, reason, || {
+        let callee = match op {
+            Op::Call {
+                target: Callee::Direct(id) | Callee::Dyn { method: id, .. },
+                ..
+            } => p.functions[id.0].signature.item.name.clone(),
+            Op::Handle(..) => "<handle>".into(),
+            _ => "<closure>".into(),
+        };
+        (looped, callee)
+    });
+}
+
+fn refuse_calls(p: &Program<Function>, f: &Function, looped: &[bool], reason: Reason) {
+    refuse_calls_if(p, f, &dce::reachable_blocks(f), looped, reason);
+}
+
+fn refuse_calls_if(
+    p: &Program<Function>,
+    f: &Function,
+    chosen: &[bool],
+    looped: &[bool],
+    reason: Reason,
+) {
+    refusal::working();
+    for (b, block) in f.blocks.iter().enumerate().filter(|(b, _)| chosen[*b]) {
+        for i in &block.instructions {
+            if matches!(i.op, Op::Call { .. } | Op::Handle(..)) {
+                refuse_call(p, &i.op, reason, looped[b]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
