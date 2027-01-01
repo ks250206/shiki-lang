@@ -8,7 +8,7 @@ use shiki_interpreter::{
         opt::{OptConfig, OptPass, verify_aot, verify_aot_counted},
     },
     native_abi,
-    native_codegen::jit,
+    native_codegen::{self, jit},
 };
 use shiki_syntax::parse;
 #[path = "support/native_frames.rs"]
@@ -402,6 +402,39 @@ fn an_entry_test_is_shared_in_a_straight_line_region_or_by_a_loop() {
         compare(&src, |_| {}).result.unwrap();
         assert_eq!(entry_tests(&src, &[]), want, "{name}");
     }
+}
+
+#[path = "support/loop_depth.rs"]
+mod loop_depth;
+
+/// The loops of these programs have a copy without depth checks, in functions
+/// with and without a frame. `loops_without_depth_checks_still_stop_at_the_limit`
+/// of the CLI runs them. A JIT publishes no limit, so that it always takes the
+/// original loop.
+#[test]
+fn loop_copies_leave_out_every_depth_check() {
+    for name in loop_depth::LOOPS {
+        for missing in 0..4 {
+            let depth = CALL_DEPTH_LIMIT - loop_depth::LEVELS + missing;
+            let run = compare(&loop_depth::program(name, depth), |_| {});
+            assert_eq!(run.result.is_err(), missing > 0, "{name}");
+        }
+    }
+    // Every program has all of the loops.
+    let src = loop_depth::program("framed", 1);
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let v = verify_aot(&mut p, &OptConfig::all()).unwrap();
+    let count = |f: &Function| {
+        let ops = f.blocks.iter().flat_map(|b| &b.instructions);
+        ops.filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
+            .count()
+    };
+    let counts = loop_depth::LOOPS.map(|name| count(named(v.program(), name)));
+    assert_eq!(counts, [4, 3, 3, 3]);
+    let jit = jit::compile_verified(&v).unwrap();
+    assert_eq!(jit.hoisted_checks(), counts.iter().sum::<usize>());
 }
 
 /// The entry of an `std.ffi` helper is no cancellation point in a task build
@@ -837,4 +870,203 @@ fn main() effects { Console } { println(work(4, -2) + maps(4)); println(work(2, 
         |f| (f == "array_len").then(|| "<prelude>::array_len".into()),
     );
     assert_eq!(calls(named(&p, "f")), 1);
+}
+
+/// The same program twice, so that each use also checks for determinism.
+fn expanded(src: &str) -> ir::Program<Function> {
+    let build = || renamed(src, |_| None);
+    let p = build();
+    assert_eq!(ir::dump_core(&p), ir::dump_core(&build()));
+    p
+}
+
+/// The source ranges of the calls that are left.
+fn call_spans(f: &Function) -> Vec<std::ops::Range<usize>> {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter(|i| matches!(i.op, Op::Call { .. }))
+        .map(|i| i.result.span.start..i.result.span.end)
+        .collect()
+}
+
+/// The only place of a call in the source.
+fn only(src: &str, call: &str) -> std::ops::Range<usize> {
+    let mut places = src.match_indices(call);
+    let (at, _) = places.next().unwrap();
+    assert_eq!(places.next(), None);
+    at..at + call.len()
+}
+
+/// Functions that call `inc` 30 times outside of any loop. 40 of them ask for
+/// more than the module budget.
+fn cold_callers(count: usize) -> String {
+    let body = "  x = inc(x)\n".repeat(30);
+    let mut src = "fn inc(x: Int) -> Int { if x > 9 { x - 9 } else { x + 1 } }\n".to_owned();
+    for n in 0..count {
+        src.push_str(&format!(
+            "fn cold{n}(mut x: Int) -> Int {{\n{body}  x\n}}\n"
+        ));
+    }
+    src
+}
+
+/// Issue #1240: the order of the functions does not decide which calls expand.
+#[test]
+fn calls_in_loops_take_the_module_budget_before_cold_calls() {
+    let hot = "fn hot(n: Int) -> Int {
+  let mut s = 0
+  for i in 0..<n { s += inc(i) }
+  inc(s)
+}
+";
+    let src = format!("{}{hot}", cold_callers(60));
+    let p = expanded(&src);
+    // The loop expands its call. The call behind it yields like other cold ones.
+    assert_eq!(call_spans(named(&p, "hot")), [only(&src, "inc(s)")]);
+    let left: Vec<_> = (0..60)
+        .map(|n| calls(named(&p, &format!("cold{n}"))))
+        .collect();
+    // Among equals, callers keep their order.
+    assert!(left[0] < 30 && left[59] == 30, "{left:?}");
+    assert!(left.is_sorted(), "{left:?}");
+
+    // Without pressure, everything expands.
+    let p = expanded(&format!("{}{hot}", cold_callers(1)));
+    assert_eq!(calls(named(&p, "hot")), 0);
+}
+
+/// Loops with one call each ask for more than the module budget. The deeper
+/// calls expand, although their functions come last.
+#[test]
+fn deeper_loops_take_the_module_budget_first() {
+    let mut src = cold_callers(0);
+    let body = "    x = inc(x)\n".repeat(30);
+    for n in 0..60 {
+        src.push_str(&format!(
+            "fn outer{n}(mut x: Int) -> Int {{\n  for _ in 0..<2 {{\n{body}  }}\n  x\n}}\n"
+        ));
+    }
+    src.push_str(
+        "fn inner(n: Int) -> Int {
+  let mut s = 0
+  for i in 0..<n {
+    s = inc(s)
+    for j in 0..<n { s += inc(j) }
+  }
+  s
+}
+",
+    );
+    let p = expanded(&src);
+    // The call in the outer loop of this function yields.
+    assert_eq!(call_spans(named(&p, "inner")), [only(&src, "inc(s)")]);
+    assert!(calls(named(&p, "outer0")) < 30);
+    assert_eq!(calls(named(&p, "outer59")), 30);
+}
+
+/// The budget of one caller has the same order. Each cold call has a block of
+/// its own here, and all of these blocks precede the loops.
+#[test]
+fn calls_in_loops_take_the_budget_of_their_caller_first() {
+    let body = "  if x > 5 { x = inc(x) }\n".repeat(60);
+    let src = format!(
+        "{}fn mixed(mut x: Int) -> Int {{
+{body}  for i in 0..<9 {{ for j in 0..<9 {{ x += inc(j) }} }}
+  x
+}}
+",
+        cold_callers(0)
+    );
+    let p = expanded(&src);
+    let left = call_spans(named(&p, "mixed"));
+    assert!((1..60).contains(&left.len()), "{left:?}");
+    assert!(!left.contains(&only(&src, "inc(j)")), "{left:?}");
+}
+
+/// A copy brings its own calls into the loop, and they have the same priority.
+/// The helper itself can keep them.
+#[test]
+fn loops_also_expand_the_calls_of_their_helpers() {
+    let src = format!(
+        "{}fn twice(x: Int) -> Int {{ inc(inc(x)) }}
+fn hot(n: Int) -> Int {{
+  let mut s = 0
+  for i in 0..<n {{ s += twice(i) }}
+  s
+}}
+",
+        cold_callers(60)
+    );
+    let p = expanded(&src);
+    assert_eq!(calls(named(&p, "hot")), 0);
+}
+
+/// A leaf on words debits its caller only for its work, but the module for the
+/// whole copy. Five such callers used to spend the budget of all later loops.
+#[test]
+fn one_caller_cannot_take_the_budget_of_other_loops() {
+    let mut src = cold_callers(0);
+    src.push_str("fn mix(x: Int) -> Int { ((((x & 4095) | 1) & 1023) | 2) ^ 5 & 511 }\n");
+    let body = "    x = mix(x)\n".repeat(60);
+    for n in 0..5 {
+        src.push_str(&format!(
+            "fn giant{n}(mut x: Int) -> Int {{\n  for _ in 0..<2 {{\n{body}  }}\n  x\n}}\n"
+        ));
+    }
+    for n in 0..8 {
+        src.push_str(&format!(
+            "fn small{n}(mut x: Int) -> Int {{\n  for _ in 0..<2 {{ x = inc(x) }}\n  x\n}}\n"
+        ));
+    }
+    let p = expanded(&src);
+    for n in 0..5 {
+        let left = calls(named(&p, &format!("giant{n}")));
+        assert!((8..60).contains(&left), "{left}");
+    }
+    for n in 0..8 {
+        assert_eq!(calls(named(&p, &format!("small{n}"))), 0);
+    }
+}
+
+/// The order of expansion changes neither a trap nor its backtrace, and the
+/// object of a program is always the same.
+#[test]
+fn traps_keep_their_backtrace_when_loops_expand_first() {
+    let src = format!(
+        "{}fn share(x: Int) -> Int {{ 100 / (3 - x) }}
+fn twice(x: Int) -> Int {{ share(x) + share(x + 1) }}
+fn hot(n: Int) -> Int effects {{ Console }} {{
+  defer {{ println(7) }}
+  let mut s = 0
+  for i in 0..<n {{
+    for j in 0..<i {{ s += inc(j) }}
+    s += twice(i)
+  }}
+  s
+}}
+fn main() effects {{ Console }} {{
+  println(cold0(1) + cold59(2))
+  println(hot(2))
+  println(hot(4))
+}}
+",
+        cold_callers(60)
+    );
+    let run = compare(&src, |p| assert_eq!(calls(named(p, "hot")), 0));
+    let error = run.result.unwrap_err();
+    assert_eq!(error.code, "SHK-R002");
+    assert_eq!(
+        error.span.start,
+        src.find("100 / (3 - x)").unwrap(),
+        "{error:?}"
+    );
+    let object = || {
+        let ast = parse(&src).unwrap();
+        let checked = check(&ast).unwrap();
+        let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+        let verified = verify_aot(&mut p, &OptConfig::all()).unwrap();
+        native_codegen::verified_object(&verified, |_, _| Ok(vec![0])).unwrap()
+    };
+    assert!(object() == object());
 }

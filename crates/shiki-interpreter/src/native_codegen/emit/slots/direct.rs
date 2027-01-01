@@ -145,6 +145,24 @@ pub enum Exclusion {
     Callee(String),
 }
 
+impl Exclusion {
+    /// Explain the frame of the function that [`refusal`] is looking at.
+    pub(in crate::native_codegen) fn report(&self) {
+        refusal::working();
+        let reason = match self {
+            Self::Root(why, _) => *why,
+            Self::Callee(_) => "framed-callee",
+        };
+        refusal::refuse(refusal::Pass::DirectCall, reason, || {
+            let subject = match self {
+                Self::Root(_, repr) => repr.map(|r| format!("{r:?}")).unwrap_or_default(),
+                Self::Callee(name) => name.clone(),
+            };
+            (false, subject)
+        });
+    }
+}
+
 impl std::fmt::Display for Exclusion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -391,6 +409,9 @@ pub(in crate::native_codegen) fn direct_calls(
     // Rejecting an oversized layout can invalidate callers and other
     // field flows. Re-solve from boxed conventions until the set is closed.
     loop {
+        // Only the last round splits fields, and it can skip `fields::select`.
+        // What an earlier round left in a box stays there.
+        refusal::withdraw(refusal::Pass::Fields);
         let mut work: Vec<_> = (0..funcs.len()).filter(|&n| out[n].is_err()).collect();
         while let Some(id) = work.pop() {
             for &n in &callers[id] {

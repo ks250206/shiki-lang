@@ -1421,7 +1421,7 @@ python3() { echo "${PWD##*/}=${SHIKI_CORE_GROWTH_REVIEWED-unset}"; }
         self.assertTrue(node["uses"].startswith("actions/setup-node@"))
         self.assertGreaterEqual(int(node["with"]["node-version"]), 24)
         self.assertEqual(install["uses"], "./.github/actions/setup-shiki")
-        self.assertEqual(install["with"]["version"], "v0.14.3")
+        self.assertEqual(install["with"]["version"], "v0.15.0")
         self.assertEqual(test["run"], "python3 -B scripts/stdlib_fast.py")
         for step in job["steps"]:
             self.assertNotIn("continue-on-error", step)

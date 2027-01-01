@@ -1,11 +1,12 @@
 //! Native CFG expansion (ADR 0422). Backends without logical inline
 //! frames retain the portable leaf-only policy of ADR 0281.
+use super::refusal::{self, Pass, Reason};
 use super::*;
 use crate::ir::{
     FnId, IrTy,
     core::{Behavior, Function, LiftedKind, TrapClass},
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 
 fn leaf(f: &Function, physical: bool) -> Option<BasicBlock> {
     // Backends attach the optimization barrier to the identity function itself.
@@ -148,6 +149,15 @@ const SITE: usize = 160;
 const CALLER: usize = 320;
 const MODULE: usize = 8192;
 const DEPTH: usize = 6;
+// If the calls of one loop depth exceed the module budget, they expand in this
+// order of price, so that many small copies win over a few large ones.
+const PRICES: [usize; 4] = [SITE / 8, SITE / 4, SITE / 2, usize::MAX];
+// Leave part of the program budget for total leaves in later callers. A single
+// remaining call can block a loop.
+const RESERVE: usize = MODULE / 8;
+// A specialized leaf debits its caller only for the work that it leaves, so
+// CALLER alone does not bound the copies. One caller adds at most this much.
+const GROWTH: usize = 4 * CALLER;
 
 // Bounded scalar control kernels have validation branches and return
 // nested aggregates. Inline the checks with their original logical frames.
@@ -174,7 +184,7 @@ fn expanded_budget(f: &Function) -> bool {
 
 // Do not split a live reuse token across the new blocks, or replicate
 // already versionable array loops that benefit from caller-pinned inputs.
-fn cost(f: &Function, config: &OptConfig) -> usize {
+fn unsuitable(f: &Function, config: &OptConfig) -> Option<Reason> {
     let signature = &f.signature;
     // A direct call can pass the tag alone for an owned Option. Expanding
     // this match into a Slot frame would retain even the ignored payload.
@@ -195,7 +205,7 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
             .flat_map(|b| &b.instructions)
             .all(|i| matches!(i.op, Op::Literal(_)))
     {
-        return usize::MAX;
+        return Some("option-tag-match");
     }
     if signature.params.iter().any(|p| p.ty == signature.result)
         && f.blocks
@@ -209,7 +219,7 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
             .count()
             > 1
     {
-        return usize::MAX;
+        return Some("rebuilds-parameter");
     }
     if signature
         .params
@@ -222,14 +232,23 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
             match i.op {
                 Op::Call { .. } => calls += 1,
                 Op::Index(..) => indexed = true,
-                Op::Update { .. } => return usize::MAX,
+                Op::Update { .. } => return Some("array-update"),
                 _ => {}
             }
         }
-        if calls > 1 || (indexed && !bounds::counted_loops(f, &bounds::predecessors(f)).is_empty())
-        {
-            return usize::MAX;
+        if calls > 1 {
+            return Some("array-calls");
         }
+        if indexed && !bounds::counted_loops(f, &bounds::predecessors(f)).is_empty() {
+            return Some("versionable-loop");
+        }
+    }
+    None
+}
+
+fn cost(f: &Function, config: &OptConfig) -> usize {
+    if unsuitable(f, config).is_some() {
+        return usize::MAX;
     }
     let mut size = 2;
     for b in &f.blocks {
@@ -284,6 +303,12 @@ fn order(p: &Program<Function>) -> (Vec<usize>, Vec<bool>) {
 
 /// DFS postorder and membership in a nontrivial SCC (including self-loops).
 pub(super) fn components(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<usize>, Vec<bool>) {
+    let (post, cycles) = cycles(edges, reverse);
+    (post, cycles.iter().map(Option::is_some).collect())
+}
+
+/// DFS postorder and the nontrivial SCC of each node, named by one member.
+fn cycles(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<usize>, Vec<Option<usize>>) {
     let n = edges.len();
     let mut done = vec![false; n];
     let mut post = Vec::with_capacity(n);
@@ -298,7 +323,7 @@ pub(super) fn components(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<u
             }
         }
     }
-    let mut recursive = vec![false; n];
+    let mut cycles = vec![None; n];
     for &root in post.iter().rev() {
         if !done[root] {
             continue;
@@ -313,11 +338,11 @@ pub(super) fn components(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<u
         }
         if members.len() > 1 || edges[root].contains(&root) {
             for i in members {
-                recursive[i] = true;
+                cycles[i] = Some(root);
             }
         }
     }
-    (post, recursive)
+    (post, cycles)
 }
 
 // Small scalar functions and matches of the prelude (#1140). The list is
@@ -389,6 +414,14 @@ pub(super) fn combinator(f: &Function) -> bool {
     )
 }
 
+/// Prelude functions whose `Some` and `None` meet in one join, which the match
+/// of the caller then splits again. SROA may route each of them to its arm.
+pub(super) fn constructs(f: &Function) -> bool {
+    combinator(f)
+        || f.prelude_item()
+            .is_some_and(|(_, name)| name == "array_pop")
+}
+
 // The native emitter recognizes these by identity (including parallel leaves,
 // sequence kernels, map probes, AD/FFI bridges and the optimization barrier).
 // Other functions of the standard library expand like those of a program.
@@ -409,6 +442,7 @@ fn reserved(p: &Program<Function>, f: &Function) -> bool {
                         | "array_get"
                         | "array_first"
                         | "array_last"
+                        | "array_pop"
                         | "array_is_empty"
                         | "string_is_empty"
                 )
@@ -885,9 +919,8 @@ fn simplify_closures(f: &mut Function, known: &Known, p: &Program<Function>) {
     }
 }
 
-pub(super) fn cyclic_blocks(f: &Function) -> Vec<bool> {
-    let successors: Vec<Vec<usize>> = f
-        .blocks
+fn successors(f: &Function) -> Vec<Vec<usize>> {
+    f.blocks
         .iter()
         .map(|b| {
             dce::block_successors(b)
@@ -895,152 +928,599 @@ pub(super) fn cyclic_blocks(f: &Function) -> Vec<bool> {
                 .map(|id| id.0)
                 .collect()
         })
-        .collect();
-    components(&successors, &bounds::predecessors(f)).1
+        .collect()
+}
+
+pub(super) fn cyclic_blocks(f: &Function) -> Vec<bool> {
+    components(&successors(f), &bounds::predecessors(f)).1
+}
+
+/// The number of loops around each block, see `nesting`.
+fn loop_depths(f: &Function) -> Vec<usize> {
+    nesting(successors(f), bounds::predecessors(f))
+}
+
+/// Intervals of a preorder over the dominator tree, so that each query takes
+/// constant time.
+struct Dominance {
+    /// The reachable nodes, every dominator before the nodes below it.
+    order: Vec<usize>,
+    /// The first and last position in `order` of the subtree of each node.
+    spans: Vec<Option<(usize, usize)>>,
+}
+
+impl Dominance {
+    fn new(edges: &[Vec<usize>]) -> Self {
+        let up = crate::ir::verify::dominators_of(edges);
+        let mut below = vec![Vec::new(); up.len()];
+        let mut work = Vec::new();
+        for (node, up) in up.iter().enumerate() {
+            match up {
+                Some(up) if *up == node => work.push(node),
+                Some(up) => below[*up].push(node),
+                None => {}
+            }
+        }
+        let mut order = Vec::with_capacity(up.len());
+        let mut spans = vec![None; up.len()];
+        while let Some(node) = work.pop() {
+            spans[node] = Some((order.len(), order.len()));
+            order.push(node);
+            work.extend(&below[node]);
+        }
+        for &node in order.iter().rev() {
+            if let (Some((_, end)), Some(up)) = (spans[node], up[node])
+                && let Some((_, last)) = &mut spans[up]
+            {
+                *last = end.max(*last);
+            }
+        }
+        Self { order, spans }
+    }
+
+    fn dominates(&self, above: usize, node: usize) -> bool {
+        matches!(
+            (self.spans[above], self.spans[node]),
+            (Some((first, last)), Some((at, _))) if (first..=last).contains(&at)
+        )
+    }
+}
+
+/// The number of loops around each node of a graph with entry 0, in almost
+/// linear time. A loop is a natural loop, or a cycle with several entries.
+/// Such a cycle counts as one, also if it has others of its kind inside.
+fn nesting(mut successors: Vec<Vec<usize>>, mut predecessors: Vec<Vec<usize>>) -> Vec<usize> {
+    let n = successors.len();
+    if !components(&successors, &predecessors).1.contains(&true) {
+        return vec![0; n];
+    }
+    let dominance = Dominance::new(&successors);
+    // Inner headers come first. A finished loop is only its header to the loops
+    // around it, so each node joins at most one loop here.
+    let mut header = vec![false; n];
+    let mut around = vec![None; n];
+    let mut merged: Vec<_> = (0..n).collect();
+    for &h in dominance.order.iter().rev() {
+        let latches = predecessors[h].iter().copied();
+        let mut work: Vec<_> = latches.filter(|&b| dominance.dominates(h, b)).collect();
+        header[h] = !work.is_empty();
+        while let Some(mut b) = work.pop() {
+            while merged[b] != b {
+                merged[b] = merged[merged[b]];
+                b = merged[b];
+            }
+            if b != h && dominance.spans[b].is_some() {
+                merged[b] = h;
+                around[b] = Some(h);
+                work.extend(&predecessors[b]);
+            }
+        }
+    }
+    // Without the back edges of natural loops, only the other cycles remain.
+    for b in 0..n {
+        successors[b].retain(|&to| !dominance.dominates(to, b));
+        predecessors[b].retain(|&from| !dominance.dominates(b, from));
+    }
+    let cycles = cycles(&successors, &predecessors).1;
+    let mut depths: Vec<_> = cycles.iter().map(|c| usize::from(c.is_some())).collect();
+    for &b in &dominance.order {
+        if let Some(h) = around[b] {
+            // A cycle through the header is around the whole natural loop.
+            if cycles[b] == cycles[h] {
+                depths[b] = 0;
+            }
+            depths[b] += depths[h];
+        }
+        depths[b] += usize::from(header[b]);
+    }
+    depths
+}
+
+/// The calls of one function that are inside the same number of its loops.
+struct Visit {
+    caller: usize,
+    depth: usize,
+}
+
+/// What one caller may still add, over all of its loop depths.
+#[derive(Clone)]
+struct Room {
+    /// Work left in the caller.
+    budget: usize,
+    /// Copied code, in units of MODULE.
+    growth: usize,
+    attempts: usize,
+}
+
+#[derive(Clone)]
+struct Expansion<'a> {
+    config: &'a OptConfig,
+    recursive: &'a [bool],
+    costs: Vec<usize>,
+    rooms: Vec<Room>,
+    /// The loop depths of the blocks of each function, until its CFG changes.
+    loops: Vec<Option<Rc<[usize]>>>,
+    /// The standard library and the prelude come first in the order. Their
+    /// own budget leaves that of the program alone.
+    budgets: [usize; 2],
+    /// Whether a call fits its caller, but not the budget of the module.
+    pressed: bool,
 }
 
 pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
     let (post, recursive) = order(p);
-    // The standard library and the prelude come first in the order. Their own
-    // budget leaves that of the program alone.
-    let mut budgets = [MODULE; 2];
-    let mut changed = false;
-    let mut costs: Vec<_> = p
+    let closed: Vec<_> = p.functions.iter().map(|f| reserved(p, f)).collect();
+    let costs = p
         .functions
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            if recursive[i] || reserved(p, f) {
+            if recursive[i] || closed[i] {
                 usize::MAX
             } else {
                 cost(f, config)
             }
         })
         .collect();
-    for caller in post {
-        let original = &p.functions[caller];
-        let library = original.signature.item.name.starts_with("std.");
-        let shared = library || original.prelude_item().is_some();
-        let remaining = &mut budgets[usize::from(shared)];
-        if *remaining == 0
-            || reserved(p, original)
-            || !original.blocks.iter().any(|b| {
-                b.instructions
-                    .iter()
-                    .any(|i| matches!(i.op, Op::Call { .. } | Op::Handle(..)))
-            })
-        {
-            continue;
+    let rooms = p
+        .functions
+        .iter()
+        .zip(&recursive)
+        .map(|(f, &recursive)| {
+            let expanded = f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
+                matches!(i.op, Op::Call { target: Callee::Direct(g), .. } if expanded_budget(&p.functions[g.0]))
+            });
+            let budget = if recursive {
+                64
+            } else if expanded {
+                1600
+            } else {
+                CALLER
+            };
+            Room {
+                budget,
+                growth: budget.max(GROWTH),
+                attempts: if config.const_fold
+                    && config.unreachable_blocks
+                    && config.dead_value_elim
+                {
+                    64
+                } else {
+                    0
+                },
+            }
+        })
+        .collect();
+    let mut expansion = Expansion {
+        config,
+        recursive: &recursive,
+        costs,
+        rooms,
+        loops: vec![None; p.functions.len()],
+        budgets: [MODULE; 2],
+        pressed: false,
+    };
+    if refusal::enabled() {
+        for &caller in &post {
+            expansion.survey(p, caller, &closed);
         }
+    }
+    let visits = expansion.visits(p, &post, &closed);
+    let changed = expansion.spend(p, visits);
+    for (name, left) in ["inline-program", "inline-library"]
+        .into_iter()
+        .zip(expansion.budgets)
+    {
+        refusal::budget(name, MODULE - left, MODULE);
+    }
+    changed
+}
+
+fn library(f: &Function) -> bool {
+    f.signature.item.name.starts_with("std.")
+}
+
+fn shared(f: &Function) -> bool {
+    library(f) || f.prelude_item().is_some()
+}
+
+/// The largest price of a call, before any specialization.
+fn site(f: &Function) -> usize {
+    if expanded_budget(f) { 640 } else { SITE }
+}
+
+fn blocks_with<'a>(
+    f: &'a Function,
+    call: impl Fn(&Op) -> bool + 'a,
+) -> impl Iterator<Item = usize> + 'a {
+    let blocks = f.blocks.iter().enumerate();
+    blocks.filter_map(move |(k, b)| b.instructions.iter().any(|i| call(&i.op)).then_some(k))
+}
+
+impl Expansion<'_> {
+    fn loops(&mut self, p: &Program<Function>, f: usize) -> Rc<[usize]> {
+        self.loops[f]
+            .get_or_insert_with(|| loop_depths(&p.functions[f]).into())
+            .clone()
+    }
+
+    /// Every visit, callees before callers, and the deepest loops of each
+    /// caller first.
+    fn visits(&mut self, p: &Program<Function>, post: &[usize], closed: &[bool]) -> Vec<Visit> {
+        let mut visits = Vec::new();
+        for &caller in post.iter().filter(|&&caller| !closed[caller]) {
+            let f = &p.functions[caller];
+            // Without any call that can expand, the loops do not matter.
+            let recursive = self.recursive;
+            let open = |op: &Op| match op {
+                Op::Call {
+                    target: Callee::Direct(id),
+                    ..
+                } => !recursive[id.0] && !closed[id.0],
+                _ => true,
+            };
+            let call = |op: &Op| matches!(op, Op::Call { .. } | Op::Handle(..));
+            if blocks_with(f, |op| call(op) && open(op)).next().is_none() {
+                continue;
+            }
+            let loops = self.loops(p, caller);
+            let mut depths: BTreeSet<_> = blocks_with(f, call).map(|b| loops[b]).collect();
+            // A library call that runs once does not pay for the copy in every
+            // program that imports the module.
+            if library(f) {
+                depths.remove(&0);
+            }
+            let depths = depths.into_iter().rev();
+            visits.extend(depths.map(|depth| Visit { caller, depth }));
+        }
+        visits
+    }
+
+    fn spend(&mut self, p: &mut Program<Function>, visits: Vec<Visit>) -> bool {
+        if let Some(changed) = self.complete(p, &visits) {
+            return changed;
+        }
+        // The module budget cannot take every call. Spend it on the deepest loops
+        // first, and on the calls outside of loops last.
+        let mut tiers = BTreeMap::<_, Vec<_>>::new();
+        for visit in visits {
+            tiers
+                .entry(std::cmp::Reverse(visit.depth))
+                .or_default()
+                .push(visit);
+        }
+        let mut changed = false;
+        for visits in tiers.into_values() {
+            if let Some(grown) = self.complete(p, &visits) {
+                changed |= grown;
+                continue;
+            }
+            for limit in PRICES {
+                for visit in &visits {
+                    changed |= self.grow(p, visit, limit).is_some();
+                }
+            }
+        }
+        changed
+    }
+
+    /// Start the report of a function with what holds before any visit. Each
+    /// visit then replaces its refusals.
+    fn survey(&mut self, p: &Program<Function>, caller: usize, closed: &[bool]) {
+        let f = &p.functions[caller];
+        refusal::enter(Pass::Inline, caller, &f.signature.item.name);
+        let loops = self.loops(p, caller);
+        let live = dce::reachable_blocks(f);
+        if closed[caller] {
+            let looped: Vec<_> = loops.iter().map(|&depth| depth > 0).collect();
+            return refuse_calls(p, f, &live, &looped, "caller-reserved");
+        }
+        let mut known = Known::default();
+        known.record(p, &f.blocks);
+        for (b, block) in f.blocks.iter().enumerate().filter(|(b, _)| live[*b]) {
+            for i in &block.instructions {
+                if !matches!(i.op, Op::Call { .. } | Op::Handle(..)) {
+                    continue;
+                }
+                let reason = if loops[b] == 0 && library(f) {
+                    unvisited(f)
+                } else {
+                    match known.resolve(p, &i.op) {
+                        Some((id, _)) => {
+                            let recursive = self.recursive[id.0] || id.0 == caller;
+                            expensive(p, self.config, id, self.costs[id.0], recursive)
+                        }
+                        None => unresolved(&i.op),
+                    }
+                };
+                refuse_call(p, &i.op, reason, loops[b] > 0);
+            }
+        }
+    }
+
+    /// Expand all of these calls, or none if the module budget refuses one.
+    fn complete(&mut self, p: &mut Program<Function>, visits: &[Visit]) -> Option<bool> {
+        let before = self.clone();
+        let report = refusal::save();
+        self.pressed = false;
+        let mut originals = Vec::new();
+        for visit in visits {
+            if let Some(original) = self.grow(p, visit, usize::MAX) {
+                originals.push((visit.caller, original));
+            }
+            if self.pressed {
+                for (caller, original) in originals.into_iter().rev() {
+                    p.functions[caller] = original;
+                }
+                *self = before;
+                refusal::restore(report);
+                return None;
+            }
+        }
+        Some(!originals.is_empty())
+    }
+
+    /// Expand the calls of a visit, those in deeper loops that were refused
+    /// before, and those that the copies bring with them. A call costs at most
+    /// `limit`. Returns the original of a function that changes.
+    fn grow(
+        &mut self,
+        p: &mut Program<Function>,
+        &Visit { caller, depth }: &Visit,
+        limit: usize,
+    ) -> Option<Function> {
+        if self.rooms[caller].budget == 0 {
+            return None;
+        }
+        let recursive = self.recursive[caller];
+        let original = &p.functions[caller];
+        let loops = self.loops(p, caller);
+        let costs = &self.costs;
+        let affordable = |op: &Op| match op {
+            Op::Call {
+                target: Callee::Direct(id),
+                ..
+            } => costs[id.0] <= site(&p.functions[id.0]).min(limit),
+            op => matches!(op, Op::Call { .. } | Op::Handle(..)),
+        };
+        let report = refusal::enabled();
+        // A report also wants the reasons of a walk that changes nothing.
+        if !report && !blocks_with(original, affordable).any(|b| loops[b] >= depth) {
+            return None;
+        }
+        let shared = shared(original);
+        let remaining = &mut self.budgets[usize::from(shared)];
+        let room = &mut self.rooms[caller];
         let mut known = Known::default();
         known.record(p, &original.blocks);
         let mut f = clone_function(original);
         let mut live = dce::reachable_blocks(&f);
-        // A call that runs once does not pay for the copy in every program
-        // that imports the module.
-        if library {
-            for (live, cyclic) in live.iter_mut().zip(cyclic_blocks(&f)) {
-                *live &= cyclic;
-            }
+        // Which blocks run in a loop of this caller, for the report only.
+        let mut looped = vec![];
+        if report {
+            // This walk sees again what earlier ones of this caller refused.
+            refusal::revisit(Pass::Inline, caller);
+            looped.extend(loops.iter().map(|&depth| depth > 0));
+            let outside = live.iter().zip(loops.iter());
+            let outside: Vec<_> = outside.map(|(live, own)| *live && *own < depth).collect();
+            refuse_calls(p, &f, &outside, &looped, unvisited(original));
+        }
+        for (live, own) in live.iter_mut().zip(loops.iter()) {
+            *live &= *own >= depth;
         }
         let mut next = f
             .blocks
             .iter()
             .map(|b| b.params.len() + b.instructions.len())
             .sum();
-        let expanded = original.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
-            matches!(i.op, Op::Call { target: Callee::Direct(g), .. } if expanded_budget(&p.functions[g.0]))
-        });
-        let mut budget = if recursive[caller] {
-            64
-        } else if expanded {
-            1600
-        } else {
-            CALLER
-        };
-        let mut attempts =
-            if config.const_fold && config.unreachable_blocks && config.dead_value_elim {
-                64
-            } else {
-                0
-            };
         let mut bi = 0;
         let mut devirtualized = false;
-        while bi < f.blocks.len() && budget > 0 {
+        while bi < f.blocks.len() && room.budget > 0 {
             if live[bi] {
                 let depth = f.inline_path(bi).len() + 1;
                 for at in 0..f.blocks[bi].instructions.len() {
                     let i = &mut f.blocks[bi].instructions[at];
                     devirtualized |= known.devirtualize(p, &mut i.op);
                     let Some((id, env)) = known.resolve(p, &i.op) else {
+                        if report && matches!(i.op, Op::Call { .. } | Op::Handle(..)) {
+                            refuse_call(p, &i.op, unresolved(&i.op), looped[bi]);
+                        }
                         continue;
                     };
-                    let price = costs[id.0];
-                    if id.0 == caller
-                        || price
-                            > if expanded_budget(&p.functions[id.0]) {
-                                640
-                            } else {
-                                SITE
-                            }
-                    {
+                    let price = self.costs[id.0];
+                    let refuse = |reason| {
+                        refusal::refuse(Pass::Inline, reason, || {
+                            (looped[bi], p.functions[id.0].signature.item.name.clone())
+                        });
+                    };
+                    if id.0 == caller || price > site(&p.functions[id.0]).min(limit) {
+                        refuse(refusal::explain(|| {
+                            let recursive = self.recursive[id.0] || id.0 == caller;
+                            expensive(p, self.config, id, price, recursive)
+                        }));
                         continue;
                     }
                     let body = &p.functions[id.0];
                     if depth > DEPTH || body.inline_paths.iter().any(|v| depth + v.len() > DEPTH) {
+                        refuse("inline-depth");
                         continue;
                     }
-                    let specialized = if recursive[caller] {
+                    let specialized = if recursive {
                         None
                     } else {
-                        specialize(body, i, &known, &mut attempts)
+                        specialize(body, i, &known, &mut room.attempts)
                     };
-                    // Leave part of the program budget for total leaves in
-                    // later callers. A single remaining call can block a loop.
                     let word_leaf = specialized.is_some() && body.blocks.len() == 1;
                     let available = if shared || word_leaf {
                         *remaining
                     } else {
-                        remaining.saturating_sub(MODULE / 8)
+                        remaining.saturating_sub(RESERVE)
                     };
                     let frame = specialized.is_none().then_some(id);
                     let (body, debit, module_debit) = match &specialized {
-                        Some((copy, work)) => (copy, *work, cost(copy, config).max(*work)),
+                        Some((copy, work)) => (copy, *work, cost(copy, self.config).max(*work)),
                         None => (body, price, price),
                     };
-                    if debit > budget || module_debit > available {
+                    if debit > room.budget || module_debit > room.growth {
+                        refuse(if debit > room.budget {
+                            "caller-budget"
+                        } else {
+                            "caller-growth"
+                        });
                         continue;
                     }
+                    if module_debit > available {
+                        refuse(if module_debit <= *remaining {
+                            "module-reserve"
+                        } else {
+                            "module-budget"
+                        });
+                        self.pressed = true;
+                        continue;
+                    }
+                    refusal::accept(Pass::Inline);
                     let base = f.blocks.len();
                     splice(&mut f, bi, at, frame, body, env, &mut next);
                     known.record(p, &f.blocks[base..base + body.blocks.len()]);
                     live.extend(dce::reachable_blocks(body));
                     live.push(true);
-                    budget -= debit;
+                    if report {
+                        // A copy runs as often as its call, or more often.
+                        let outer = looped[bi];
+                        looped.extend(cyclic_blocks(body).into_iter().map(|b| b || outer));
+                        looped.push(outer);
+                    }
+                    room.budget -= debit;
+                    room.growth -= module_debit;
                     *remaining -= module_debit;
                     break;
                 }
             }
             bi += 1;
         }
-        if !devirtualized && f.blocks.len() == original.blocks.len() {
-            continue;
+        // An exhausted budget ends the walk before these blocks.
+        if report && bi < f.blocks.len() {
+            let rest = live.iter().enumerate();
+            let rest: Vec<_> = rest.map(|(k, live)| *live && k >= bi).collect();
+            refuse_calls(p, &f, &rest, &looped, "caller-budget");
         }
-        if config.escape_analysis {
+        let grown = f.blocks.len() != original.blocks.len();
+        if !devirtualized && !grown {
+            return None;
+        }
+        if self.config.escape_analysis {
             simplify_closures(&mut f, &known, p);
         }
         // A callee with no return can strand the continuation's Resume
         // outside any reachable handler, even when ordinary DCE is off.
-        if !dce::eliminate_function_unreachable_blocks(&mut f) {
+        let removed = dce::eliminate_function_unreachable_blocks(&mut f);
+        if !removed {
             compact_function(&mut f);
         }
-        if !recursive[caller] {
-            costs[caller] = cost(&f, config);
+        if grown || removed {
+            self.loops[caller] = None;
         }
-        changed = true;
-        p.functions[caller] = f;
+        if !recursive {
+            self.costs[caller] = cost(&f, self.config);
+        }
+        Some(std::mem::replace(&mut p.functions[caller], f))
     }
-    changed
+}
+
+/// Why a visit leaves the calls outside of its loops alone. Those of a program
+/// have a later visit, which replaces this unless the caller has no budget then.
+fn unvisited(f: &Function) -> Reason {
+    if library(f) {
+        "library-cold"
+    } else {
+        "caller-budget"
+    }
+}
+
+/// `resolve` keeps a known callee only for the emitter, which matches it with a
+/// text or map probe.
+fn unresolved(op: &Op) -> Reason {
+    match op {
+        Op::Call {
+            target: Callee::Direct(_),
+            ..
+        } => "preserved-probe",
+        _ => "unresolved-target",
+    }
+}
+
+/// Why `price` is too high for a call of `id`.
+fn expensive(
+    p: &Program<Function>,
+    config: &OptConfig,
+    id: FnId,
+    price: usize,
+    recursive: bool,
+) -> Reason {
+    let g = &p.functions[id.0];
+    if recursive {
+        "recursive"
+    } else if reserved(p, g) {
+        "callee-reserved"
+    } else if price <= site(g) {
+        // Cheaper calls go first. A later visit accepts this price, unless the
+        // caller has no budget then.
+        "caller-budget"
+    } else {
+        unsuitable(g, config).unwrap_or("callee-too-large")
+    }
+}
+
+/// Report a call that keeps its frame.
+fn refuse_call(p: &Program<Function>, op: &Op, reason: Reason, looped: bool) {
+    refusal::refuse(Pass::Inline, reason, || {
+        let callee = match op {
+            Op::Call {
+                target: Callee::Direct(id) | Callee::Dyn { method: id, .. },
+                ..
+            } => p.functions[id.0].signature.item.name.clone(),
+            Op::Handle(..) => "<handle>".into(),
+            _ => "<closure>".into(),
+        };
+        (looped, callee)
+    });
+}
+
+fn refuse_calls(
+    p: &Program<Function>,
+    f: &Function,
+    chosen: &[bool],
+    looped: &[bool],
+    reason: Reason,
+) {
+    refusal::working();
+    for (b, block) in f.blocks.iter().enumerate().filter(|(b, _)| chosen[*b]) {
+        for i in &block.instructions {
+            if matches!(i.op, Op::Call { .. } | Op::Handle(..)) {
+                refuse_call(p, &i.op, reason, looped[b]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1071,4 +1551,212 @@ fn only_total_word_leaves_share_the_callers_path() {
     assert!(path(|op| matches!(op, Op::Compare(..))).is_empty());
     assert!(path(|op| matches!(op, Op::NativeCallCheck(FnId(0)))).is_empty());
     assert_eq!(path(|op| matches!(op, Op::CheckedAdd(..))), &[FnId(1)]);
+}
+
+#[cfg(test)]
+#[test]
+fn loop_depths_count_natural_loops_and_other_cycles() {
+    let ast = shiki_syntax::parse(
+        "fn step(x: Int) -> Int { x + 1 }
+         fn nested(n: Int) -> Int {
+           let mut s = step(0)
+           for i in 0..<n {
+             s = step(s)
+             for j in 0..<i { s = step(s) }
+             if s > 9 { return step(s) }
+           }
+           step(s)
+         }",
+    )
+    .unwrap();
+    let checked = crate::check(&ast).unwrap();
+    let p = crate::ir::lower_checked_to_core(&checked).unwrap();
+    let f = &p.functions[1];
+    let mut depths = Vec::new();
+    for (b, depth) in f.blocks.iter().zip(loop_depths(f)) {
+        for i in &b.instructions {
+            if matches!(i.op, Op::Call { .. }) {
+                depths.push((i.result.span.start, depth));
+            }
+        }
+    }
+    depths.sort_unstable();
+    // A return leaves the loop, although it is written inside.
+    let depths: Vec<_> = depths.into_iter().map(|(_, depth)| depth).collect();
+    assert_eq!(depths, [0, 1, 2, 0, 0]);
+
+    // Both blocks of this cycle are entries, so neither dominates the other.
+    let mut f = Function::new(p.functions[0].signature.clone());
+    let s = f.signature.item.span;
+    let entry = f.block(s, [(s, IrTy::Int)]);
+    let (a, b) = (f.block(s, []), f.block(s, []));
+    let edge = |target| Edge {
+        target,
+        args: vec![],
+    };
+    let condition = f.emit(
+        entry,
+        s,
+        IrTy::Bool,
+        Op::Literal(crate::ir::Literal::Bool(true)),
+    );
+    f.finish(
+        entry,
+        s,
+        Exit::Branch {
+            condition,
+            then_: edge(a),
+            else_: edge(b),
+        },
+    );
+    f.finish(a, s, Exit::Jump(edge(b)));
+    f.finish(b, s, Exit::Jump(edge(a)));
+    assert_eq!(loop_depths(&f), [0, 1, 1]);
+}
+
+#[cfg(test)]
+fn nesting_of(successors: &[Vec<usize>]) -> Vec<usize> {
+    let mut predecessors = vec![vec![]; successors.len()];
+    for (b, to) in successors.iter().enumerate() {
+        for &to in to {
+            predecessors[to].push(b);
+        }
+    }
+    nesting(successors.to_vec(), predecessors)
+}
+
+#[cfg(test)]
+#[test]
+fn cycles_with_several_entries_nest_with_natural_loops() {
+    // The loop of 1 contains the cycle of 2 and 3, and both are its entries.
+    let inner = [vec![1], vec![2, 3], vec![3], vec![2, 1]];
+    assert_eq!(nesting_of(&inner), [0, 1, 2, 2]);
+    // The cycle of 1, 2 and 4 contains the loop of 2 and 3.
+    let outer = [vec![1, 4], vec![2], vec![3, 4], vec![2], vec![1]];
+    assert_eq!(nesting_of(&outer), [0, 1, 2, 2, 1]);
+    // Two natural loops are around the cycle of 3 and 4. The loop of 3 and 5
+    // is inside, and so is the edge from 5 to itself.
+    let both = [
+        vec![1],
+        vec![2, 7],
+        vec![3, 4],
+        vec![4, 5],
+        vec![3, 6],
+        vec![5, 3],
+        vec![2, 1],
+        vec![],
+    ];
+    assert_eq!(nesting_of(&both), [0, 1, 2, 4, 3, 5, 2, 0]);
+}
+
+/// Compare with the definitions, on all kinds of small graphs.
+#[cfg(test)]
+#[test]
+fn nesting_counts_the_loops_around_each_node() {
+    // The nodes that `from` reaches over the permitted edges, without itself
+    // unless it is on a cycle.
+    let reach = |g: &[Vec<usize>], from: usize, edge: &dyn Fn(usize, usize) -> bool| {
+        let mut seen = vec![false; g.len()];
+        let mut work = vec![from];
+        while let Some(b) = work.pop() {
+            for &to in &g[b] {
+                if edge(b, to) && !std::mem::replace(&mut seen[to], true) {
+                    work.push(to);
+                }
+            }
+        }
+        seen
+    };
+    let mut seed = 1_u32;
+    let mut random = |n: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % n
+    };
+    let (mut mixed, mut reducible) = (0, 0);
+    for _ in 0..4000 {
+        let n = 2 + random(8);
+        let g: Vec<Vec<usize>> = (0..n)
+            .map(|_| (0..random(4)).map(|_| random(n)).collect())
+            .collect();
+        let mut live = reach(&g, 0, &|_, _| true);
+        live[0] = true;
+        let dominates = |a: usize, b: usize| {
+            live[a] && live[b] && (a == b || a == 0 || b != 0 && !reach(&g, 0, &|_, to| to != a)[b])
+        };
+        let dominance = Dominance::new(&g);
+        for (a, b) in (0..n).flat_map(|a| (0..n).map(move |b| (a, b))) {
+            assert_eq!(dominance.dominates(a, b), dominates(a, b), "{g:?}");
+        }
+        // The natural loop of each header.
+        let loops: Vec<Vec<bool>> = (0..n)
+            .map(|h| {
+                let latches: Vec<_> = (0..n)
+                    .filter(|&b| g[b].contains(&h) && dominates(h, b))
+                    .collect();
+                (0..n)
+                    .map(|b| {
+                        live[b]
+                            && !latches.is_empty()
+                            && (b == h || latches.contains(&b) || {
+                                let seen = reach(&g, b, &|_, to| to != h);
+                                latches.iter().any(|&latch| seen[latch])
+                            })
+                    })
+                    .collect()
+            })
+            .collect();
+        // The other cycles, by their smallest member.
+        let rest: Vec<_> = (0..n)
+            .map(|b| reach(&g, b, &|from, to| !dominates(to, from)))
+            .collect();
+        let cycle = |b: usize| (0..n).find(|&c| rest[b][c] && rest[c][b]);
+        let expected: Vec<_> = (0..n)
+            .map(|b| {
+                let headers = (0..n).filter(|&h| loops[h][b]);
+                let cycles: BTreeSet<_> = headers.clone().chain([b]).filter_map(cycle).collect();
+                let natural = headers.count();
+                mixed += usize::from(natural > 0 && !cycles.is_empty());
+                reducible += usize::from(natural > 1 && cycles.is_empty());
+                natural + cycles.len()
+            })
+            .collect();
+        assert_eq!(nesting_of(&g), expected, "{g:?}");
+    }
+    assert!(mixed > 100 && reducible > 100, "{mixed} {reducible}");
+}
+
+/// A walk over the dominators or over the loop for each block took seconds for
+/// the largest of these graphs. Now it takes milliseconds.
+#[cfg(test)]
+#[test]
+fn nesting_of_large_graphs_takes_almost_linear_time() {
+    for n in [8 << 10, 16 << 10, 32 << 10] {
+        // One loop with a long body.
+        let mut long: Vec<_> = (1..n).map(|b| vec![b]).collect();
+        long.push(vec![1]);
+        // Loops inside each other, with all headers before all latches.
+        let mut deep = long.clone();
+        for (b, to) in deep.iter_mut().enumerate().skip(n / 2 + 1) {
+            to.insert(0, n - b);
+        }
+        // One loop with many latches.
+        let mut wide = long.clone();
+        for to in &mut wide[2..n - 1] {
+            to.push(1);
+        }
+        for (name, graph, deepest) in [
+            ("long", long, 1),
+            ("deep", deep, n / 2 - 1),
+            ("wide", wide, 1),
+        ] {
+            let times = (0..3).map(|_| {
+                let start = std::time::Instant::now();
+                assert_eq!(nesting_of(&graph).into_iter().max(), Some(deepest));
+                start.elapsed()
+            });
+            let time = times.min().unwrap();
+            println!("{name} {n}: {time:?}");
+            assert!(time.as_millis() < 500, "{name} {n}: {time:?}");
+        }
+    }
 }

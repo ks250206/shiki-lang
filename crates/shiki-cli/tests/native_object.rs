@@ -44,22 +44,29 @@ fn cold_and_warm_without_rust() {
         fs::create_dir(&bin).unwrap();
         // Reject a second runtime compile even if the cache directory exists.
         use std::os::unix::fs::PermissionsExt;
-        let cc = bin.join("cc");
-        fs::write(
-            &cc,
-            r#"#!/bin/sh
+        for name in ["cc", "clang"] {
+            let driver = Path::new("/usr/bin").join(name);
+            // Linux prefers clang if it is installed.
+            if name == "clang" && !(cfg!(target_os = "linux") && driver.exists()) {
+                continue;
+            }
+            let script = format!(
+                r#"#!/bin/sh
 if [ "$1" = "-std=c99" ]; then
     [ ! -e compiled ] || exit 42
     : > compiled
 fi
-exec /usr/bin/cc "$@"
+exec {} "$@"
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&cc, fs::Permissions::from_mode(0o700)).unwrap();
+                driver.display()
+            );
+            let cc = bin.join(name);
+            fs::write(&cc, script).unwrap();
+            fs::set_permissions(&cc, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for name in ["ld", "as", "clang", "xcrun"] {
             let src = Path::new("/usr/bin").join(name);
-            if src.exists() {
+            if src.exists() && !bin.join(name).exists() {
                 symlink(src, bin.join(name)).unwrap();
             }
         }
@@ -213,7 +220,8 @@ exec cc "$@"
     )
     .unwrap();
     let compile = || {
-        success(build(dir, "app.exe").env("PATH", &path).output().unwrap());
+        let mut cmd = build(dir, "app.exe");
+        success(cmd.env("PATH", &path).env("CC", "cc").output().unwrap());
     };
     compile();
     let count = dir.join("cc.count");
@@ -244,6 +252,94 @@ exec cc "$@"
     assert_eq!(fs::read(&count).unwrap(), b"xx");
     assert_eq!(fs::read_link(&entry).unwrap(), target);
     assert!(target.join("runtime.o").is_file());
+}
+
+/// Each driver logs its name and runs the real cc, so this needs no Clang.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_prefers_clang_and_never_shares_its_runtime_object() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("式.shiki"), "fn main() {}").unwrap();
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let real = env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|p| p.join("cc"))
+        .find(|p| p.is_file())
+        .unwrap();
+    let install = |name: &str, target: &str| {
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "-v" ]; then
+    echo "Target: {target}" >&2
+    echo "Selected GCC installation: /gcc" >&2
+    exec {real} "$@"
+fi
+if [ "$1" = "-std=c99" ]; then echo "compile {name}" >> "{log}"; fi
+if [ "$1" != "-std=c99" ] && [ "$1" != "--version" ]; then echo "link {name}" >> "{log}"; fi
+exec {real} "$@"
+"#,
+            log = dir.join("log").display(),
+            real = real.display()
+        );
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    for tool in ["ld", "as"] {
+        let src = Path::new("/usr/bin").join(tool);
+        if src.exists() {
+            std::os::unix::fs::symlink(src, bin.join(tool)).unwrap();
+        }
+    }
+    let host = format!("{}-pc-linux-gnu", env::consts::ARCH);
+    let used = |cc: Option<&str>| {
+        let _ = fs::remove_file(dir.join("log"));
+        let mut cmd = build(dir, "app.exe");
+        cmd.env("PATH", &bin);
+        if let Some(cc) = cc {
+            cmd.env("CC", cc);
+        }
+        success(cmd.output().unwrap());
+        success(Command::new(dir.join("app.exe")).output().unwrap());
+        fs::read_to_string(dir.join("log")).unwrap()
+    };
+    let entries = || fs::read_dir(dir.join("cache/dev-rt-v1")).unwrap().count();
+
+    install("cc", &host);
+    install("custom", &host);
+    assert_eq!(used(None), "compile cc\nlink cc\n");
+    assert_eq!(entries(), 1);
+    install("clang", &host);
+    assert_eq!(used(None), "compile clang\nlink clang\n");
+    assert_eq!(used(Some("")), "link clang\n");
+    assert_eq!(entries(), 2);
+    // CC wins over clang. Every compiler has its own object, and all three stay valid.
+    assert_eq!(used(Some("cc")), "link cc\n");
+    assert_eq!(used(Some("custom")), "compile custom\nlink custom\n");
+    assert_eq!(entries(), 3);
+    assert_eq!(used(None), "link clang\n");
+    // A Clang for another ABI is passed over, and so is one that hangs.
+    for target in ["wasm32-unknown-wasi", "x86_64-linux-musl"] {
+        install("clang", target);
+        assert_eq!(used(None), "link cc\n");
+    }
+    fs::write(bin.join("clang"), "#!/bin/sh\n/bin/sleep 600\n").unwrap();
+    let start = std::time::Instant::now();
+    assert_eq!(used(None), "link cc\n");
+    assert!(start.elapsed() < std::time::Duration::from_secs(120));
+    // An object needs no C compiler, so nothing waits for this one.
+    let probed = dir.join("probed");
+    let script = format!("#!/bin/sh\n: > '{}'\n", probed.display());
+    fs::write(bin.join("clang"), script).unwrap();
+    success(build(dir, "app.o").env("PATH", &bin).output().unwrap());
+    assert!(!probed.exists());
+    assert_eq!(used(None), "link cc\n");
+    assert!(probed.exists());
+    fs::remove_file(bin.join("clang")).unwrap();
+    assert_eq!(used(None), "link cc\n");
 }
 
 #[test]
@@ -2200,4 +2296,156 @@ fn counted_loops_read_virtual_array_fields() {
         assert_eq!(out.stdout, b"14\n24\n10.25\n20.5\n4\n", "{disable}");
         assert_eq!(field_counts(&stderr), (2, 2), "{disable}: {stderr}");
     }
+}
+
+#[path = "../../shiki-interpreter/tests/support/loop_depth.rs"]
+mod loop_depth;
+
+/// Issue #1241. An object publishes the depth limit, so its loops run without
+/// depth checks if there is room for every call in them. One level less, and
+/// the original loop has to stop in the same iteration at the same call as
+/// the interpreter, below the same frames.
+#[test]
+fn loops_without_depth_checks_still_stop_at_the_limit() {
+    use shiki_interpreter::CALL_DEPTH_LIMIT;
+    // The levels that are missing, and the innermost frames of the trap. The
+    // call in `twice` is the first to find out in the sixth iteration.
+    let missing: [(usize, &[&str]); 4] = [
+        (0, &[]),
+        (1, &["low", "twice"]),
+        (2, &["low", ""]),
+        (3, &["", "down"]),
+    ];
+    let case = |name: &str, missing: usize, frames: &[&str]| {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let depth = CALL_DEPTH_LIMIT - loop_depth::LEVELS + missing;
+        let src = loop_depth::program(name, depth);
+        fs::write(dir.join("式.shiki"), &src).unwrap();
+        success(build(dir, "loop.exe").output().unwrap());
+        let mut reference = Command::new(CLI);
+        reference.args(["run", "式.shiki", "--target", "interpreter"]);
+        reference.args(["--pipeline", "core"]);
+        let [want, got] = [reference, Command::new(dir.join("loop.exe"))].map(|mut c| {
+            c.current_dir(dir)
+                .env("SHIKI_BACKTRACE", "full")
+                .env_remove("SHIKI_NATIVE_COUNTS");
+            c.output().unwrap()
+        });
+        let text = String::from_utf8(want.stderr.clone()).unwrap();
+        assert_eq!(want.status.success(), frames.is_empty(), "{name}: {text}");
+        if !frames.is_empty() {
+            assert!(text.contains("error[SHK-R005]: call depth limit exceeded"));
+        }
+        for (n, frame) in frames.iter().enumerate() {
+            let frame = if frame.is_empty() { name } else { frame };
+            assert!(text.contains(&format!("\n  {n}: {frame} at ")), "{text}");
+        }
+        assert_eq!(
+            (
+                got.status.code(),
+                &got.stdout,
+                String::from_utf8(got.stderr).unwrap()
+            ),
+            (want.status.code(), &want.stdout, text),
+            "{name}, {missing} levels missing"
+        );
+    };
+    std::thread::scope(|s| {
+        for name in loop_depth::LOOPS {
+            s.spawn(move || {
+                for (n, frames) in missing {
+                    case(name, n, frames);
+                }
+            });
+        }
+    });
+}
+
+/// Issue #1241. In an object the copies of these loops really run. A trap in
+/// an inlined leaf then reports the frames that the copy never entered.
+#[test]
+fn inlined_leaves_trap_below_their_frames_in_a_loop_copy() {
+    const LOOPS: &str = "
+fn eval_a(i: Int, j: Int, c: Int) -> Int { 1000000 / ((i + j) * (i + j + 1) / 2 + i + c) }
+fn at(v: Array[Int], j: Int) -> Int { v[j] }
+fn opaque(n: Int) -> Int { if n <= 0 { 1 } else { opaque(n - 1) } }
+fn mul(v: Array[Int], mut out: Array[Int], from: Int, n: Int, c: Int) -> Array[Int] {
+  for i in 0..<out.len() {
+    let mut s = 0
+    for j in from..<n { s += eval_a(i, j, c) * v[j & 7] }
+    out[i] = s
+  }
+  out
+}
+fn scan(v: Array[Int], from: Int) -> Int {
+  let mut i = from
+  let mut s = opaque(0)
+  while at(v, i) < 9 {
+    s += eval_a(i, v[i], 1)
+    i += 1
+  }
+  s + opaque(0)
+}
+fn main() effects { Console } {
+  let v = [1, 2, 3, 4, 5, 6, 7, 9]
+  println(mul(v, [0, 0, 0], 0, 20, 1))
+  println(mul(v, [], 0, 20, 1))
+  println(mul(v, v, 3, 3, 0))
+  println(mul(v, v, 0, 9, 1))
+  println(scan(v, 0))
+  println(v)
+  CALL
+}
+";
+    let run = |call: &str, trap: Option<(&str, [&str; 2])>| {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("式.shiki"), LOOPS.replace("CALL", call)).unwrap();
+        success(build(dir, "leaf.exe").output().unwrap());
+        let mut reference = Command::new(CLI);
+        reference.args(["run", "式.shiki", "--target", "interpreter"]);
+        reference.args(["--pipeline", "core"]);
+        let [want, got] = [reference, Command::new(dir.join("leaf.exe"))].map(|mut c| {
+            c.current_dir(dir)
+                .env("SHIKI_BACKTRACE", "full")
+                .env_remove("SHIKI_NATIVE_COUNTS");
+            c.output().unwrap()
+        });
+        let text = String::from_utf8(want.stderr).unwrap();
+        assert_eq!(want.status.success(), trap.is_none(), "{call}: {text}");
+        if let Some((code, frames)) = trap {
+            assert!(text.contains(&format!("error[{code}]")), "{text}");
+            for (n, frame) in frames.iter().enumerate() {
+                assert!(text.contains(&format!("\n  {n}: {frame} at ")), "{text}");
+            }
+        }
+        let error = String::from_utf8(got.stderr).unwrap();
+        assert_eq!(
+            (got.status.code(), got.stdout, error),
+            (want.status.code(), want.stdout, text),
+            "{call}"
+        );
+    };
+    std::thread::scope(|s| {
+        for (call, trap) in [
+            ("", None),
+            // The divisor is zero at `i == 0` and `j == 2`.
+            (
+                "println(mul(v, [0, 0, 0], 0, 9, -3))",
+                Some(("SHK-R002", ["eval_a", "mul"])),
+            ),
+            (
+                "println(mul(v, [0, 0], 4611686018427387904, Int.MAX, 1))",
+                Some(("SHK-R001", ["eval_a", "mul"])),
+            ),
+            (
+                "println(scan([1, 2, 3], 0))",
+                Some(("SHK-R007", ["at", "scan"])),
+            ),
+            ("println(scan(v, -1))", Some(("SHK-R007", ["at", "scan"]))),
+        ] {
+            s.spawn(move || run(call, trap));
+        }
+    });
 }

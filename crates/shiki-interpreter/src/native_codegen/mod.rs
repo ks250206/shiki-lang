@@ -4,6 +4,7 @@ use crate::{
     ir::{
         self, IrTy, Unsupported,
         core::{Callee, Exit, Op},
+        opt::refusal,
     },
     native_abi::{self as abi, PointerWidth, Repr, Scalar},
 };
@@ -136,6 +137,9 @@ pub struct Generated {
     /// Issue #896: entry checks which reuse the test of an earlier one in the
     /// same straight-line region. Each keeps its own slow path.
     pub shared_call_checks: usize,
+    /// Issue #1241: entry checks left out of a loop copy whose guard has
+    /// already tested that the limit has room for them.
+    pub hoisted_call_checks: usize,
     pub(crate) slots: bool,
     /// Issue #609: static Slot layout per emitted function.
     pub slot_frames: Vec<SlotStats>,
@@ -1306,6 +1310,7 @@ fn generate_internal<M: Module>(
     loop_mode: emit::slots::LoopMode,
     limits: bool,
 ) -> Result<Generated, Error> {
+    let report = refusal::scope(program.report());
     let parallel = parallel_execution(
         m.get_name("shiki_rt_parallel").is_some(),
         m.get_name("shiki_rt_task").is_some(),
@@ -1462,6 +1467,17 @@ fn generate_internal<M: Module>(
             |n| rt.adapters.contains_key(&n),
         );
         rt.fields = fields;
+        if refusal::enabled() {
+            for (n, (call, f)) in calls.iter().zip(funcs).enumerate() {
+                if f.declaration.is_none() {
+                    refusal::enter(refusal::Pass::DirectCall, n, &f.signature.item.name);
+                    match call {
+                        Ok(_) => refusal::accept(refusal::Pass::DirectCall),
+                        Err(e) => e.report(),
+                    }
+                }
+            }
+        }
         for call in calls {
             rt.exclusions.push(call.as_ref().err().cloned());
             rt.direct.push(call.ok());
@@ -1599,7 +1615,7 @@ fn generate_internal<M: Module>(
                 // Recompute the facts on this final verified function (after AD
                 // lowering and every pass), never reusing IDs from earlier Core.
                 let proofs = if policy.bce {
-                    let mut facts = ir::opt::range::analyze(f);
+                    let (mut facts, spans) = ir::opt::range::analyze_with_spans(f);
                     facts.in_bounds.extend(ir::opt::bounds::proven_in_bounds(f));
                     facts
                         .no_overflow
@@ -1608,6 +1624,7 @@ fn generate_internal<M: Module>(
                         enabled: true,
                         in_bounds: facts.in_bounds,
                         no_overflow: facts.no_overflow,
+                        spans,
                     }
                 } else {
                     emit::slots::Proofs::default()
@@ -1670,6 +1687,7 @@ fn generate_internal<M: Module>(
         let declarations = funcs.iter().filter(|f| f.declaration.is_some()).count();
         emit::slots::report(&out.slot_frames, declarations, mode == "full");
     }
+    report.finish();
     Ok(out)
 }
 

@@ -45,6 +45,9 @@ typedef struct Task {
     Counts counts;
     Pending trap;
     int trapped;
+    struct Task *parent; // null for the root
+    enum { TASK_ALONE, TASK_SHARED, TASK_WAITS } mode;
+    int64_t kind;        // of the group of its children
     struct Task **children;
     size_t count, capacity;
     size_t base;         // the first child of the current batch
@@ -87,6 +90,45 @@ static int counting;
 static LOCK residual_lock = LOCK_INIT;
 static Counts residual;
 
+// The one task that can run now may be alone (shiki_rt_workers_started): the
+// root, and a task whose group and the groups around it have one child each,
+// such as the body of an async main. Children start only when their parent
+// waits or ends its poll, so no other task runs during a poll of this one.
+//
+// An idle thread of the executor knows nothing of the program, except that it
+// may drop a message: one that an ended or a cancelled task has withdrawn.
+// It can do so after it resumed the next task, or for a timer. So nobody is
+// alone while a box that owns an object exists. `boxes` counts these from
+// their creation until after their release.
+//
+// A task takes its worker back only if data_polling shows that every other
+// poll has ended, and adds it again before it waits, ends its poll or makes
+// such a box. The next one to run finds it added.
+static size_t boxes;
+static int task_sole(const Task *t) {
+    for (; t->parent; t = t->parent)
+        if (t->parent->count - t->parent->base != 1) return 0;
+    return 1;
+}
+// Nothing can cancel a task without siblings in a plain group. A failure of
+// the task itself is the end of it.
+static int task_lasting(const Task *t) {
+    for (; t->parent; t = t->parent)
+        if (t->parent->kind != SHIKI_GROUP_ALL) return 0;
+    return 1;
+}
+static void task_shared(Task *t, int mode) {
+    if (t->mode == TASK_ALONE) start_workers();
+    t->mode = mode;
+}
+// The order of the loads matters: a poll counts its boxes before it ends.
+static void task_alone(Task *t) {
+    if (t->mode != TASK_SHARED || data_acquire(&data_polling) != (size_t)(t->parent != NULL) ||
+        data_acquire(&boxes) || !task_sole(t)) return;
+    t->mode = TASK_ALONE;
+    stop_workers();
+}
+
 // Only channel items have a single receiver. Keep their empty boxes
 // local to the poll that drops the last pin. A sent box is an independent
 // allocation and can outlive both its sender and the releasing worker.
@@ -128,12 +170,21 @@ static int scalar_return(void *data) {
     return 1;
 }
 
+static void box_free(Frame *f, Slot *box) {
+    int owned = box->owner != NULL;
+    release(f, box);
+    free(box);
+    if (!owned) return;
+    data_leave(&boxes);
+    // This may have kept the current task from being alone.
+    if (current) task_alone(current);
+}
+
 static void task_release(void *data) {
     if (scalar_return(data)) return;
     Counts counts = {0};
     Frame frame = {.counts = counting ? &counts : NULL};
-    release(&frame, data);
-    free(data);
+    box_free(&frame, data);
     if (counting) {
         lock(&residual_lock);
         merge_counts(&residual, &counts);
@@ -156,6 +207,7 @@ static int task_print(const Sink *sink) {
     return sink->failed || task_relay(sink->buffer, sink->used);
 }
 
+// No worker starts or stops between the two: nothing else runs in between.
 static LOCK cells = LOCK_INIT;
 static void cell_lock(void) { if (workers_started()) lock(&cells); }
 static void cell_unlock(void) { if (workers_started()) unlock(&cells); }
@@ -351,8 +403,15 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
     t->cancelling = mode == SHIKI_TASK_CANCEL;
     if (t->cancelling) task_abandon(t);
     if (t->depth) memcpy(callers, t->callers, t->depth * sizeof(U));
+    t->mode = TASK_SHARED;
+    task_alone(t);
     Counts counts = {0};
     Context ctx = {.depth = t->depth, .frame = t->frame, .user = counting ? &counts : NULL};
+    // As in shiki_rt_enter, which the outermost call of a task never is.
+    if (t->parent && t->depth && !timeout_ms && task_sole(t) && task_lasting(t)) {
+        ctx.callers = callers;
+        ctx.limit = DEPTH;
+    }
     uint32_t end = SHIKI_TASK_CANCELLED;
     // The root always has four slots. A checked-out chunk always fits.
     Chunk *chunk = poll_checkout();
@@ -403,7 +462,8 @@ static uint32_t task_poll(void *data, uint64_t id, int64_t mode, uint32_t serial
     current = outer;
     pending = outer_trap;
     failed = outer_failed;
-    (void)data_add(&data_polling, (size_t)-1);
+    task_shared(t, TASK_SHARED);
+    data_leave(&data_polling); // from here on without program values
     task_cancel = outer_cancel;
     task_stopped = outer_stopped;
     task_resuming = outer_resuming;
@@ -424,7 +484,7 @@ static int task_open(Context *ctx) {
     host_clock(1, &origin);
 #endif
     if (workers > 64) workers = 64;
-    start_workers(); // executor_open may immediately start callback threads.
+    // Its threads have nothing to call back for until the root waits.
     if (shiki_host_v2_check_abi(SHIKI_HOST_V2_ABI_VERSION) ||
         shiki_host_v2_executor_open(&callbacks, (uint32_t)workers, &root_task.id))
         return 0;
@@ -446,6 +506,8 @@ static void task_finish(Counts *counts) {
     shiki_host_v2_component_close();
 #endif
     shiki_host_v2_executor_close(root_task.id);
+    // No other thread is left, so the worker of the root is not either.
+    task_alone(&root_task);
     while (poll_chunks) {
         Chunk *next = poll_chunks->next;
         free(poll_chunks);
@@ -475,6 +537,7 @@ static int task_add(Context *ctx, Frame *f, Task *t, Slot closure, Slot state) {
     }
     Task *c = calloc(1, sizeof(*c));
     if (!c) return 0;
+    c->parent = t;
     c->depth = ctx->depth;
     c->frame = ctx->frame;
     if (c->depth) {
@@ -616,6 +679,10 @@ static int message_build(Frame *f, Slot value, Message *m, int recycle) {
         box = &fresh->value;
     }
     *box = retain(f, value);
+    if (box->owner) {
+        if (current) task_shared(current, TASK_SHARED);
+        (void)data_add(&boxes, 1);
+    }
     m->item.data = box;
     return 1;
 }
@@ -626,10 +693,7 @@ static int message_make(Frame *f, Slot value, Message *m) {
 
 static void message_done(Frame *f, Message *m, int accepted) {
     free(m->edges);
-    if (!accepted && !scalar_return(m->item.data)) {
-        release(f, m->item.data);
-        free(m->item.data);
-    }
+    if (!accepted && !scalar_return(m->item.data)) box_free(f, m->item.data);
 }
 
 static void task_view(Frame *f, Task *t, ShikiHostV2View view) {
@@ -696,6 +760,7 @@ static uint32_t task_group(Task *t, int64_t kind, int64_t x) {
     uint64_t nanos = kind != SHIKI_GROUP_TIMEOUT || x < 0 ? 0
         : x > INT64_MAX / 1000000 ? INT64_MAX : (uint64_t)x * 1000000;
     t->limit = x;
+    t->kind = kind;
     uint64_t width = kind == SHIKI_GROUP_TIMEOUT || x < 1 ? UINT32_MAX : (uint64_t)x;
     return shiki_host_v2_task_group(t->id, (uint32_t)kind, width, nanos, 0);
 }
@@ -728,6 +793,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
     if (shiki_rt_poll(ctx)) return 1;
     if (!current && !task_open(ctx)) return report(ctx, s, 7, "cannot start the task executor");
     Task *t = current;
+    task_alone(t);
     Slot a = s->n ? f->slots[s->ids[0]] : (Slot){0};
     Slot b = s->n > 1 ? f->slots[s->ids[1]] : (Slot){0};
     Slot c = s->n > 2 ? f->slots[s->ids[2]] : (Slot){0};
@@ -775,6 +841,7 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         if (!t->waiting) {
             if (s->imm == TASK_WAIT) status = t->count > t->base ? task_group(t, a.word, b.word) : 0;
             else {
+                t->kind = s->imm == TASK_GUARD ? SHIKI_GROUP_GUARD : SHIKI_GROUP_UNTIL;
                 status = s->imm == TASK_GUARD
                     ? shiki_host_v2_task_group(t->id, SHIKI_GROUP_GUARD, 1, 0, handle)
                     : net_until(t->id, a);
@@ -804,9 +871,12 @@ U shiki_rt_task(Context *ctx, Frame *f, const Site *s) {
         if (task_group(t, a.word, b.word)) goto invalid;
         t->waiting = 1;
         // A blocked task leaves its CPU to its children.
-        if (t != &root_task) (void)data_add(&data_polling, (size_t)-1);
+        task_shared(t, TASK_WAITS);
+        if (t != &root_task) data_leave(&data_polling);
         status = shiki_host_v2_task_block(t->id);
         if (t != &root_task) (void)data_add(&data_polling, 1);
+        t->mode = TASK_SHARED;
+        task_alone(t);
         if (status) goto invalid;
         if (task_outcome(ctx, f, t)) return 1;
         result = t->number;

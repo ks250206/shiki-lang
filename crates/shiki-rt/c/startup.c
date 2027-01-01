@@ -262,8 +262,9 @@ static void emit_failure(void) {
 }
 
 #if defined(SHIKI_TASKS) && !defined(SHIKI_NO_CHECKED_ARRAY)
-// Task-enabled binaries never publish a fast entry limit. Leave pending
-// requests for the portable loop to consume at its original call site.
+// A task without a fast entry limit may still pack if nothing stops it.
+// Leave pending requests for the portable loop to consume at its original
+// call site.
 static int seq_can_pack(const Context *ctx) {
     return ctx->depth < DEPTH && !ctx->cancel && !timeout_ms &&
            (!task_cancel || !requested(task_cancel));
@@ -275,10 +276,14 @@ static U poll_call(Context *, U);
 U shiki_rt_enter(Context *ctx, U id) {
     if (!ctx->depth) {
         entry = id;
-#ifndef SHIKI_TASKS
-        // A task can change cancellation scope on an arbitrary call.
+        // With a limit, compiled code enters, leaves and polls without a call
+        // here. A cancellation scope or a time limit of the program runs its
+        // body as a task, whose context task_poll makes. Nothing can cancel
+        // the context of the root, so its limit holds until it leaves.
         ctx->callers = callers;
         ctx->limit = ctx->cancel || timeout_ms ? 0 : DEPTH;
+#ifdef SHIKI_TASKS
+        if (task_cancel) ctx->limit = 0;
 #endif
     }
     if (poll_call(ctx, id)) return 1;

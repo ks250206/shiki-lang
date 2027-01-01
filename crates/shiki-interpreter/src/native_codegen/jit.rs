@@ -438,7 +438,8 @@ fn compile_verified_internal(
         }
         adapted = core;
         checked = ir::verify(&adapted)
-            .map_err(|errors| Rejection::Backend(ir::internal(&errors).message))?;
+            .map_err(|errors| Rejection::Backend(ir::internal(&errors).message))?
+            .with_report(verified.report());
         &checked
     };
     let mut module = JITModule::new(builder);
@@ -561,6 +562,12 @@ impl Jit {
             self.generated.call_checks,
             self.generated.shared_call_checks,
         )
+    }
+
+    /// Entry checks left out of a loop copy, which its guard made instead
+    /// (Issue #1241). The original loop still counts in [`Self::call_checks`].
+    pub fn hoisted_checks(&self) -> usize {
+        self.generated.hoisted_call_checks
     }
 
     /// Run main with the CLI's Result/Option exit contract (ADR 0114).

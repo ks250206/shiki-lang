@@ -384,6 +384,19 @@ fn tasks_unwind_and_refuse_opaque_messages() {
     assert!(Command::new(exe).status().unwrap().success());
 }
 
+/// Issue #1239. A program with tasks polls and counts atomically only while
+/// somebody else can run, cancel it or still drop one of its messages.
+#[cfg(unix)]
+#[test]
+fn a_task_without_company_uses_plain_counts_and_fast_entries() {
+    for (build, flags) in c_test_builds("task_modes") {
+        let flags = [&flags[..], &["-I", "../shiki-host-providers/include"]].concat();
+        let name = format!("task_modes-{build}");
+        let stdout = c_harness("tests/task_modes.c", &name, &flags, &[]);
+        assert_eq!(stdout, "task modes ok\n");
+    }
+}
+
 /// Issue #590: a cleanup must not continue the operation its task waited for.
 #[cfg(unix)]
 #[test]
@@ -541,6 +554,7 @@ fn parallel_input_windows_under_sanitizers() {
     );
     c_harness("tests/tasks.c", "tasks-asan", &asan, &asan_env);
     c_harness("tests/tasks.c", "tasks-tsan", &tsan, &tsan_env);
+    c_harness("tests/task_modes.c", "modes-tsan", &tsan, &tsan_env);
 }
 
 /// Concurrent readers race to publish the order and the persistent base.

@@ -31,6 +31,7 @@ const PROGRAMS: &[(&str, &str)] = fixtures![
     "native_sync/cancellation",
     "native_sync/loops",
     "native_sync/once",
+    "native_sync/bursts",
     "channels",
     "rendezvous",
     "locks",
@@ -347,6 +348,71 @@ fn a_cancelled_task_unwinds_at_every_await() {
             balanced("unwinding", &text(&o.stderr));
         }
     }
+}
+
+/// Issue #1239. A context that nothing can cancel enters functions without the
+/// runtime. A deadline turns that off, so both runs of one program must end
+/// with the same report: in `main` before and after other tasks, in a sole
+/// child, next to siblings, and inside the scopes that can cancel it.
+#[test]
+fn failures_of_tasks_report_the_same_frames_on_every_entry_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("frames.shiki"),
+        include_str!("fixtures/native_sync/frames.shiki"),
+    )
+    .unwrap();
+    build(dir, "frames", "frames.exe", None);
+    let run = |args: &[&str], workers: &str, deadline: bool| {
+        let mut cmd = Command::new(dir.join("frames.exe"));
+        cmd.current_dir(dir)
+            .arg("--")
+            .args(args)
+            .env("SHIKI_ASYNC_WORKERS", workers)
+            .env("SHIKI_BACKTRACE", "full")
+            .env("SHIKI_NATIVE_COUNTS", "1");
+        if deadline {
+            cmd.env("SHIKI_NATIVE_TIMEOUT_MS", "1000000");
+        }
+        finish(cmd)
+    };
+    for place in ["before", "after", "sole", "sibling", "timeout", "select"] {
+        for (failure, code) in [("deep", "SHK-R005"), ("zero", "SHK-R002")] {
+            for workers in ["1", "4"] {
+                let label = format!("{failure} {place}, {workers} workers");
+                let [fast, slow] = [false, true].map(|d| run(&[place, failure], workers, d));
+                let report = diagnostics(&fast.stderr);
+                assert_eq!(fast.status.code(), Some(1), "{label}: {fast:?}");
+                assert!(
+                    report.contains(&format!("error[{code}]")),
+                    "{label}: {report}"
+                );
+                assert_eq!(report, diagnostics(&slow.stderr), "{label}");
+                assert_eq!(text(&fast.stdout), text(&slow.stdout), "{label}");
+                let frames = report.matches(" at ").count();
+                if failure == "deep" {
+                    assert!(
+                        report.contains("more frame(s) omitted"),
+                        "{label}: {report}"
+                    );
+                    assert_eq!(frames, 32, "{label}: {report}");
+                } else {
+                    assert!(report.contains("divide"), "{label}: {report}");
+                    assert!(report.contains("nested"), "{label}: {report}");
+                }
+                balanced(&label, &text(&fast.stderr));
+            }
+        }
+    }
+    // The deadline itself still ends main, also when it only computes.
+    let mut cmd = Command::new(dir.join("frames.exe"));
+    cmd.current_dir(dir)
+        .args(["--", "after", "endless"])
+        .env("SHIKI_NATIVE_TIMEOUT_MS", "100");
+    let out = finish(cmd);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(text(&out.stderr).contains("error[SHK-R009]"), "{out:?}");
 }
 
 /// The interpreter asks for a copyable argument of every method. Stage 2 asks

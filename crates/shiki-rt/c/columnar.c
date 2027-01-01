@@ -12,6 +12,7 @@
 #define data_acquire data_load // Interlocked operations are full barriers.
 #define data_publish data_store
 #define data_add(p, v) ((size_t)_InterlockedExchangeAdd64((volatile __int64 *)(p), (__int64)(v)))
+#define data_leave(p) ((void)data_add(p, -1))
 #define data_swap(p, old, v) \
   (_InterlockedCompareExchange64((volatile __int64 *)(p), (__int64)(v), (__int64)(old)) == (__int64)(old))
 #else
@@ -20,6 +21,8 @@
 #define data_publish(p, v) __atomic_store_n(p, v, __ATOMIC_RELEASE)
 #define data_store(p, v) __atomic_store_n(p, v, __ATOMIC_RELAXED)
 #define data_add(p, v) __atomic_fetch_add(p, v, __ATOMIC_RELAXED)
+// Who then reads zero with data_acquire sees all that the leavers wrote.
+#define data_leave(p) ((void)__atomic_fetch_sub(p, 1, __ATOMIC_RELEASE))
 #define data_swap(p, old, v) \
   __atomic_compare_exchange_n(p, &(size_t){old}, v, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)
 #endif
@@ -374,6 +377,7 @@ static int df_execute(DfTask *tasks, size_t width, size_t n) {
       start_workers();
       started[k] = !pthread_create(&threads[k], NULL, df_run, &tasks[k]);
       if (started[k]) { ++helpers; continue; }
+      stop_workers();
       data_return(1);
     }
 #endif
@@ -384,7 +388,10 @@ static int df_execute(DfTask *tasks, size_t width, size_t n) {
   int ok = 1;
   for (size_t k = 0; k < width; ++k) {
 #if defined(SHIKI_PARALLEL) && !defined(_WIN32)
-    if (started[k]) pthread_join(threads[k], NULL);
+    if (started[k]) {
+      pthread_join(threads[k], NULL);
+      stop_workers();
+    }
 #endif
     if (tasks[k].failed) ok = 0;
   }

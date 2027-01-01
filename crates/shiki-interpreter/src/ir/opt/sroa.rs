@@ -2,6 +2,7 @@
 //! Analyze original IDs, then rewrite definitions, uses and edges together.
 pub(super) mod lanes;
 pub(super) mod native;
+use super::refusal::{self, Pass, Reason};
 use super::{
     compact_function, dce, visit_exit_values, visit_exit_values_mut, visit_op_values,
     visit_op_values_mut,
@@ -59,12 +60,16 @@ pub(super) fn run(f: &mut Function, matches: &[bool], adts: &[Adt]) -> bool {
     }
     // Dominance is only guaranteed on reachable blocks. In particular, don't
     // create cyclic aliases from dead code when unreachable-blocks is off.
-    if dce::reachable_blocks(f).contains(&false) {
+    if let Some(dead) = dce::reachable_blocks(f).iter().position(|live| !live) {
+        refusal::refuse(Pass::Sroa, "unreachable-block", || {
+            (false, format!("b{dead}"))
+        });
         return false;
     }
     // A known switch can expose the inner record of e.g. Ok(record).
     let mut changed = !f.inline_paths.is_empty() && specialize_switches(f, matches);
     for _ in 0..3 {
+        refusal::restart(Pass::Sroa);
         let plan = analyze(f, adts);
         if plan.split.is_empty() && plan.known.is_empty() {
             break;
@@ -208,12 +213,27 @@ fn reads_before_join(
     false
 }
 
+/// What a `pop` puts around its parts, also after the `unwrap` of the prelude.
+fn wrapper(adt: &Adt) -> bool {
+    matches!(
+        adt.item.name.as_str(),
+        shiki_syntax::TUPLE | "<prelude>::WgOr" | "std::wasmgc_prelude::WgOr"
+    ) || crate::native_abi::is_builtin_option_adt(adt)
+}
+
 // A fixed, shallow product has a statically bounded value depth even
 // across a loop phi. Restrict substitution to monomorphic records and
 // tuple/Option arguments. Never follow an arbitrary recursive type.
-fn bounded(ty: &IrTy, adts: &[crate::ir::Adt], fuel: usize) -> bool {
+//
+// `deep` also admits enums and arrays of bounded elements, each of which adds
+// one level. Only the wrappers of a `pop` ask for it (#1242): a record
+// of arrays keeps its storage for the moves and reuse of ADR 0348.
+fn bounded(ty: &IrTy, adts: &[Adt], fuel: usize, deep: bool) -> bool {
     if shallow(ty) {
         return true;
+    }
+    if let IrTy::Array(item) | IrTy::Slice(item) = ty {
+        return deep && fuel > 0 && bounded(item, adts, fuel - 1, deep);
     }
     let IrTy::Adt(id, args) = ty else {
         return false;
@@ -223,16 +243,23 @@ fn bounded(ty: &IrTy, adts: &[crate::ir::Adt], fuel: usize) -> bool {
         return false;
     }
     let tuple = adt.item.name == shiki_syntax::TUPLE
-        && matches!(&adt.shape, crate::ir::Shape::Record(fields)
+        && matches!(&adt.shape, Shape::Record(fields)
             if fields.len() == args.len() && fields.iter().enumerate()
                 .all(|(k, d)| d.ty == IrTy::Param(crate::ir::TypeParamId(k))));
     if tuple || crate::native_abi::is_builtin_option_adt(adt) {
-        return args.len() <= 6 && args.iter().all(|t| bounded(t, adts, fuel - 1));
+        return args.len() <= 6 && args.iter().all(|t| bounded(t, adts, fuel - 1, deep));
     }
+    let small = |fields: &[crate::ir::Field]| {
+        fields.len() <= 6 && fields.iter().all(|d| bounded(&d.ty, adts, fuel - 1, deep))
+    };
     !adt.has_reserved_name()
         && args.is_empty()
-        && matches!(&adt.shape, crate::ir::Shape::Record(fields)
-        if fields.len() <= 6 && fields.iter().all(|d| bounded(&d.ty, adts, fuel - 1)))
+        && match &adt.shape {
+            Shape::Record(fields) => small(fields),
+            Shape::Enum(tags) => {
+                deep && tags.len() <= 8 && tags.iter().all(|(_, fields)| small(fields))
+            }
+        }
 }
 
 pub(super) fn unit_enum_len(ty: &IrTy, adts: &[Adt]) -> Option<usize> {
@@ -268,6 +295,81 @@ fn terminal_blocks(f: &Function, cyclic: &[bool]) -> Vec<bool> {
     terminal
 }
 
+/// Why a value keeps its aggregate. The first cause counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    No,
+    /// Uses that need the whole value.
+    StoredInArray,
+    StoredInAggregate,
+    CallArgument,
+    Returned,
+    Operand,
+    /// Definitions without visible fields.
+    Parameter,
+    CallResult,
+    IndexedElement,
+    OtherSource,
+    /// The layout.
+    Pinned,
+    FieldType,
+    SwitchEdge,
+    Container,
+}
+
+impl Block {
+    fn set(&mut self, why: Self) {
+        if *self == Self::No {
+            *self = why;
+        }
+    }
+
+    fn user(op: &Op) -> Self {
+        match op {
+            Op::Array(_) | Op::Update { .. } => Self::StoredInArray,
+            Op::Record(_) | Op::Variant(..) | Op::Environment(..) => Self::StoredInAggregate,
+            Op::Call { .. } | Op::Perform(..) => Self::CallArgument,
+            _ => Self::Operand,
+        }
+    }
+
+    fn source(op: &Op) -> Self {
+        match op {
+            Op::Call { .. } | Op::Perform(..) => Self::CallResult,
+            Op::Index(..) => Self::IndexedElement,
+            _ => Self::OtherSource,
+        }
+    }
+
+    fn reason(self) -> Reason {
+        match self {
+            Self::No => "none",
+            Self::StoredInArray => "stored-in-array",
+            Self::StoredInAggregate => "stored-in-aggregate",
+            Self::CallArgument => "call-argument",
+            Self::Returned => "returned",
+            Self::Operand => "whole-value-use",
+            Self::Parameter => "function-parameter",
+            Self::CallResult => "call-result",
+            Self::IndexedElement => "array-element",
+            Self::OtherSource => "unknown-source",
+            Self::Pinned => "pinned-identity",
+            Self::FieldType => "field-type",
+            Self::SwitchEdge => "switch-edge",
+            Self::Container => "container-replaced",
+        }
+    }
+}
+
+/// Only for the report of [`refusal`].
+fn type_name(ty: &IrTy, adts: &[Adt]) -> String {
+    refusal::working();
+    match ty {
+        IrTy::Adt(id, _) => adts[id.0].item.name.clone(),
+        _ => "<value>".into(),
+    }
+}
+
 fn analyze(f: &Function, adts: &[Adt]) -> Plan {
     // EnumMap keys are an array of unit tags. Like an Int array, this
     // cannot hide an arbitrarily deep payload behind an aggregate field.
@@ -295,7 +397,7 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
     // one layout. Walk *undirected* components: an escape or unknown input
     // poisons the whole component, even across backedges and swaps.
     let mut links = vec![Vec::new(); size];
-    let mut blocked = vec![false; size];
+    let mut blocked = vec![Block::No; size];
     let mut candidates = BTreeMap::new();
     let mut selectors = Vec::new();
     let mut params = BTreeMap::new();
@@ -306,7 +408,7 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
     let cyclic = super::inline::cyclic_blocks(f);
     let terminal = terminal_blocks(f, &cyclic);
     let mut carried = vec![false; size];
-    let mut escapes = vec![false; size];
+    let mut escapes = vec![Block::No; size];
     let mut within = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         let escape = if terminal[bi] {
@@ -316,20 +418,21 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
         };
         for i in &b.instructions {
             if !matches!(i.op, Op::Field(..) | Op::IsVariant(..)) {
-                visit_op_values(&i.op, |v| escape[v.0] = true);
+                let user = Block::user(&i.op);
+                visit_op_values(&i.op, |v| escape[v.0].set(user));
             }
             if let Op::Record(_) | Op::Variant(..) = i.op {
                 visit_op_values(&i.op, |v| within.push((v, i.result.id)));
             }
         }
         if let Exit::Return(v) = &b.terminator.as_ref().unwrap().kind {
-            escape[v.0] = true;
+            escape[v.0].set(Block::Returned);
         }
     }
     for (bi, b) in f.blocks.iter().enumerate() {
         for p in &b.params {
             if bi == 0 {
-                blocked[p.id.0] = true;
+                blocked[p.id.0].set(Block::Parameter);
             } else {
                 params.insert(p.id, p.span);
                 carried[p.id.0] = cyclic[bi];
@@ -350,13 +453,13 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
                     fields: fields.clone(),
                 },
                 _ => {
-                    blocked[i.result.id.0] = true;
+                    blocked[i.result.id.0].set(Block::source(&i.op));
                     continue;
                 }
             };
             // A switch on a pinned variant can still select its case.
             if pinned(&i.result.ty, adts) {
-                blocked[i.result.id.0] = true;
+                blocked[i.result.id.0].set(Block::Pinned);
             } else {
                 leaves[i.result.id.0] = parts.fields.iter().all(|v| flat(types[v.0]));
             }
@@ -387,34 +490,38 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
                 // including joins also reached by ordinary jumps.
                 for e in cases.iter().map(|c| &c.edge).chain(default) {
                     for v in &e.args {
-                        blocked[v.0] = true;
+                        blocked[v.0].set(Block::SwitchEdge);
                     }
                     for d in &f.blocks[e.target.0].params {
-                        blocked[d.id.0] = true;
+                        blocked[d.id.0].set(Block::SwitchEdge);
                     }
                 }
             }
             Exit::Return(_) => {}
-            _ => visit_exit_values(exit, |v| blocked[v.0] = true),
+            _ => visit_exit_values(exit, |v| blocked[v.0].set(Block::Operand)),
         }
     }
     // Only look through one proven shallow constructor, never an arbitrary
     // ADT. The inner allocation remains until the outer switch is gone.
     for (v, parts) in &candidates {
+        let deep = matches!(types[v.0], IrTy::Adt(id, _) if wrapper(&adts[id.0]));
+        let fuel = if deep { 4 } else { 3 };
         if !parts
             .fields
             .iter()
-            .all(|x| leaves[x.0] || flat(types[x.0]) || bounded(types[x.0], adts, 3))
+            .all(|x| leaves[x.0] || flat(types[x.0]) || bounded(types[x.0], adts, fuel, deep))
         {
-            blocked[v.0] = true;
+            blocked[v.0].set(Block::FieldType);
         }
     }
     // Do not split both an aggregate and its container. A container stays if
     // it escapes itself and neither an edge nor a switch reads it.
     for (v, container) in within {
-        if !escapes[container.0] || !links[container.0].is_empty() || selectors.contains(&container)
+        if escapes[container.0] == Block::No
+            || !links[container.0].is_empty()
+            || selectors.contains(&container)
         {
-            blocked[v.0] = true;
+            blocked[v.0].set(Block::Container);
         }
     }
     let mut next = size;
@@ -441,17 +548,31 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
             }
             k += 1;
         }
-        if group
-            .iter()
-            .any(|v| blocked[v.0] || candidates.get(v).is_some_and(|p| p.tag != first.tag))
+        let refuse = |reason| {
+            refusal::refuse(Pass::Sroa, reason, || {
+                let looped = group.iter().any(|v| carried[v.0]);
+                (looped, type_name(types[root.0], adts))
+            });
+        };
+        if group.iter().any(|v| {
+            blocked[v.0] != Block::No || candidates.get(v).is_some_and(|p| p.tag != first.tag)
+        }) {
+            refuse(refusal::explain(|| {
+                let why = group.iter().map(|v| blocked[v.0]).find(|b| *b != Block::No);
+                why.map_or("mixed-tags", Block::reason)
+            }));
+            continue;
+        }
+        let escape = group.iter().map(|v| escapes[v.0]).find(|b| *b != Block::No);
+        if let Some(why) = escape
+            && !group.iter().any(|v| carried[v.0])
         {
+            refuse(why.reason());
             continue;
         }
-        if group.iter().any(|v| escapes[v.0]) && !group.iter().any(|v| carried[v.0]) {
-            continue;
-        }
+        refusal::accept(Pass::Sroa);
         for v in group {
-            if escapes[v.0] {
+            if escapes[v.0] != Block::No {
                 let ty = types[v.0].clone();
                 let span = spans[v.0];
                 plan.escaping.insert(v, Definition { id: v, ty, span });

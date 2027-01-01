@@ -1,5 +1,6 @@
 //! Closed scalar record and tuple flows in the private direct ABI (#1191).
 use super::*;
+use crate::ir::opt::refusal::{self, Reason};
 use direct::Pass;
 
 /// Each field occupies a contiguous range, in declaration order. A view
@@ -16,19 +17,22 @@ pub(in crate::native_codegen) struct Fields {
 }
 
 impl Fields {
-    fn of(p: &Program<Function>, ty: &IrTy, nested: bool) -> Option<Self> {
-        let IrTy::Adt(id, args) = ty else { return None };
-        let adt = p.adts.get(id.0)?;
-        let Shape::Record(fields) = &adt.shape else {
-            return None;
+    fn of(p: &Program<Function>, ty: &IrTy, nested: bool) -> Result<Self, Reason> {
+        let IrTy::Adt(id, args) = ty else {
+            return Err("not-a-record");
         };
-        if !(1..=8).contains(&fields.len())
-            || !matches!(
-                heap::pass(p, ty, Repr::BoxedAdt)?,
-                Pass::Boxed(_) | Pass::RowVariant
-            )
-        {
-            return None;
+        let adt = p.adts.get(id.0).ok_or("not-a-record")?;
+        let Shape::Record(fields) = &adt.shape else {
+            return Err("not-a-record");
+        };
+        if !(1..=8).contains(&fields.len()) {
+            return Err("field-count");
+        }
+        if !matches!(
+            heap::pass(p, ty, Repr::BoxedAdt),
+            Some(Pass::Boxed(_) | Pass::RowVariant)
+        ) {
+            return Err("boxed-layout");
         }
         let mut shape = Self {
             ends: [0; 8],
@@ -39,7 +43,7 @@ impl Fields {
         };
         for (k, field) in fields.iter().enumerate() {
             if shape.words == 8 {
-                return None;
+                return Err("word-cap");
             }
             let width = match ir::subst(&field.ty, args) {
                 IrTy::Int | IrTy::Bool | IrTy::Char => 1,
@@ -60,15 +64,20 @@ impl Fields {
                     shape.floats |= child.floats << shape.words;
                     child.words
                 }
-                _ => return None,
+                IrTy::Array(_) | IrTy::String | IrTy::Octets if !nested => {
+                    return Err("multiple-owners");
+                }
+                IrTy::Array(_) | IrTy::String | IrTy::Octets => return Err("nested-owner"),
+                IrTy::Adt(..) => return Err("nested-depth"),
+                _ => return Err("field-type"),
             };
             shape.words += width;
             if shape.words > 8 {
-                return None;
+                return Err("word-cap");
             }
             shape.ends[k] = shape.words;
         }
-        Some(shape)
+        Ok(shape)
     }
 
     fn flat(self) -> bool {
@@ -103,8 +112,10 @@ type Node = (usize, ValueId);
 struct Constraints {
     shapes: BTreeMap<Node, Fields>,
     users: BTreeMap<Node, Vec<Node>>,
-    reject: Vec<Node>,
+    reject: Vec<(Node, Reason)>,
     roots: Vec<Node>,
+    /// Why a record has no shape. Only the report of [`refusal`] fills this.
+    shapeless: BTreeMap<Node, Reason>,
 }
 
 impl Constraints {
@@ -113,7 +124,8 @@ impl Constraints {
             if self.shapes.contains_key(&b) {
                 self.users.entry(b).or_default().push(a);
             } else {
-                self.reject.push(a);
+                let why = self.shapeless.get(&b).copied();
+                self.reject.push((a, why.unwrap_or("boxed-peer")));
             }
         }
     }
@@ -135,6 +147,18 @@ pub(super) fn select(
     calls: &mut [Result<DirectCall, Exclusion>],
 ) -> Vec<Shapes> {
     let mut graph = Constraints::default();
+    let report = refusal::enabled();
+    if report {
+        for (n, f) in p.functions.iter().enumerate() {
+            refusal::enter(refusal::Pass::Fields, n, &f.signature.item.name);
+            // A row of an array has no lanes, so its users stay boxed.
+            for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+                if matches!(i.op, Op::Index(..)) {
+                    graph.shapeless.insert((n, i.result.id), "indexed-row");
+                }
+            }
+        }
+    }
     let mut results = vec![None; calls.len()];
     let direct = |n: usize| calls.get(n).and_then(|c| c.as_ref().ok())?.heap.as_ref();
     for (n, (f, plan)) in p.functions.iter().zip(plans).enumerate() {
@@ -143,10 +167,18 @@ pub(super) fn select(
         }
         for (bi, b) in f.blocks.iter().enumerate() {
             let mut candidate = |id, ty: &IrTy| {
-                if plan.values.get(&id) == Some(&Repr::BoxedAdt)
-                    && let Some(shape) = Fields::of(p, ty, false)
-                {
-                    graph.shapes.insert((n, id), shape);
+                if plan.values.get(&id) == Some(&Repr::BoxedAdt) {
+                    match Fields::of(p, ty, false) {
+                        Ok(shape) => {
+                            graph.shapes.insert((n, id), shape);
+                        }
+                        // An enum is no candidate, unless a record holds it.
+                        Err(why) if report && is_record(p, ty) => {
+                            graph.shapeless.insert((n, id), why);
+                            refuse(p, n, why, ty);
+                        }
+                        Err(_) => {}
+                    }
                 }
             };
             if direct(n).is_some() {
@@ -192,8 +224,10 @@ pub(super) fn select(
                     {
                         let extra = shape.len().saturating_sub(pass.lanes().count());
                         let fp = shape.floats.count_ones() as usize;
-                        if words + extra > heap::MAX_ARGUMENT_WORDS || floats + fp > 8 {
-                            graph.reject.push(key);
+                        if words + extra > heap::MAX_ARGUMENT_WORDS {
+                            graph.reject.push((key, "argument-word-cap"));
+                        } else if floats + fp > 8 {
+                            graph.reject.push((key, "float-register-cap"));
                         } else {
                             words += extra;
                             floats += fp;
@@ -216,7 +250,7 @@ pub(super) fn select(
                     .get(&(n, token.slot))
                     .is_some_and(|s| s.owner.is_some())
                 {
-                    graph.reject.push((n, token.slot));
+                    graph.reject.push(((n, token.slot), "reuse-token"));
                 }
             }
         }
@@ -259,19 +293,28 @@ pub(super) fn select(
                         if let Some(v) = results.get(id.0).copied().flatten() {
                             graph.together(dst, (id.0, v));
                         } else {
-                            graph.reject.push(dst);
+                            graph.reject.push((dst, "framed-callee"));
                         }
                         if let Some(entry) = p.functions.get(id.0).and_then(|f| f.blocks.first()) {
                             for (&v, d) in args.iter().zip(&entry.params) {
                                 graph.argument((n, v), (id.0, d.id));
                             }
                         } else {
-                            graph.reject.extend(args.iter().map(|&v| (n, v)));
+                            let boxed = args.iter().map(|&v| ((n, v), "framed-callee"));
+                            graph.reject.extend(boxed);
                         }
                     }
-                    _ => graph
-                        .reject
-                        .extend(ir::seq::operands(&i.op).into_iter().map(|v| (n, v))),
+                    op => {
+                        let why = match op {
+                            Op::Array(_) | Op::Update { .. } => "stored-in-array",
+                            Op::Variant(..) => "stored-in-variant",
+                            Op::Environment(..) => "captured",
+                            Op::Call { .. } | Op::Perform(..) => "indirect-call",
+                            _ => "whole-value-use",
+                        };
+                        let used = ir::seq::operands(op).into_iter();
+                        graph.reject.extend(used.map(|v| ((n, v), why)));
+                    }
                 }
             }
             let exit = &b.terminator.as_ref().unwrap().kind;
@@ -280,36 +323,58 @@ pub(super) fn select(
                     graph.roots.push((n, result));
                     graph.together((n, v), (n, result));
                 } else {
-                    graph.reject.push((n, v));
+                    graph.reject.push(((n, v), "framed-return"));
                 }
             }
             if let Exit::Switch { value, .. } = *exit {
-                graph.reject.push((n, value));
+                graph.reject.push(((n, value), "switch-edge"));
             }
             for (edge, _) in map::edges(exit) {
                 let params = &f.blocks[edge.target.0].params;
                 let (payload, explicit) = params.split_at(params.len() - edge.args.len());
-                graph.reject.extend(payload.iter().map(|d| (n, d.id)));
+                let payload = payload.iter().map(|d| ((n, d.id), "switch-edge"));
+                graph.reject.extend(payload);
                 for (&v, d) in edge.args.iter().zip(explicit) {
                     graph.together((n, v), (n, d.id));
                 }
             }
         }
     }
-    while let Some(key) = graph.reject.pop() {
-        if graph.shapes.remove(&key).is_some()
-            && let Some(users) = graph.users.get(&key)
-        {
-            graph.reject.extend(users);
+    // Name each value in the report by its type.
+    let mut types = BTreeMap::new();
+    if report {
+        for (n, f) in p.functions.iter().enumerate() {
+            for b in &f.blocks {
+                let results = b.instructions.iter().map(|i| &i.result);
+                types.extend(b.params.iter().chain(results).map(|d| ((n, d.id), &d.ty)));
+            }
+        }
+    }
+    while let Some((key, why)) = graph.reject.pop() {
+        if graph.shapes.remove(&key).is_some() {
+            if let Some(ty) = types.get(&key) {
+                refuse(p, key.0, why, ty);
+            }
+            if let Some(users) = graph.users.get(&key) {
+                let users = users.iter().map(|&user| (user, "rejected-peer"));
+                graph.reject.extend(users);
+            }
         }
     }
     let mut selected = vec![Shapes::new(); calls.len()];
     while let Some(key @ (n, v)) = graph.roots.pop() {
         if let Some(shape) = graph.shapes.remove(&key) {
             selected[n].insert(v, shape);
+            refusal::accept_in(refusal::Pass::Fields, n);
             if let Some(users) = graph.users.get(&key) {
                 graph.roots.extend(users);
             }
+        }
+    }
+    if report {
+        // Nothing connects these to a direct call boundary.
+        for key in graph.shapes.keys() {
+            refuse(p, key.0, "no-direct-boundary", types[key]);
         }
     }
     for (n, call) in calls.iter_mut().enumerate() {
@@ -334,6 +399,20 @@ pub(super) fn select(
         }
     }
     selected
+}
+
+/// Only for the report of [`refusal`].
+fn is_record(p: &Program<Function>, ty: &IrTy) -> bool {
+    refusal::working();
+    matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].shape, Shape::Record(_)))
+}
+
+/// Report a record that stays boxed in function `n`.
+fn refuse(p: &Program<Function>, n: usize, why: Reason, ty: &IrTy) {
+    refusal::refuse_in(refusal::Pass::Fields, n, why, || match ty {
+        IrTy::Adt(id, _) => p.adts[id.0].item.name.clone(),
+        _ => "<value>".into(),
+    });
 }
 
 pub(super) type Variables = BTreeMap<ValueId, (Fields, Vec<cranelift_frontend::Variable>)>;

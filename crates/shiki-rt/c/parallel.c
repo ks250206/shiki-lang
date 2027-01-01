@@ -225,20 +225,24 @@ static int worker_open(Context *ctx, Frame *parent, Counts *counts, Worker *w, S
     return 1;
 }
 
+// Each helper thread counts as one worker until it is joined.
 static int worker_start(Worker *w) {
     start_workers();
 #ifdef _WIN32
     w->thread = (HANDLE)_beginthreadex(NULL, 16 << 20, array_thread, w,
                                        STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    return w->thread != NULL;
+    int ok = w->thread != NULL;
 #else
     pthread_attr_t attr;
-    if (pthread_attr_init(&attr)) return 0;
-    int ok = !pthread_attr_setstacksize(&attr, 16 << 20) &&
+    int ok = !pthread_attr_init(&attr);
+    if (ok) {
+        ok = !pthread_attr_setstacksize(&attr, 16 << 20) &&
              !pthread_create(&w->thread, &attr, array_thread, w);
-    pthread_attr_destroy(&attr);
-    return ok;
+        pthread_attr_destroy(&attr);
+    }
 #endif
+    if (!ok) stop_workers();
+    return ok;
 }
 static void worker_join(Worker *w) {
 #ifdef _WIN32
@@ -247,6 +251,7 @@ static void worker_join(Worker *w) {
 #else
     pthread_join(w->thread, NULL);
 #endif
+    stop_workers();
 }
 
 // Private descriptors of lanes that own no other object.

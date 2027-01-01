@@ -1,17 +1,18 @@
-//! Fuse the final projections, Record and consuming Update (#1189).
-//! Each site stands alone, including consecutive edits through indirect
+//! Fuse the final projections, Record and consuming Update (#1189), and the
+//! Record of scalars with the Push that appends it (#1242). Each Update site stands alone, including consecutive edits through indirect
 //! indices. All RHS computations and the original Index keep their order.
 use super::*;
 use scalar::{BORROWED, LEN, OWNER, PTR, Register};
 use version::{Lane, Row};
 
 pub(super) struct Store {
-    source: ValueId,
-    index: ValueId,
-    result: ValueId,
-    row: Row,
+    pub source: ValueId,
+    /// The element that an Update replaces. A Push appends instead.
+    index: Option<ValueId>,
+    pub result: ValueId,
+    pub row: Row,
     view: Option<ValueId>,
-    token: Option<ValueId>,
+    pub token: Option<ValueId>,
     writes: Vec<(usize, ValueId)>,
 }
 
@@ -25,7 +26,7 @@ pub(super) fn analyze(
 ) -> BTreeMap<ValueId, Store> {
     let mut stores = BTreeMap::new();
     if !f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
-        matches!(i.op, Op::Update { .. })
+        matches!(i.op, Op::Update { .. } | Op::Push(..))
             && matches!(&i.result.ty, IrTy::Array(t) if matches!(**t, IrTy::Adt(..)))
     }) {
         return stores;
@@ -52,6 +53,28 @@ pub(super) fn analyze(
             let [record, update] = pair else {
                 unreachable!()
             };
+            if let (Op::Record(fields), &Op::Push(source, value)) = (&record.op, &update.op)
+                && value == record.result.id
+                && steps[at + 1].args == [Action::Move(source), Action::Move(value)]
+                && early.get(bi).is_none_or(|e| e[at].arrays.is_empty())
+                && let Some(writes) = append(p, regs, &record.result.ty, fields)
+            {
+                // A scalarized row left its token empty, as below.
+                let consumed = steps[at].consume;
+                stores.insert(
+                    value,
+                    Store {
+                        source,
+                        index: None,
+                        result: update.result.id,
+                        row: Row::of(p, &record.result.ty).unwrap(),
+                        view: None,
+                        token: consumed.filter(|v| !reads.scalar.contains_key(v)),
+                        writes,
+                    },
+                );
+                continue;
+            }
             let (
                 Op::Record(fields),
                 Op::Update {
@@ -136,7 +159,7 @@ pub(super) fn analyze(
                 instructions[start].result.id,
                 Store {
                     source,
-                    index,
+                    index: Some(index),
                     result: update.result.id,
                     row,
                     view,
@@ -147,6 +170,24 @@ pub(super) fn analyze(
         }
     }
     stores
+}
+
+/// The registers of a row without owners, tuples included. Such an element
+/// needs no reference count and has the same depth as every other one.
+fn append(
+    p: &Program<Function>,
+    regs: &BTreeMap<ValueId, Register>,
+    ty: &IrTy,
+    fields: &[(ir::FieldId, ValueId)],
+) -> Option<Vec<(usize, ValueId)>> {
+    let row = Row::of(p, ty).filter(|row| row.refs == 0)?;
+    fields
+        .iter()
+        .map(|&(k, v)| {
+            let kind = i64::from(row.kinds[k.0]);
+            (kind != 0 && regs.get(&v)?.kind == kind).then_some((k.0, v))
+        })
+        .collect()
 }
 
 impl<M: Module> Slots<'_, '_, M> {
@@ -166,31 +207,10 @@ impl<M: Module> Slots<'_, '_, M> {
         }
     }
 
-    pub(super) fn direct_store(&mut self, store: &Store) -> Result<Block, Error> {
+    /// The buffer embeds the descriptor of `row` directly after its Header and
+    /// keeps the depth of its elements the way the compiled code expects.
+    pub(super) fn guard_buffer(&mut self, owner: Value, row: Row, fallback: Block) {
         use shiki_rt::layout::{DESC_ALIGN, DESC_DEPTH, H_DESC, LANE_WIDTH};
-        let Store {
-            source,
-            index,
-            result,
-            row,
-            view,
-            token,
-            ..
-        } = *store;
-        let fallback = self.body.b.create_block();
-        let join = self.body.b.create_block();
-        let at = self.read(index);
-        let len = self.load(source, LEN, I64);
-        let owner = self.load(source, OWNER, I64);
-        let data = self.load(source, PTR, I64);
-        let borrowed = self.load(source, BORROWED, I32);
-        let kind = self.load(source, scalar::KIND, I32);
-        let b = &mut self.body.b;
-        let array = b.ins().icmp_imm_s(IntCC::Equal, kind, 4);
-        let fits = b.ins().icmp(IntCC::UnsignedLessThan, at, len);
-        let valid = b.ins().band(array, fits);
-        self.require(valid, fallback);
-        self.require(owner, fallback);
         self.guard_row(owner, row, true, fallback);
         // ROWS buffers own their payload and embed the descriptor directly
         // after the Header. Check its depth convention even for equal strides.
@@ -208,6 +228,37 @@ impl<M: Module> Slots<'_, '_, M> {
         let ok = b.ins().band(buffer, matches);
         let ok = b.ins().band(ok, aligned);
         self.require(ok, fallback);
+    }
+
+    pub(super) fn direct_store(&mut self, store: &Store) -> Result<Block, Error> {
+        let Store {
+            source,
+            index,
+            result,
+            row,
+            view,
+            token,
+            ..
+        } = *store;
+        let Some(index) = index else {
+            return self.direct_push(store);
+        };
+        let fallback = self.body.b.create_block();
+        let join = self.body.b.create_block();
+        let at = self.read(index);
+        let len = self.load(source, LEN, I64);
+        let owner = self.load(source, OWNER, I64);
+        let data = self.load(source, PTR, I64);
+        let borrowed = self.load(source, BORROWED, I32);
+        let kind = self.load(source, scalar::KIND, I32);
+        let b = &mut self.body.b;
+        let array = b.ins().icmp_imm_s(IntCC::Equal, kind, 4);
+        let fits = b.ins().icmp(IntCC::UnsignedLessThan, at, len);
+        let valid = b.ins().band(array, fits);
+        self.require(valid, fallback);
+        self.require(owner, fallback);
+        self.guard_buffer(owner, row, fallback);
+        let flags = MemFlagsData::trusted();
         if let Some(x) = view
             && !self.loans.contains(&x)
         {

@@ -38,7 +38,7 @@ static size_t data_leased;
 static int test_pthread_create(pthread_t *t, const pthread_attr_t *a,
                                void *(*fn)(void *), void *arg) {
   extern unsigned int shiki_rt_workers_started;
-  assert(__atomic_load_n(&shiki_rt_workers_started, __ATOMIC_ACQUIRE) == 1);
+  assert(__atomic_load_n(&shiki_rt_workers_started, __ATOMIC_ACQUIRE));
   unsigned index = __atomic_fetch_add(&spawn_index, 1, __ATOMIC_RELAXED);
   if (index < 64 && (spawn_fail_mask >> index) & 1) return EAGAIN;
   size_t leased = __atomic_load_n(&data_leased, __ATOMIC_RELAXED);
@@ -904,8 +904,10 @@ int main(void) {
   skewed_tail();
   measured(root);
   nesting(root);
-  assert(workers_started());
+  // Every helper was joined, and none counts that could not start.
+  assert(spawned && !workers_started());
   contention(root);
+  assert(workers_started()); // by the threads of contention itself
   shiki_rt_finish(root, NULL, NULL, NULL, UINT32_MAX, 0);
   printf("alloc_count=%zu free_count=%zu retain_count=%zu release_count=%zu\n",
          counts.alloc_count, counts.free_count, counts.retain_count, counts.release_count);

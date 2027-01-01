@@ -1,7 +1,10 @@
 //! Version small counted loops at the first taken header edge.
 //! Keep Core IDs, poll placement and failure handling intact.
 use super::*;
-use crate::ir::opt::bounds;
+use crate::ir::opt::{
+    bounds,
+    refusal::{self, Pass, Reason},
+};
 use cranelift_frontend::Variable;
 
 mod ranges;
@@ -136,6 +139,7 @@ pub(super) struct Loop {
     pub blocks: BTreeMap<usize, Block>,
     /// Without one, the latch counts down to the next poll, see [`chunks`].
     pub chunk: Option<chunks::Chunk>,
+    pub need: Option<hoist::Need>,
 }
 
 #[derive(Default)]
@@ -150,7 +154,12 @@ pub(super) struct Arrays {
     pub row_names: BTreeMap<ValueId, ValueId>,
     /// Index and Update sites covered by the entry length guards.
     pub guarded: BTreeSet<ValueId>,
+    /// Arrays with the counter itself as an index. They have to be as long as
+    /// the bound. The guards of all other accesses name what they need.
+    pub counted: BTreeSet<ValueId>,
     pub offsets: Vec<(ValueId, Offset)>,
+    /// Further conditions, for an index that is no affine expression.
+    pub reaches: Vec<reach::Guard>,
     pub safe: BTreeSet<ValueId>,
     pub rows: BTreeMap<ValueId, Row>,
     pub carried: BTreeMap<ValueId, ValueId>,
@@ -197,13 +206,14 @@ pub(super) fn reads_only(p: &Program<Function>, f: &Function, plan: &abi::Frame)
     };
     let preds = bounds::predecessors(f);
     let loops = bounds::loop_headers(f, &preds, true);
+    let facts = reach::Facts::new(f, &literals, &proofs);
     control_flow(f).0.iter().all(|&(_, header)| {
         simd::dot(f, header).is_none()
             && loops.iter().any(|l| {
                 l.header == header
                     && !l.byte_bound
-                    && candidate(p, f, l, &preds, &regs, plan, &proofs, &literals)
-                        .is_some_and(|(_, arrays)| arrays.scalar_reads())
+                    && candidate(p, f, l, &preds, &regs, plan, &proofs, &literals, &facts)
+                        .is_ok_and(|(_, arrays)| arrays.scalar_reads())
             })
     })
 }
@@ -217,7 +227,8 @@ pub(super) const FUNCTION_BUDGET: usize = 256;
 
 /// What one copy takes from [`FUNCTION_BUDGET`], for either kind of loop:
 /// its instructions, the fields of its virtual records, four for each guard
-/// beyond those of a plain buffer and two for each buffer (ADR 0445).
+/// beyond those of a plain buffer and two for each buffer (ADR 0445). Literals
+/// are free: most of them become an immediate operand.
 pub(super) fn cost(
     f: &Function,
     blocks: impl IntoIterator<Item = usize>,
@@ -225,8 +236,9 @@ pub(super) fn cost(
     guards: usize,
     buffers: usize,
 ) -> usize {
-    let ops = blocks.into_iter().map(|i| f.blocks[i].instructions.len());
-    ops.sum::<usize>() + fields + guards * 4 + buffers * 2
+    let ops = blocks.into_iter().flat_map(|i| &f.blocks[i].instructions);
+    let ops = ops.filter(|i| !matches!(i.op, Op::Literal(_))).count();
+    ops + fields + guards * 4 + buffers * 2
 }
 
 /// `budget` keeps what the copies found here leave for general loops.
@@ -243,6 +255,8 @@ pub(super) fn analyze(
     frameless: bool,
     plan: &abi::Frame,
     proofs: &Proofs,
+    need: impl Fn(&[usize]) -> Option<hoist::Need>,
+    facts: &reach::Facts<'_>,
 ) -> BTreeMap<usize, Loop> {
     let mut found = BTreeMap::new();
     if !f
@@ -251,29 +265,67 @@ pub(super) fn analyze(
         .flat_map(|b| &b.instructions)
         .any(|i| matches!(i.op, Op::Index(..) | Op::Update { .. }))
     {
+        refuse_all(f, Pass::CountedLoop, "no-array-access", |_| false);
         return found;
     }
     let preds = bounds::predecessors(f);
-    for l in bounds::loop_headers(f, &preds, proofs.enabled) {
-        if l.byte_bound || dots.contains_key(&l.header) {
+    let headers = bounds::loop_headers(f, &preds, proofs.enabled);
+    // A branch on `i < n` in a join looks like a header too, e.g. after an `if`.
+    // Only a target of a back edge is a loop, and only the report has to know.
+    let report = refusal::enabled();
+    let looped = if report {
+        loop_headers(f)
+    } else {
+        BTreeSet::new()
+    };
+    refuse_all(f, Pass::CountedLoop, "not-counted", |h| {
+        dots.contains_key(&h) || headers.iter().any(|l| l.header == h)
+    });
+    for l in &headers {
+        let refuse = |reason| {
+            if looped.contains(&l.header) {
+                refuse(f, Pass::CountedLoop, l.header, reason);
+            }
+        };
+        if dots.contains_key(&l.header) {
             continue;
         }
-        let Some((chain, arrays)) = candidate(p, f, &l, &preds, regs, plan, proofs, literals)
-        else {
+        if found.len() == MAX_COPIES {
+            if !report {
+                break;
+            }
+            refuse("copy-limit");
             continue;
+        }
+        if l.byte_bound {
+            refuse("byte-bound");
+            continue;
+        }
+        let (chain, arrays) = match candidate(p, f, l, &preds, regs, plan, proofs, literals, facts)
+        {
+            Ok(found) => found,
+            Err(reason) => {
+                refuse(reason);
+                continue;
+            }
         };
         if frameless && !arrays.scalar_reads() {
+            refuse("frameless");
             continue;
         }
         let cost = cost(
             f,
             chain.iter().copied(),
             arrays.rows.values().map(|r| r.count).sum(),
-            arrays.offsets.len(),
+            arrays.offsets.len() + arrays.reaches.len(),
             arrays.lanes.len(),
         );
         if cost > *budget {
+            refuse("copy-budget");
             continue;
+        }
+        if looped.contains(&l.header) {
+            refusal::accept(Pass::CountedLoop);
         }
         *budget -= cost;
         let accesses = chain
@@ -301,6 +353,7 @@ pub(super) fn analyze(
                 inclusive: inclusive.is_some(),
                 step: inclusive.unwrap_or(Argument::Literal(1)),
                 entered: true,
+                limited: l.array.is_some() || !arrays.counted.is_empty(),
             };
             let blocks = chain.iter().copied().collect();
             chunks::Chunk::new(f, b, l.header, &[latch], blocks, range)
@@ -318,15 +371,82 @@ pub(super) fn analyze(
                 latch,
                 generic: arrays.write.is_empty().then(|| b.create_block()),
                 blocks: chain.iter().map(|&i| (i, b.create_block())).collect(),
+                need: need(&chain),
                 arrays,
                 chunk,
             },
         );
-        if found.len() == MAX_COPIES {
-            break;
-        }
     }
     found
+}
+
+/// Report that the loop at `header` runs only in its original form.
+pub(super) fn refuse(f: &Function, pass: Pass, header: usize, reason: Reason) {
+    refusal::refuse(pass, reason, || {
+        let at = f.blocks[header].span;
+        (true, format!("b{header}@{}:{}", at.file, at.start))
+    });
+}
+
+/// The headers of the loops that the entry reaches.
+fn loop_headers(f: &Function) -> BTreeSet<usize> {
+    refusal::working();
+    control_flow(f).0.iter().map(|&(_, to)| to).collect()
+}
+
+/// The same for every loop header except those of `skip`.
+pub(super) fn refuse_all(f: &Function, pass: Pass, reason: Reason, skip: impl Fn(usize) -> bool) {
+    if refusal::enabled() {
+        for header in loop_headers(f).into_iter().filter(|&h| !skip(h)) {
+            refuse(f, pass, header, reason);
+        }
+    }
+}
+
+/// What kind of index defeats [`ranges::Ranges::guard`].
+fn index_reason(f: &Function, index: ValueId) -> Reason {
+    use ir::intrinsic::Intrinsic;
+    refusal::explain(|| {
+        let mut ops = f.blocks.iter().flat_map(|b| &b.instructions);
+        match ops.find(|i| i.result.id == index).map(|i| &i.op) {
+            Some(Op::CheckedRem(..) | Op::Intrinsic(Intrinsic::IntBitAnd, _)) => "modular-index",
+            _ => "index-not-affine",
+        }
+    })
+}
+
+/// Whether a record has both scalars and references, e.g. an Int and a String.
+fn mixed_row(p: &Program<Function>, ty: &IrTy) -> bool {
+    refusal::working();
+    Row::layout(p, ty, true).is_some_and(|row| row.refs != 0)
+}
+
+/// An update whose value is not in registers.
+fn boxed_store(p: &Program<Function>, array: &IrTy) -> Reason {
+    refusal::explain(|| match array {
+        IrTy::Array(item) if mixed_row(p, item) => "mixed-row-write",
+        _ => "boxed-store",
+    })
+}
+
+/// A read of an element that has no [`lane`].
+pub(super) fn boxed_read(p: &Program<Function>, ty: &IrTy) -> Reason {
+    refusal::explain(|| {
+        if mixed_row(p, ty) {
+            "mixed-row-read"
+        } else {
+            "boxed-element"
+        }
+    })
+}
+
+/// What keeps an operation out of a copy, which has only registers.
+pub(super) fn operation_reason(op: &Op) -> Reason {
+    match op {
+        Op::Call { .. } => "non-leaf-call",
+        Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..) => "effect",
+        _ => "boxed-operation",
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -339,17 +459,18 @@ fn candidate(
     plan: &abi::Frame,
     proofs: &Proofs,
     literals: &BTreeMap<ValueId, i64>,
-) -> Option<(Vec<usize>, Arrays)> {
+    facts: &reach::Facts<'_>,
+) -> Result<(Vec<usize>, Arrays), Reason> {
     let h = &f.blocks[l.header];
     let Exit::Branch {
         condition, then_, ..
-    } = &h.terminator.as_ref()?.kind
+    } = &h.terminator.as_ref().unwrap().kind
     else {
-        return None;
+        return Err("header-shape");
     };
     // The upper bound must be invariant once dispatch succeeds. Each
     // mutable array is updated in place, preserving its length.
-    let (cmp, rest) = h.instructions.split_last()?;
+    let (cmp, rest) = h.instructions.split_last().ok_or("header-shape")?;
     let invariant = match rest {
         [] => true,
         [i] if i.result.id == l.bound => match i.op {
@@ -365,7 +486,7 @@ fn candidate(
         || h.params.iter().any(|p| p.id == l.bound)
         || !regs.contains_key(&l.bound)
     {
-        return None;
+        return Err("bound-not-invariant");
     }
     // The unique-predecessor chain includes exceptional edges. No edge inside
     // it can close a cycle, so nothing polls before the first Index, and the
@@ -373,46 +494,72 @@ fn candidate(
     let mut chain = vec![l.header];
     let mut next = l.body;
     while next != l.header {
-        let prev = *chain.last()?;
-        if chain.len() == MAX_BLOCKS || next <= prev || preds[next] != [prev] {
-            return None;
+        let prev = *chain.last().unwrap();
+        if chain.len() == MAX_BLOCKS {
+            return Err("too-many-blocks");
+        }
+        if next <= prev || preds[next] != [prev] {
+            return Err("irregular-control-flow");
         }
         chain.push(next);
-        let Exit::Jump(edge) = &f.blocks[next].terminator.as_ref()?.kind else {
+        let exit = &f.blocks[next].terminator.as_ref().unwrap().kind;
+        let Exit::Jump(edge) = exit else {
             // Enum switches use the exclusive, unit-stride length proof.
             // Inclusive loops need the Bool-specific guards below.
-            return (proofs.enabled && matches!(cmp.op, Op::Compare(ir::core::Compare::Lt, ..)))
-                .then(|| switch_loop(p, f, l, regs, plan, chain))?;
+            return match exit {
+                Exit::Switch { .. } => (proofs.enabled
+                    && matches!(cmp.op, Op::Compare(ir::core::Compare::Lt, ..)))
+                .then(|| switch_loop(p, f, l, regs, plan, chain))
+                .flatten()
+                .ok_or("switch-shape"),
+                Exit::Branch { .. } => Err("forward-branch"),
+                _ => Err("early-exit"),
+            };
         };
         next = edge.target.0;
     }
-    let Exit::Jump(back) = &f.blocks[*chain.last()?].terminator.as_ref()?.kind else {
-        return None;
+    let Exit::Jump(back) = &f.blocks[*chain.last().unwrap()]
+        .terminator
+        .as_ref()
+        .unwrap()
+        .kind
+    else {
+        return Err("header-shape");
     };
     let incoming = |id| {
         back.args
             .get(h.params.iter().position(|p| p.id == id)?)
             .copied()
     };
-    let increment = incoming(l.counter)?;
-    let &(_, stride) = l.increments.iter().find(|(id, _)| *id == increment)?;
+    let increment = incoming(l.counter).ok_or("counter-step")?;
+    let &(_, stride) = l
+        .increments
+        .iter()
+        .find(|(id, _)| *id == increment)
+        .ok_or("counter-step")?;
     let mut arrays = Arrays::default();
     arrays.safe.insert(increment);
+    // The first index that needs its dynamic check, for the report.
+    let mut unguarded = None;
     let mut targets = BTreeSet::new();
     for d in h.params.iter().filter(|p| !regs.contains_key(&p.id)) {
         if !plan.rc_elision {
-            return None;
+            return Err("ownership-disabled");
         }
         if let Some(row) = Row::of(p, &d.ty) {
-            if row.refs != 0 || arrays.carried.len() == MAX_BUFFERS {
-                return None;
+            if row.refs != 0 {
+                return Err("mixed-row-state");
             }
-            arrays.carried.insert(d.id, incoming(d.id)?);
+            if arrays.carried.len() == MAX_BUFFERS {
+                return Err("buffer-limit");
+            }
+            let value = incoming(d.id).ok_or("boxed-loop-state")?;
+            arrays.carried.insert(d.id, value);
             arrays.rows.insert(d.id, row);
         } else if matches!(d.ty, IrTy::Array(_)) && targets.len() < MAX_BUFFERS {
             targets.insert(d.id);
         } else {
-            return None;
+            return Err("boxed-loop-state");
         }
     }
     // Track each Move chain separately. A back-edge permutation would
@@ -433,25 +580,35 @@ fn candidate(
     if matches!(cmp.op, Op::Compare(ir::core::Compare::Le, ..)) {
         // Never read a body definition before it is available, or treat
         // another loop-carried parameter as an invariant step.
-        arrays.inclusive_stride = Some(ranges.argument(stride)?);
+        let stride = ranges.argument(stride).ok_or("counter-step")?;
+        arrays.inclusive_stride = Some(stride);
     }
+    let body = chain.iter().copied().collect();
+    let length = |_| None;
+    let mut scope = reach::Scope::new(facts, l.header, &body, true, &length);
     let mut ops = 0;
     for &bi in &chain {
         let block = &f.blocks[bi];
         let bp = &plan.blocks[bi];
         ops += block.instructions.len();
-        if ops > MAX_OPS
-            || block.unwind.is_some()
-            || block.params.len() > 12
-            || !bp.tokens.is_empty()
-            || bp.exits.iter().any(|e| !e.acquire.is_empty())
-            || block.params.iter().any(|p| {
-                !regs.contains_key(&p.id)
-                    && !current.contains_key(&p.id)
-                    && !arrays.rows.contains_key(&p.id)
-            })
-        {
-            return None;
+        if ops > MAX_OPS {
+            return Err("too-many-operations");
+        }
+        if block.unwind.is_some() {
+            return Err("handler");
+        }
+        if block.params.len() > 12 {
+            return Err("too-many-values");
+        }
+        if !bp.tokens.is_empty() || bp.exits.iter().any(|e| !e.acquire.is_empty()) {
+            return Err("reuse-token");
+        }
+        if block.params.iter().any(|p| {
+            !regs.contains_key(&p.id)
+                && !current.contains_key(&p.id)
+                && !arrays.rows.contains_key(&p.id)
+        }) {
+            return Err("boxed-loop-state");
         }
         if bi == l.header {
             continue;
@@ -464,7 +621,7 @@ fn candidate(
                 .is_some_and(|t| !arrays.rows.contains_key(&t.slot))
                 || step.consume.is_some_and(|v| !arrays.rows.contains_key(&v))
             {
-                return None;
+                return Err("reuse-token");
             }
             match &i.op {
                 &Op::Update {
@@ -472,24 +629,32 @@ fn candidate(
                     index,
                     value,
                 } => {
-                    let root = current.remove(&source)?;
-                    if (source != root && arrays.row_names.get(&source) != Some(&root))
-                        || step.args.first() != Some(&Action::Move(source))
-                        || !(regs.contains_key(&value) || arrays.rows.contains_key(&value))
-                        || !ranges.guard(root, index, d, &mut arrays)
+                    let root = current.remove(&source).ok_or("array-from-outside")?;
+                    if source != root && arrays.row_names.get(&source) != Some(&root) {
+                        return Err("repeated-update");
+                    }
+                    if step.args.first() != Some(&Action::Move(source)) {
+                        return Err("shared-update");
+                    }
+                    if !(regs.contains_key(&value) || arrays.rows.contains_key(&value)) {
+                        return Err(boxed_store(p, &i.result.ty));
+                    }
+                    if !(ranges.guard(root, index, d, &mut arrays)
+                        || proofs.enabled && scope.index(root, index, bi))
                     {
-                        return None;
+                        return Err(index_reason(f, index));
                     }
                     let IrTy::Array(ty) = &i.result.ty else {
-                        return None;
+                        return Err("element-type");
                     };
-                    let lane = lane(p, ty)?;
+                    let lane = lane(p, ty).ok_or("element-type")?;
                     if let Lane::Row(row) = lane {
                         if row.refs != 0 {
-                            return None;
+                            return Err("mixed-row-write");
                         }
                         arrays.row_names.insert(d, root);
                     }
+                    arrays.guarded.insert(d);
                     arrays.write.insert(root);
                     arrays.lanes.insert(root, lane);
                     current.insert(d, root);
@@ -499,7 +664,7 @@ fn candidate(
                     // Use its root for bounds and never hoist such a read.
                     let a = if let Some(&root) = arrays.row_names.get(&a) {
                         if current.get(&a) != Some(&root) || step.last_borrows.contains(&a) {
-                            return None;
+                            return Err("stale-array");
                         }
                         root
                     } else {
@@ -507,21 +672,27 @@ fn candidate(
                             && (locals.contains(&a) || step.last_borrows.contains(&a)))
                             || arrays.write.contains(&a)
                         {
-                            return None;
+                            return Err("loop-local-array");
                         }
                         a
                     };
-                    let lane = lane(p, &i.result.ty)?;
-                    let guarded = ranges.guard(a, k, d, &mut arrays);
+                    let lane = lane(p, &i.result.ty).ok_or_else(|| boxed_read(p, &i.result.ty))?;
+                    let guarded = ranges.guard(a, k, d, &mut arrays)
+                        || proofs.enabled && scope.index(a, k, bi);
+                    if guarded {
+                        arrays.guarded.insert(d);
+                    } else {
+                        unguarded.get_or_insert(k);
+                    }
                     if let Lane::Row(row) = lane {
                         if !guarded {
                             if !targets.is_empty() || !arrays.carried.is_empty() {
-                                return None;
+                                return Err(index_reason(f, k));
                             }
                             arrays.indirect.insert(d);
                         }
                         if row.refs != 0 && targets.contains(&a) {
-                            return None;
+                            return Err("mixed-row-write");
                         }
                         arrays.rows.insert(d, row);
                         if !targets.contains(&a)
@@ -529,12 +700,12 @@ fn candidate(
                         {
                             arrays.invariants.insert(d, (a, arg));
                         }
-                    } else if !regs.contains_key(&d)
-                        || (!guarded && arrays.projections.contains_key(&a))
-                    {
+                    } else if !regs.contains_key(&d) {
+                        return Err("boxed-element");
+                    } else if !guarded && arrays.projections.contains_key(&a) {
                         // A hoisted view has no physical Slot to pass to the
                         // scalar diagnostic helper on a failed dynamic index.
-                        return None;
+                        return Err(index_reason(f, k));
                     }
                     arrays.lanes.insert(a, lane);
                 }
@@ -552,9 +723,9 @@ fn candidate(
                     arrays.projections.insert(d, (*x, k.0));
                 }
                 Op::Record(fields) if fields.iter().all(|(_, v)| regs.contains_key(v)) => {
-                    let row = Row::of(p, &i.result.ty)?;
+                    let row = Row::of(p, &i.result.ty).ok_or("element-type")?;
                     if row.refs != 0 {
-                        return None;
+                        return Err("mixed-row-write");
                     }
                     arrays.rows.insert(d, row);
                 }
@@ -578,11 +749,11 @@ fn candidate(
                 {
                     ranges.arithmetic(i, &mut arrays);
                 }
-                _ => return None,
+                op => return Err(operation_reason(op)),
             }
         }
-        let Exit::Jump(e) = &block.terminator.as_ref()?.kind else {
-            return None;
+        let Exit::Jump(e) = &block.terminator.as_ref().unwrap().kind else {
+            return Err("irregular-control-flow");
         };
         let mut forwarded = Vec::new();
         for (&arg, param) in e.args.iter().zip(&f.blocks[e.target.0].params) {
@@ -591,15 +762,22 @@ fn candidate(
                 continue;
             }
             if !bp.exits[0].args.contains(&Action::Move(arg)) {
-                return None;
+                return Err("shared-update");
             }
             if arrays.carried.get(&param.id) == Some(&arg) && arrays.rows.contains_key(&arg) {
                 continue;
             }
-            forwarded.push((param.id, current.remove(&arg)?));
+            let root = current.remove(&arg).ok_or("array-permutation")?;
+            forwarded.push((param.id, root));
         }
         current.extend(forwarded);
     }
+    if proofs.enabled {
+        scope.safe.extend(arrays.safe.iter().copied());
+        scope.all_arithmetic(f, chain.iter().skip(1).copied());
+    }
+    arrays.reaches = scope.guards;
+    arrays.safe.extend(scope.safe);
     // The header edge releases dead Slots *before* dispatch. A record
     // overwritten unconditionally may be live only on the zero-trip exit.
     // Check every owner dispatch will load, including the parent Slot of a
@@ -614,42 +792,55 @@ fn candidate(
             !inputs.contains(owner)
         })
     {
-        return None;
+        return Err("dead-owner");
     }
     if arrays
         .projections
         .keys()
         .any(|v| !arrays.lanes.contains_key(v))
-        || arrays.lanes.is_empty()
-        || arrays.lanes.len() > MAX_BUFFERS
-        || targets != arrays.write
-        || targets.iter().any(|v| current.get(v) != Some(v))
-        || arrays.guarded.is_empty()
-        || arrays
-            .carried
-            .values()
-            .any(|arg| !arrays.rows.contains_key(arg))
     {
-        return None;
+        return Err("unread-array-field");
+    }
+    if arrays.lanes.is_empty() {
+        return Err("no-array-access");
+    }
+    if arrays.lanes.len() > MAX_BUFFERS {
+        return Err("buffer-limit");
+    }
+    if targets != arrays.write {
+        return Err("array-not-updated");
+    }
+    if targets.iter().any(|v| current.get(v) != Some(v)) {
+        return Err("array-permutation");
+    }
+    if arrays.guarded.is_empty() {
+        return Err(unguarded.map_or("index-not-affine", |k| index_reason(f, k)));
+    }
+    if arrays
+        .carried
+        .values()
+        .any(|arg| !arrays.rows.contains_key(arg))
+    {
+        return Err("boxed-loop-state");
     }
     if arrays.inclusive_stride.is_some()
         && (targets.len() != 1
             || arrays.lanes.len() != 1
-            || !matches!(arrays.lanes.get(targets.first()?), Some(Lane::Bool)))
+            || !matches!(arrays.lanes.values().next(), Some(Lane::Bool)))
     {
-        return None;
+        return Err("inclusive-bound");
     }
     let original = targets.is_empty()
         && arrays.lanes.len() == 1
         && l.array.is_some_and(|a| arrays.lanes.contains_key(&a));
     if !proofs.enabled {
         if !original || !arrays.rows.is_empty() || !arrays.offsets.is_empty() {
-            return None;
+            return Err("bce-disabled");
         }
         arrays.guarded.clear();
         arrays.safe.clear();
     }
-    Some((chain, arrays))
+    Ok((chain, arrays))
 }
 
 // A single read-only match can fan out to scalar arms and rejoin at
@@ -711,6 +902,7 @@ fn switch_loop(
                     arrays.lanes.insert(a, Lane::Row(row));
                     arrays.rows.insert(value, row);
                     arrays.guarded.insert(value);
+                    arrays.counted.insert(a);
                 } else if !scalar::inlined(i, plan, regs)
                     || !ir::seq::operands(&i.op)
                         .iter()
@@ -786,6 +978,9 @@ pub(super) fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
 pub(super) enum Version<'a> {
     Counted(&'a Loop),
     General(&'a general::Region),
+    /// No facts about arrays: [`translate`] emits these blocks like the
+    /// original ones, only without depth checks.
+    Hoisted(&'a hoist::Copy),
 }
 
 impl<'a> Version<'a> {
@@ -793,13 +988,14 @@ impl<'a> Version<'a> {
         match self {
             Self::Counted(l) => &l.blocks,
             Self::General(r) => &r.blocks,
+            Self::Hoisted(c) => &c.blocks,
         }
     }
 
     pub fn counted(self) -> Option<&'a Loop> {
         match self {
             Self::Counted(l) => Some(l),
-            Self::General(_) => None,
+            Self::General(_) | Self::Hoisted(_) => None,
         }
     }
 }
@@ -827,6 +1023,8 @@ pub(super) struct Promotion {
     pub invariants: BTreeSet<ValueId>,
     pub indirect: BTreeSet<ValueId>,
     pub fallback: Option<Block>,
+    /// The limit has room for every inlined call of this copy, see [`hoist`].
+    pub room: bool,
 }
 
 impl Promotion {

@@ -106,6 +106,8 @@ If a pass explains the change, the metric returns to the old value with the pass
 
 An intended increase is accepted with `update-budgets`. Give the reason and the diff of `budgets.json` in the pull request.
 
+On Linux, `binary_bytes` depends on the C compiler: builds prefer Clang and otherwise use GCC, whose runtime is larger. Its budget stays at the GCC size, so that `check` passes with both. `update-budgets` writes the size of the local compiler, so restore `binary_bytes` and `cc` if that was Clang. The other metrics are the same with both.
+
 ## Measurements
 
 `record` first runs the same probes as the gate. If one compiler fails the probe of a case, the case has no times and no verdict. Then:

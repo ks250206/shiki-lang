@@ -495,6 +495,17 @@ pub(super) fn projections(
     tuple_reads(p, f, regs, &mut reads);
     let mut arrays = BTreeMap::new();
     for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+        // A tuple of scalars has the same rows as a record of them, but its
+        // projections never pass through a view (#1242).
+        if let Op::Index(_, index) = i.op
+            && regs.contains_key(&index)
+            && let IrTy::Adt(id, _) = &i.result.ty
+            && p.adts[id.0].item.name == shiki_syntax::TUPLE
+            && version::Row::of(p, &i.result.ty)
+                .is_some_and(|row| !row.kinds[..row.count].contains(&0))
+        {
+            reads.scalar.insert(i.result.id, Vec::new());
+        }
         if let Op::Index(source, index) = i.op
             && regs.contains_key(&index)
             && record(p, &i.result.ty)
@@ -509,7 +520,7 @@ pub(super) fn projections(
             arrays.insert(i.result.id, (source, fields.len()));
         }
     }
-    if arrays.is_empty() {
+    if arrays.is_empty() && reads.scalar.is_empty() {
         return reads;
     }
     let mut call_budget = 256;

@@ -181,6 +181,9 @@ impl<M: Module> Slots<'_, '_, M> {
         callee: usize,
         failure: Block,
     ) -> Result<(), Error> {
+        if self.promoted.room {
+            return Ok(());
+        }
         let done = self.without_room();
         self.body.announce(row);
         let code = self.body.cold_enter(callee)?;
@@ -199,7 +202,9 @@ impl<M: Module> Slots<'_, '_, M> {
         real: usize,
     ) -> Result<(), Error> {
         let real = real.max(keep);
-        if self.room.is_some() && real < path.len() {
+        if self.promoted.room && real < path.len() {
+            self.leave_inline(root, &path[..real], keep);
+        } else if self.room.is_some() && real < path.len() {
             let done = self.without_room();
             for depth in (real..path.len()).rev() {
                 let parent = path[..depth].last().map_or(root, |id| id.0);
@@ -219,12 +224,13 @@ impl<M: Module> Slots<'_, '_, M> {
             return;
         }
         let frames = self.frames.clone();
-        let room = self.room.unwrap();
         let b = &mut self.body.b;
-        let enter = b.create_block();
         let done = b.create_block();
-        b.ins().brif(room, enter, &[], done, &[]);
-        b.switch_to_block(enter);
+        if !self.promoted.room {
+            let enter = b.create_block();
+            b.ins().brif(self.room.unwrap(), enter, &[], done, &[]);
+            b.switch_to_block(enter);
+        }
         let calls = frames.calls.iter().map(|&(row, id)| (Some(row), id));
         for (row, id) in frames.own.map(|id| (None, id)).into_iter().chain(calls) {
             if let Some(row) = row {

@@ -1,0 +1,925 @@
+//! Opt-in report of the native optimizations that were refused (#1238).
+//!
+//! `SHIKI_NATIVE_OPT_REPORT=1` writes one line of JSON per native module to
+//! stderr. Any other value is a file that receives the line at its end, and
+//! an unset, empty or `0` value disables the report. It only reads what the
+//! passes decide, so neither the decisions nor the code depend on it.
+//!
+//! A pass names its reason as a constant where it gives up. The report is the
+//! only reader. Without one, [`refuse`] and the others test a flag and return:
+//! work for the report alone belongs in their closures, in [`explain`] or behind
+//! [`enabled`]. The emitted code is never involved.
+//!
+//! The passes reach the report of their module through the thread, in a
+//! [`Scope`]. Between the optimizer and the code generator, the verified program
+//! owns it, so several modules can be between the two.
+//!
+//! A pass may look at a function again, e.g. SROA after bounds elimination. Each
+//! [`enter`] then starts over, so the counts describe the last decision.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::{File, TryLockError},
+    io::{self, Write},
+    sync::{Mutex, OnceLock, PoisonError},
+    time::{Duration, Instant},
+};
+
+pub const REPORT_ENV: &str = "SHIKI_NATIVE_OPT_REPORT";
+
+/// Why a pass gave up, in kebab case.
+pub(crate) type Reason = &'static str;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Pass {
+    /// Call sites, by caller (`inline.rs`).
+    Inline,
+    /// Groups of connected aggregates (`sroa.rs`).
+    Sroa,
+    /// Functions that keep a Slot frame (`slots/direct.rs`).
+    DirectCall,
+    /// Records at direct call boundaries (`slots/fields.rs`).
+    Fields,
+    /// Loops without a counted copy (`slots/version.rs`).
+    CountedLoop,
+    /// Loops without a general copy (`slots/general.rs`).
+    GeneralLoop,
+}
+
+const PASSES: [(Pass, &str); 6] = [
+    (Pass::Inline, "inline"),
+    (Pass::Sroa, "sroa"),
+    (Pass::DirectCall, "direct-call"),
+    (Pass::Fields, "fields"),
+    (Pass::CountedLoop, "counted-loop"),
+    (Pass::GeneralLoop, "general-loop"),
+];
+
+#[derive(Clone, Debug, Default)]
+struct Entry {
+    name: String,
+    accepted: usize,
+    /// (reason, subject, whether the site is in a loop) and its count.
+    refused: BTreeMap<(Reason, String, bool), usize>,
+}
+
+/// What the passes decided about one module.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Report {
+    entries: BTreeMap<(Pass, usize), Entry>,
+    /// The function that each pass is looking at.
+    current: BTreeMap<Pass, usize>,
+    /// Name, spent units and limit of each shared budget.
+    budgets: BTreeMap<&'static str, (usize, usize)>,
+}
+
+thread_local! {
+    /// The report of the innermost [`Scope`].
+    static REPORT: RefCell<Option<Box<Report>>> = const { RefCell::new(None) };
+    /// Replaces the environment variable on this thread.
+    static CAPTURED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+fn destination(value: Option<OsString>) -> Option<OsString> {
+    value.filter(|v| !v.is_empty() && v != "0")
+}
+
+/// Read once per process. Compilation must not depend on a later change.
+fn requested() -> Option<&'static OsString> {
+    static SINK: OnceLock<Option<OsString>> = OnceLock::new();
+    SINK.get_or_init(|| destination(std::env::var_os(REPORT_ENV)))
+        .as_ref()
+}
+
+/// Whether the environment asks for a report. A cached artifact has none.
+pub fn is_requested() -> bool {
+    requested().is_some()
+}
+
+/// Whether the passes on this thread should explain themselves.
+#[inline]
+pub(crate) fn enabled() -> bool {
+    REPORT.with_borrow(Option::is_some)
+}
+
+/// Work that only a report needs. The tests count it, because there must be none
+/// without a report.
+#[inline]
+pub(crate) fn working() {
+    #[cfg(test)]
+    tests::WORK.set(tests::WORK.get() + 1);
+}
+
+/// Change the report of the module, if there is one.
+fn with(f: impl FnOnce(&mut Report)) {
+    REPORT.with_borrow_mut(|r| {
+        if let Some(r) = r {
+            working();
+            f(r);
+        }
+    });
+}
+
+/// `pass` starts to look at function `id`.
+pub(crate) fn enter(pass: Pass, id: usize, name: &str) {
+    with(|r| {
+        r.current.insert(pass, id);
+        let name = name.to_owned();
+        r.entries.insert(
+            (pass, id),
+            Entry {
+                name,
+                ..Entry::default()
+            },
+        );
+    });
+}
+
+fn update(pass: Pass, f: impl FnOnce(&mut Entry)) {
+    with(|r| {
+        let id = r.current.get(&pass).copied();
+        if let Some(entry) = id.and_then(|id| r.entries.get_mut(&(pass, id))) {
+            f(entry);
+        }
+    });
+}
+
+/// `site` tells whether the refused site is in a loop, and its subject, e.g. a
+/// callee, a type or a loop header.
+pub(crate) fn refuse(pass: Pass, reason: Reason, site: impl FnOnce() -> (bool, String)) {
+    if enabled() {
+        let (looped, subject) = site();
+        update(pass, |e| {
+            *e.refused.entry((reason, subject, looped)).or_default() += 1;
+        });
+    }
+}
+
+/// A reason that takes work to find. Without a report nobody reads it.
+pub(crate) fn explain(reason: impl FnOnce() -> Reason) -> Reason {
+    if enabled() {
+        working();
+        reason()
+    } else {
+        "unexplained"
+    }
+}
+
+pub(crate) fn accept(pass: Pass) {
+    update(pass, |e| e.accepted += 1);
+}
+
+/// [`refuse`] for a pass that looks at all functions together.
+pub(crate) fn refuse_in(pass: Pass, id: usize, reason: Reason, subject: impl FnOnce() -> String) {
+    with(|r| {
+        r.current.insert(pass, id);
+    });
+    refuse(pass, reason, || (false, subject()));
+}
+
+pub(crate) fn accept_in(pass: Pass, id: usize) {
+    with(|r| {
+        r.current.insert(pass, id);
+    });
+    accept(pass);
+}
+
+/// Forget what succeeded in all functions, because `pass` starts over.
+pub(crate) fn withdraw(pass: Pass) {
+    with(|r| {
+        for (_, e) in r.entries.iter_mut().filter(|((p, _), _)| *p == pass) {
+            e.accepted = 0;
+        }
+    });
+}
+
+/// Forget the refusals of the current function, but not what succeeded. A pass
+/// that repeats itself reports what its last round left.
+pub(crate) fn restart(pass: Pass) {
+    update(pass, |e| e.refused.clear());
+}
+
+/// Return to function `id` after others, and forget its refusals like
+/// [`restart`]. The inliner looks at the loops of a function one by one.
+pub(crate) fn revisit(pass: Pass, id: usize) {
+    with(|r| {
+        r.current.insert(pass, id);
+    });
+    restart(pass);
+}
+
+/// Keep the report for [`restore`], because a pass may undo its next steps.
+pub(crate) fn save() -> Option<Box<Report>> {
+    REPORT.with_borrow(|r| {
+        r.as_ref().map(|r| {
+            working();
+            r.clone()
+        })
+    })
+}
+
+/// Forget what the passes reported since [`save`].
+pub(crate) fn restore(saved: Option<Box<Report>>) {
+    if let Some(saved) = saved {
+        with(|r| *r = *saved);
+    }
+}
+
+pub(crate) fn budget(name: &'static str, spent: usize, limit: usize) {
+    with(|r| {
+        r.budgets.insert(name, (spent, limit));
+    });
+}
+
+/// The passes on this thread report here until the scope ends, and then to the
+/// scope around it. Dropped early, as on an error, it discards its report.
+pub(crate) struct Scope(Option<Box<Report>>);
+
+/// Continue `report`, or start one. This does nothing unless one is requested.
+pub(crate) fn scope(report: Option<Box<Report>>) -> Scope {
+    let active = requested().is_some() || CAPTURED.with_borrow(Option::is_some);
+    Scope(REPORT.replace(active.then(|| report.unwrap_or_default())))
+}
+
+impl Scope {
+    /// End the scope and keep its report for a later one.
+    pub(crate) fn take(self) -> Option<Box<Report>> {
+        REPORT.take()
+    }
+
+    /// End the scope and write its report.
+    pub(crate) fn finish(self) {
+        let Some(report) = REPORT.take() else {
+            return;
+        };
+        let mut line = render(&report);
+        line.push('\n');
+        let captured =
+            CAPTURED.with_borrow_mut(|out| out.as_mut().map(|out| out.push_str(&line)).is_some());
+        if !captured && let Some(to) = requested() {
+            write(to, &line);
+        }
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        REPORT.set(self.0.take());
+    }
+}
+
+/// Write a whole line. A line can exceed what the system writes at once, so
+/// threads wait for a mutex, and processes for an advisory lock on the
+/// destination. A report that cannot be written must not fail the build.
+fn write(to: &OsString, line: &str) {
+    static LINE: Mutex<()> = Mutex::new(());
+    let _line = LINE.lock().unwrap_or_else(PoisonError::into_inner);
+    if to == "1" {
+        let mut stderr = io::stderr().lock();
+        let _locked = reopen_stderr().inspect(lock);
+        let _ = stderr.write_all(line.as_bytes());
+        return;
+    }
+    let file = File::options()
+        .create(true)
+        .append(true)
+        // Windows does not lock a handle that can only append.
+        .read(cfg!(windows))
+        .open(to);
+    let written = file.and_then(|mut f| {
+        lock(&f);
+        f.write_all(line.as_bytes())
+    });
+    if let Err(e) = written {
+        // Unlike `eprintln!`, this does not panic if stderr fails too.
+        let _ = writeln!(io::stderr(), "{REPORT_ENV}: {}: {e}", to.display());
+    }
+}
+
+/// Wait for the other writers of `file`, and exclude them until it is closed.
+/// Some destinations have no lock, and a caller such as `flock log shiki build`
+/// can hold this one until the build ends. Write the line then all the same.
+fn lock(file: &File) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while matches!(file.try_lock(), Err(TryLockError::WouldBlock)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A second handle of stderr, only to lock it. Processes inherit one handle of
+/// stderr, and a lock on that would belong to all of them.
+fn reopen_stderr() -> Option<File> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Do not wait for the reader of a pipe that is gone.
+        const O_NONBLOCK: i32 = 0o4000;
+        let mut options = File::options();
+        options.append(true).custom_flags(O_NONBLOCK);
+        options.open("/proc/self/fd/2").ok()
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    None
+}
+
+/// One line with sorted keys. Equal inputs give equal bytes.
+fn render(report: &Report) -> String {
+    use serde_json::{Map, Value, json};
+    let mut passes = Map::new();
+    for (pass, name) in PASSES {
+        let entries = || {
+            let all = report.entries.iter();
+            all.filter(move |((p, _), _)| *p == pass).map(|(_, e)| e)
+        };
+        let mut reasons = BTreeMap::<Reason, usize>::new();
+        for ((reason, ..), n) in entries().flat_map(|e| &e.refused) {
+            *reasons.entry(reason).or_default() += n;
+        }
+        passes.insert(
+            name.to_owned(),
+            json!({
+                "accepted": entries().map(|e| e.accepted).sum::<usize>(),
+                "refused": reasons.values().sum::<usize>(),
+                "reasons": reasons,
+            }),
+        );
+    }
+    let functions: Vec<_> = report
+        .entries
+        .iter()
+        .filter(|(_, e)| e.accepted > 0 || !e.refused.is_empty())
+        .map(|((pass, id), e)| {
+            let refusals: Vec<_> = e
+                .refused
+                .iter()
+                .map(|((reason, subject, looped), count)| {
+                    json!({"reason": reason, "subject": subject, "loop": looped, "count": count})
+                })
+                .collect();
+            json!({
+                "pass": PASSES.iter().find(|(p, _)| p == pass).unwrap().1,
+                "function": e.name,
+                "id": id,
+                "accepted": e.accepted,
+                "refusals": refusals,
+            })
+        })
+        .collect();
+    let budgets: BTreeMap<_, _> = report
+        .budgets
+        .iter()
+        .map(|(name, (spent, limit))| (name, json!({"spent": spent, "limit": limit})))
+        .collect();
+    let mut out = Map::new();
+    out.insert("schema".into(), Value::from("shiki-native-opt-report/1"));
+    out.insert("passes".into(), passes.into());
+    out.insert("budgets".into(), json!(budgets));
+    out.insert("functions".into(), functions.into());
+    Value::Object(out).to_string()
+}
+
+/// Run `f` and return the reports of the modules it compiled on this thread,
+/// one per line, instead of writing them.
+pub fn capture<T>(f: impl FnOnce() -> T) -> (T, String) {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURED.set(self.0.take());
+        }
+    }
+    let restore = Restore(CAPTURED.replace(Some(String::new())));
+    let out = f();
+    let text = CAPTURED.take().unwrap_or_default();
+    drop(restore);
+    (out, text)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::{check, ir, native_codegen};
+    use serde_json::Value;
+    use std::{
+        cell::Cell,
+        process::{Command, Output, Stdio},
+    };
+
+    thread_local! {
+        /// How often the passes worked for a report on this thread.
+        pub(super) static WORK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// `greedy` spends the budget of one caller, and the others that of the
+    /// module.
+    fn exhausted() -> String {
+        let steps = "    y = (y * 31 + x) % 1009\n".repeat(12);
+        let mut src = format!("fn leaf(x: Int) -> Int {{\n    let mut y = x\n{steps}    y\n}}\n");
+        let calls = |n| "    s = leaf(s)\n".repeat(n);
+        let mut main = String::new();
+        for (name, n) in [("greedy".into(), 12)]
+            .into_iter()
+            .chain((0..60).map(|i| (format!("f{i}"), 2)))
+        {
+            src += &format!(
+                "fn {name}(x: Int) -> Int {{\n    let mut s = x\n{}    s\n}}\n",
+                calls(n)
+            );
+            main += &format!("    s = {name}(s)\n");
+        }
+        src + "fn main() {\n    let mut s = 1\n" + &main + "    assert s < 1009\n}\n"
+    }
+
+    const LARGE: &str = "
+struct Wide { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int }
+fn turn(w: Wide, n: Int) -> Wide {
+    if n == 0 { return w }
+    let v = turn(w, n - 1)
+    Wide { a: v.j, b: v.a, c: v.b, d: v.c, e: v.d, f: v.e, g: v.f, h: v.g, i: v.h, j: v.i }
+}
+fn main() {
+    let w = turn(Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 }, 4)
+    assert w.a + w.b == 15
+}
+";
+
+    const BRANCHING: &str = "
+fn clipped(xs: Array[Int]) -> Int {
+    let mut s = 0
+    for i in 0..<xs.len() {
+        if xs[i] > 2 { s = s + xs[i] } else { s = s - 1 }
+    }
+    s
+}
+fn main() { assert clipped([1, 2, 3, 4]) == 5 }
+";
+
+    const MIXED: &str = "
+struct Row { id: Int, links: Array[Int] }
+struct Name { id: Int, text: String }
+fn renumber(rows: Array[Row]) -> Array[Row] {
+    let mut out = rows
+    for i in 0..<out.len() { out[i] = Row { id: i * 2, links: out[i].links } }
+    out
+}
+fn total(names: Array[Name]) -> Int {
+    let mut s = 0
+    for i in 0..<names.len() { s = s + names[i].id }
+    s
+}
+fn main() {
+    let rows = renumber([Row { id: 1, links: [] }, Row { id: 1, links: [0] }])
+    assert rows[1].id == 2
+    assert total([Name { id: 1, text: \"a\" }, Name { id: 2, text: \"b\" }]) == 3
+}
+";
+
+    /// The join after the `if` compares a parameter with a length, as the
+    /// header of a counted loop does.
+    const ACYCLIC: &str = "
+fn pick(xs: Array[Int], n: Int) -> Int {
+    let i = if n > 2 { 0 } else { 1 }
+    if i < xs.len() { return xs[i] }
+    -1
+}
+fn main() { assert pick([4, 3], 3) == 4 }
+";
+
+    /// `Pair` is split in the first round, and then the frame of `turn` is too
+    /// large for a direct call. No function is left for a second selection.
+    const OVERSIZED: &str = "
+struct Wide { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int }
+struct Pair { a: Int, b: Int }
+fn turn(w: Wide, p: Pair, n: Int) -> Wide {
+    if n == 0 { return w }
+    let v = turn(w, Pair { a: p.b, b: p.a }, n - 1)
+    Wide { a: v.j + p.a, b: v.a, c: v.b, d: v.c, e: v.d, f: v.e, g: v.f, h: v.g, i: v.h, j: v.i }
+}
+fn main() {
+    let w = turn(Wide { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 }, Pair { a: 1, b: 2 }, 4)
+    assert w.a > 0
+}
+";
+
+    /// Only records of scalars have lanes, and `Color` is an enum.
+    const TICKET: &str = "
+enum Color { Red, Green, Blue }
+struct Ticket { c: Color, n: Int }
+fn read(t: Ticket, n: Int) -> Int {
+    if n == 0 { return t.n }
+    read(t, n - 1) + 1
+}
+fn main() { assert read(Ticket { c: Color.Red, n: 3 }, 4) == 7 }
+";
+
+    const PROBE: &str = "
+fn count(n: Int) -> Map[Int, Int] {
+    let mut m: Map[Int, Int] = Map.new()
+    for i in 0..<n { m = m.insert(i % 7, m.get(i % 7).unwrap_or(0) + 1) }
+    m
+}
+fn apply(f: fn(Int) -> Int, x: Int) -> Int { f(x) }
+fn main() {
+    let m = count(20)
+    let g = if m.len() > 3 { fn(x: Int) { x + 1 } } else { fn(x: Int) { x + 2 } }
+    assert apply(g, 1) == 2
+}
+";
+
+    fn lower(src: &str) -> ir::Program<ir::core::Function> {
+        let ast = if src.contains("Map[") {
+            let prelude = [ir::prelude::MODULE.into()];
+            let name = |_, name: &str| (0, name.into());
+            let load = |_, _: &str, _| Ok(ir::prelude::stage0().into());
+            shiki_syntax::load_package_with(src, &prelude, name, load)
+        } else {
+            shiki_syntax::parse(src)
+        };
+        let ast = ast.unwrap();
+        let checked = check(&ast).unwrap();
+        ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap()
+    }
+
+    fn emit(verified: &ir::Verified<'_>) -> Vec<u8> {
+        native_codegen::verified_object(verified, |_, _| Ok(vec![0])).unwrap()
+    }
+
+    fn object(src: &str) -> Vec<u8> {
+        let mut core = lower(src);
+        emit(&ir::opt::verify_aot(&mut core, &ir::opt::OptConfig::all()).unwrap())
+    }
+
+    fn report(src: &str) -> Value {
+        let (_, text) = capture(|| object(src));
+        assert_eq!(text.lines().count(), 1, "{text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Sum of `count` over the refusals of `function` in `pass`.
+    fn count(report: &Value, pass: &str, function: &str, reason: &str) -> u64 {
+        let functions = report["functions"].as_array().unwrap();
+        functions
+            .iter()
+            .filter(|f| f["pass"] == pass && f["function"] == function)
+            .flat_map(|f| f["refusals"].as_array().unwrap())
+            .filter(|r| r["reason"] == reason)
+            .map(|r| r["count"].as_u64().unwrap())
+            .sum()
+    }
+
+    #[test]
+    fn exhausted_inline_budgets_are_counted() {
+        let r = report(&exhausted());
+        // Two copies fit in a caller, and then it has 10 calls left.
+        assert_eq!(count(&r, "inline", "greedy", "caller-budget"), 10, "{r}");
+        assert_eq!(count(&r, "inline", "f0", "module-reserve"), 0, "{r}");
+        assert_eq!(count(&r, "inline", "f59", "module-reserve"), 2, "{r}");
+        // An attempt to take every call comes first. Once undone, it leaves no
+        // count, and each call is either accepted or refused once.
+        let site = |name| {
+            let mut all = r["functions"].as_array().unwrap().iter();
+            let f = all.find(|f| f["pass"] == "inline" && f["function"] == name);
+            f.unwrap()["accepted"].as_u64().unwrap()
+        };
+        assert_eq!(["greedy", "f0", "f59"].map(site), [2, 2, 0], "{r}");
+        let budget = &r["budgets"]["inline-program"];
+        let [spent, limit] = ["spent", "limit"].map(|k| budget[k].as_u64().unwrap());
+        // A reserve of 1/8 remains for the leaves of later callers.
+        assert!((limit * 3 / 4..=limit * 7 / 8).contains(&spent), "{budget}");
+        // The totals are the sums of the functions.
+        let functions = r["functions"].as_array().unwrap();
+        let inline = || functions.iter().filter(|f| f["pass"] == "inline");
+        let accepted: u64 = inline().map(|f| f["accepted"].as_u64().unwrap()).sum();
+        assert_eq!(r["passes"]["inline"]["accepted"], accepted);
+        let refused: u64 = inline()
+            .flat_map(|f| f["refusals"].as_array().unwrap())
+            .map(|r| r["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(r["passes"]["inline"]["refused"], refused);
+    }
+
+    #[test]
+    fn a_large_scalar_struct_keeps_its_box() {
+        let r = report(LARGE);
+        assert!(count(&r, "fields", "turn", "field-count") > 0, "{r}");
+        assert_eq!(r["passes"]["fields"]["accepted"], 0);
+        assert_eq!(count(&r, "sroa", "turn", "returned"), 1, "{r}");
+        assert_eq!(count(&r, "inline", "turn", "recursive"), 1, "{r}");
+        // The same program with a record that fits has no such refusal.
+        let small = "
+struct Pair { a: Int, b: Int }
+fn turn(w: Pair, n: Int) -> Pair {
+    if n == 0 { return w }
+    let v = turn(w, n - 1)
+    Pair { a: v.b, b: v.a }
+}
+fn main() { assert turn(Pair { a: 1, b: 2 }, 3).a == 2 }
+";
+        let r = report(small);
+        assert_eq!(count(&r, "fields", "turn", "field-count"), 0, "{r}");
+        assert!(r["passes"]["fields"]["accepted"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn a_branch_defeats_the_counted_copy() {
+        let r = report(BRANCHING);
+        let counted = count(&r, "counted-loop", "clipped", "forward-branch");
+        assert_eq!(counted, 1, "{r}");
+        assert_eq!(r["passes"]["general-loop"]["accepted"], 1);
+        let site = r["functions"].as_array().unwrap().iter();
+        let site = site.flat_map(|f| f["refusals"].as_array().unwrap());
+        let site = site.clone().find(|r| r["reason"] == "forward-branch");
+        assert_eq!(site.unwrap()["loop"], true);
+    }
+
+    #[test]
+    fn a_row_with_a_reference_is_mixed() {
+        let r = report(MIXED);
+        let written = count(&r, "counted-loop", "renumber", "mixed-row-write");
+        assert_eq!(written, 1, "{r}");
+        let read = count(&r, "counted-loop", "total", "mixed-row-read");
+        assert_eq!(read, 1, "{r}");
+    }
+
+    #[test]
+    fn a_branch_without_a_loop_refuses_no_loop() {
+        let r = report(ACYCLIC);
+        // The test is void if nothing in `pick` resembles a counted loop.
+        let core = lower(ACYCLIC);
+        let pick = core.functions.iter();
+        let pick = pick.clone().find(|f| f.signature.item.name == "pick");
+        let preds = ir::opt::bounds::predecessors(pick.unwrap());
+        let headers = ir::opt::bounds::loop_headers(pick.unwrap(), &preds, true);
+        assert_eq!(headers.len(), 1);
+        for pass in ["counted-loop", "general-loop"] {
+            assert_eq!(r["passes"][pass]["refused"], 0, "{r}");
+            assert_eq!(r["passes"][pass]["accepted"], 0, "{r}");
+        }
+        let functions = r["functions"].as_array().unwrap().iter();
+        let mut sites = functions.flat_map(|f| f["refusals"].as_array().unwrap());
+        assert!(sites.all(|site| site["loop"] == false), "{r}");
+    }
+
+    #[test]
+    fn a_rejected_layout_leaves_no_split_fields() {
+        let r = report(OVERSIZED);
+        assert_eq!(count(&r, "direct-call", "turn", "stack-budget"), 1, "{r}");
+        assert_eq!(r["passes"]["direct-call"]["accepted"], 0, "{r}");
+        assert_eq!(r["passes"]["fields"]["accepted"], 0, "{r}");
+        let functions = r["functions"].as_array().unwrap().iter();
+        let mut fields = functions.filter(|f| f["pass"] == "fields");
+        assert!(fields.all(|f| f["accepted"] == 0), "{r}");
+        // The record that never fits still says why.
+        assert!(count(&r, "fields", "turn", "field-count") > 0, "{r}");
+    }
+
+    #[test]
+    fn a_record_with_an_enum_is_reported() {
+        let r = report(TICKET);
+        assert!(r["passes"]["direct-call"]["accepted"].as_u64().unwrap() > 0);
+        assert!(count(&r, "fields", "read", "not-a-record") > 0, "{r}");
+        let functions = r["functions"].as_array().unwrap().iter();
+        let fields = functions.filter(|f| f["pass"] == "fields");
+        let mut subjects = fields.flat_map(|f| f["refusals"].as_array().unwrap());
+        // The enum itself was never a candidate.
+        assert!(subjects.all(|s| s["subject"] == "Ticket"), "{r}");
+    }
+
+    #[test]
+    fn a_preserved_probe_has_a_known_target() {
+        let r = report(PROBE);
+        let probes = count(&r, "inline", "count", "preserved-probe");
+        assert_eq!(probes, 1, "{r}");
+        assert_eq!(count(&r, "inline", "count", "unresolved-target"), 0, "{r}");
+        // A parameter can be any closure, so that call is no probe.
+        assert_eq!(count(&r, "inline", "apply", "unresolved-target"), 1, "{r}");
+        assert_eq!(count(&r, "inline", "apply", "preserved-probe"), 0, "{r}");
+    }
+
+    #[test]
+    fn an_unreachable_block_keeps_the_aggregates() {
+        let src = "
+struct Pair { a: Int, b: Int }
+fn first(n: Int) -> Int {
+    let p = Pair { a: n, b: 2 }
+    if 1 < 2 { return p.a }
+    p.b
+}
+fn main() { assert first(3) == 3 }
+";
+        let run = |config| {
+            let mut core = lower(src);
+            let (_, text) = capture(|| emit(&ir::opt::verify_aot(&mut core, &config).unwrap()));
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        let all = ir::opt::OptConfig::all();
+        let r = run(all.disable(ir::opt::OptPass::UnreachableBlocks));
+        assert_eq!(count(&r, "sroa", "first", "unreachable-block"), 1, "{r}");
+        let r = run(all);
+        assert_eq!(count(&r, "sroa", "first", "unreachable-block"), 0, "{r}");
+    }
+
+    #[test]
+    fn modules_can_be_verified_before_the_first_is_emitted() {
+        let config = ir::opt::OptConfig::all();
+        let sources = [&exhausted(), OVERSIZED];
+        let expected = sources.map(|src| capture(|| object(src)).1);
+        // Each has both halves, and no other module has the same.
+        for (text, turn) in expected.iter().zip([0, 1]) {
+            let r: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(count(&r, "inline", "turn", "recursive"), turn, "{r}");
+            assert_eq!(count(&r, "direct-call", "turn", "stack-budget"), turn);
+            let accepted = r["passes"]["inline"]["accepted"].as_u64().unwrap();
+            assert_eq!(accepted > 0, turn == 0, "{r}");
+            assert!(r["budgets"]["inline-program"].is_object(), "{r}");
+        }
+        let [mut a, mut b] = sources.map(lower);
+        let (_, text) = capture(|| {
+            let a = ir::opt::verify_aot(&mut a, &config).unwrap();
+            let b = ir::opt::verify_aot(&mut b, &config).unwrap();
+            emit(&a);
+            emit(&b);
+            // The report stays with its module, in any order and again.
+            emit(&a);
+        });
+        assert_eq!(
+            text,
+            [&*expected[0], &expected[1], &expected[0]].concat(),
+            "the optimizer and the code generator describe different modules"
+        );
+        assert!(!enabled());
+    }
+
+    #[test]
+    fn a_disabled_report_costs_no_work() {
+        let all = [&exhausted(), LARGE, BRANCHING, MIXED, ACYCLIC, OVERSIZED];
+        for src in all.into_iter().chain([TICKET, PROBE]) {
+            WORK.set(0);
+            object(src);
+            assert_eq!(WORK.get(), 0);
+            // Neither a site nor a reason is computed.
+            refuse(Pass::Sroa, "none", || unreachable!());
+            refuse_in(Pass::Fields, 0, "none", || unreachable!());
+            explain(|| unreachable!());
+            capture(|| object(src));
+            assert!(WORK.get() > 0);
+        }
+    }
+
+    #[test]
+    fn a_report_is_deterministic_and_changes_no_code() {
+        let all = [&exhausted(), LARGE, BRANCHING, MIXED, ACYCLIC, OVERSIZED];
+        for src in all.into_iter().chain([TICKET, PROBE]) {
+            let plain = object(src);
+            let (first, one) = capture(|| object(src));
+            let (second, two) = capture(|| object(src));
+            assert!(plain == first && first == second);
+            assert_eq!(one, two);
+            assert!(one.starts_with("{") && one.ends_with("}\n"));
+        }
+    }
+
+    #[test]
+    fn values_of_the_variable() {
+        let to = |v: &str| destination(Some(v.into()));
+        assert_eq!(destination(None), None);
+        assert_eq!(to(""), None);
+        assert_eq!(to("0"), None);
+        assert_eq!(to("1"), Some("1".into()));
+        assert_eq!(to("report.json"), Some("report.json".into()));
+    }
+
+    /// The child of [`the_variable_controls_the_output`].
+    #[test]
+    #[ignore = "subprocess helper"]
+    fn compile_in_child() {
+        object(BRANCHING);
+        object(MIXED);
+    }
+
+    fn helper(name: &str, value: Option<&std::ffi::OsStr>) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", &format!("ir::opt::refusal::tests::{name}")]);
+        command
+            .args(["--ignored", "--nocapture"])
+            .env_remove(REPORT_ENV);
+        if let Some(value) = value {
+            command.env(REPORT_ENV, value);
+        }
+        command
+    }
+
+    fn child(value: Option<&std::ffi::OsStr>) -> Output {
+        let out = helper("compile_in_child", value).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        out
+    }
+
+    #[test]
+    fn the_variable_controls_the_output() {
+        for off in [None, Some("".as_ref()), Some("0".as_ref())] {
+            let out = child(off);
+            assert!(out.stderr.is_empty(), "{out:?}");
+            assert!(!String::from_utf8_lossy(&out.stdout).contains("schema"));
+        }
+        let expected: String = [BRANCHING, MIXED]
+            .map(|src| capture(|| object(src)).1)
+            .concat();
+        let out = child(Some("1".as_ref()));
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), expected);
+
+        let name = format!("shiki-opt-report-{}.json", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(&path, "kept\n").unwrap();
+        let out = child(Some(path.as_os_str()));
+        let text = std::fs::read_to_string(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert_eq!(text.unwrap(), format!("kept\n{expected}"));
+    }
+
+    /// More than a pipe or a page takes at once.
+    const LINE: usize = 49_000;
+    const WRITERS: usize = 4;
+    const LINES: usize = 25;
+
+    /// The child of the two tests of concurrent writers.
+    #[test]
+    #[ignore = "subprocess helper"]
+    fn write_in_child() {
+        std::thread::scope(|s| {
+            for k in 0..WRITERS {
+                s.spawn(move || {
+                    let letter = char::from(b'a' + k as u8).to_string();
+                    let line = letter.repeat(LINE) + "\n";
+                    for _ in 0..LINES {
+                        write(requested().unwrap(), &line);
+                    }
+                });
+            }
+        });
+    }
+
+    fn assert_whole_lines(text: &str) {
+        assert_eq!(text.lines().count(), WRITERS * WRITERS * LINES);
+        for line in text.lines() {
+            assert_eq!(line.len(), LINE);
+            assert!(line.bytes().all(|b| b == line.as_bytes()[0]));
+        }
+    }
+
+    #[test]
+    fn concurrent_lines_of_a_file_stay_whole() {
+        let name = format!("shiki-opt-lines-{}.json", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&path);
+        let mut command = helper("write_in_child", Some(path.as_os_str()));
+        command.stdout(Stdio::null());
+        let children: Vec<_> = (0..WRITERS).map(|_| command.spawn().unwrap()).collect();
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        let text = std::fs::read_to_string(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_whole_lines(&text.unwrap());
+    }
+
+    /// All processes inherit one pipe, as from a parallel build.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_lines_of_stderr_stay_whole() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut command = helper("write_in_child", Some("1".as_ref()));
+        command.stdout(Stdio::null()).stderr(writer);
+        let children: Vec<_> = (0..WRITERS).map(|_| command.spawn().unwrap()).collect();
+        // The command owns the last writer of this process.
+        drop(command);
+        let mut text = String::new();
+        io::Read::read_to_string(&mut reader, &mut text).unwrap();
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        assert_whole_lines(&text);
+    }
+
+    /// Neither the destination nor stderr takes a byte.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_report_without_any_output_does_not_fail() {
+        for to in ["/dev/full", "/nonexistent/report.json", "1"] {
+            let full = File::options().write(true).open("/dev/full").unwrap();
+            let mut command = helper("compile_in_child", Some(to.as_ref()));
+            let out = command.stderr(full).output().unwrap();
+            assert!(out.status.success(), "{to}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+    }
+}

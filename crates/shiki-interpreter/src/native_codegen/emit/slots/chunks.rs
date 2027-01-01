@@ -47,7 +47,7 @@ pub(super) struct Chunk {
     entered: bool,
     /// The loop is entered at its first iteration and counts by one, so its
     /// chunks end exactly at `stop`. That cannot wrap, because the bound is at
-    /// most the length of an array.
+    /// most the length of an array (see [`Range::limited`]).
     exact: bool,
 }
 
@@ -59,6 +59,9 @@ pub(super) struct Range {
     pub step: version::Argument,
     /// The header is not entered from outside. Its first test has succeeded.
     pub entered: bool,
+    /// The bound is at most the length of an array, so no counter gets near
+    /// the end of Int. An index such as `i & 15` says nothing about the bound.
+    pub limited: bool,
 }
 
 impl Chunk {
@@ -89,6 +92,7 @@ impl Chunk {
                 end: b.create_block(),
                 entered: range.entered,
                 exact: range.entered
+                    && range.limited
                     && !range.inclusive
                     && matches!(range.step, version::Argument::Literal(1)),
             })
@@ -167,6 +171,11 @@ pub(super) fn plain(
         }
     }
     found
+}
+
+/// The chunk of the loop around a block. Innermost loops are disjoint.
+pub(super) fn around(chunks: &BTreeMap<usize, Chunk>, block: usize) -> Option<&Chunk> {
+    chunks.values().find(|c| c.blocks.contains(&block))
 }
 
 type Definitions<'a> = BTreeMap<ValueId, (usize, Option<&'a Op>)>;
@@ -250,6 +259,7 @@ fn range(
         inclusive,
         step: version::Argument::Literal(step?),
         entered: false,
+        limited: false,
     })
 }
 
