@@ -1,6 +1,6 @@
 ---
 title: Roadmap & Development Plan
-description: Completed milestones through v0.15.0, the v0.16.0 plan, and future work across scientific computing, ML, plotting, and standard libraries.
+description: Completed milestones through v0.15.1, the v0.16.0 plan, and future work across scientific computing, ML, plotting, and standard libraries.
 ---
 
 ## Current Status and the v0.16.0 Plan
@@ -16,6 +16,7 @@ Following ADR 0317's transition to SemVer 0.x, the following milestones are comp
 - **`0.14.2`** extended scientific computing and data formats on JavaScript and WasmGC, added postfix `.await` and trait effect parameters, and sped up startup, `shiki check`, and SQLite.
 - **`0.14.3`** sped up Native and Wasm loops, reduced JavaScript bundle sizes, and added array operators and dependency overrides.
 - **`0.15.0`** moved all JavaScript output to verified Core IR and retired the AST emitter, reduced the Stage 2 compiler from 7,126 to 6,218 Core functions, and sped up Native code and JSON encoding. `BigInt` keys now sort numerically on every target. See [ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md) and the [release notes](../status/).
+- **`0.15.1`** sped up Native records, arrays, heaps, text and JSON decoding. Programs with tasks no longer pay for atomic reference counts while only one task can run, and Linux builds prefer Clang for the C runtime. The Stage 2 compiler stays at 6,218 Core functions. See [Epic #1248](https://github.com/ks250206/shiki-lang/issues/1248) and the [release notes](../status/).
 
 ### Next Milestone: `0.16.0` ([Epic #1201](https://github.com/ks250206/shiki-lang/issues/1201))
 
