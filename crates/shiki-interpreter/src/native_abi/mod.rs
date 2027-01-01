@@ -14,7 +14,9 @@ use crate::ir::{Adt, IrTy, Shape, TypeParamId, Verified};
 use std::fmt;
 use std::str::FromStr;
 
-pub(crate) fn is_map(p: &crate::ir::Program<crate::ir::core::Function>, ty: &IrTy) -> bool {
+type Core = crate::ir::Program<crate::ir::core::Function>;
+
+pub(crate) fn is_map(p: &Core, ty: &IrTy) -> bool {
     matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
         "<prelude>::WgMap" | "std::wasmgc_prelude::WgMap"))
 }
@@ -276,8 +278,8 @@ pub fn is_builtin_result_adt(adt: &Adt) -> bool {
 /// Whether `program` is the output of `native_codegen::ad`, which appends its
 /// adapters to the functions of the source. Its tracked bodies keep the tape
 /// index of an F64 beside the word, where an inline payload has no room.
-fn differentiated(program: &Verified<'_>) -> bool {
-    let last = program.program().functions.last();
+fn differentiated(program: &Core) -> bool {
+    let last = program.functions.last();
     last.is_some_and(|f| {
         let name = &f.signature.item.name;
         name.starts_with("@ad.") || name.starts_with("@tensor.map.")
@@ -287,7 +289,7 @@ fn differentiated(program: &Verified<'_>) -> bool {
 /// The payload lane of a scalar which an immediate `Option` or `Result` can
 /// hold. The tag of an all-unit enum is no such scalar: its Slot also needs the
 /// variant name, for which the inline Slot of ABI v4 has no field.
-fn inline_scalar(program: &Verified<'_>, ty: &IrTy) -> Option<Option<Scalar>> {
+fn inline_scalar(program: &Core, ty: &IrTy) -> Option<Option<Scalar>> {
     Some(match ty {
         IrTy::Unit => None,
         IrTy::Bool => Some(Scalar::U8),
@@ -318,11 +320,17 @@ fn wider_scalar(a: Option<Scalar>, b: Option<Scalar>) -> Option<Scalar> {
     })
 }
 
+/// Whether every value of this type has an owner, so that an `Option` or a
+/// `Result` can keep it without a box of its own.
 pub fn is_non_null_heap_payload(program: &Verified<'_>, ty: &IrTy) -> bool {
+    non_null_heap_payload(program.program(), ty)
+}
+
+fn non_null_heap_payload(program: &Core, ty: &IrTy) -> bool {
     match ty {
         IrTy::String | IrTy::Array(_) => true,
         IrTy::Adt(id, _) => {
-            let Some(adt) = program.program().adts.get(id.0) else {
+            let Some(adt) = program.adts.get(id.0) else {
                 return false;
             };
             if is_builtin_option_adt(adt) || is_builtin_result_adt(adt) {
@@ -396,6 +404,11 @@ impl Repr {
     }
 
     pub fn of_with(program: &Verified<'_>, ty: &IrTy, option_repr: bool) -> Option<Self> {
+        Self::of_core(program.program(), ty, option_repr)
+    }
+
+    /// The same for a type of verified Core.
+    pub(crate) fn of_core(program: &Core, ty: &IrTy, option_repr: bool) -> Option<Self> {
         Some(match ty {
             IrTy::Unit => Self::Unit,
             IrTy::Bool => Self::Number(Scalar::U8),
@@ -411,12 +424,12 @@ impl Repr {
             IrTy::Function(..) => Self::Closure,
             IrTy::Dyn(..) => Self::Dyn,
             IrTy::Adt(id, args) => {
-                let adt = program.program().adts.get(id.0)?;
+                let adt = program.adts.get(id.0)?;
                 if option_repr && is_builtin_option_adt(adt) && args.len() == 1 {
                     if let Some(s) = inline_scalar(program, &args[0]) {
                         return Some(Self::InlineOption(s));
                     }
-                    if is_non_null_heap_payload(program, &args[0]) {
+                    if non_null_heap_payload(program, &args[0]) {
                         return Some(Self::NicheOption);
                     }
                 }
@@ -429,8 +442,8 @@ impl Repr {
                             return Some(Self::InlineResult(wider_scalar(a, b)));
                         }
                         (a, b)
-                            if (a.is_some() || is_non_null_heap_payload(program, &args[0]))
-                                && (b.is_some() || is_non_null_heap_payload(program, &args[1])) =>
+                            if (a.is_some() || non_null_heap_payload(program, &args[0]))
+                                && (b.is_some() || non_null_heap_payload(program, &args[1])) =>
                         {
                             return Some(Self::UnboxedResult);
                         }

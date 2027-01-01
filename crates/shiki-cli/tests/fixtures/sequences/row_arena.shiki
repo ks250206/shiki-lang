@@ -1,0 +1,66 @@
+// #1256: rows of scalars that a recursion without a frame appends and
+// replaces. `kept` makes every write copy the array first.
+struct Node { item: Int, left: Int, right: Int }
+struct Wide { a: Int, b: F64, c: Bool, d: Char, e: Int, f: F64 }
+
+fn grow(mut nodes: Array[Node], item: Int, depth: Int) -> (Array[Node], Int) {
+  let at = nodes.len()
+  nodes = nodes.push(Node { item, left: -1, right: -1 })
+  if depth > 0 {
+    let (a, left) = grow(nodes, item * 2, depth - 1)
+    let (b, right) = grow(a, item * 2 + 1, depth - 1)
+    nodes = b
+    nodes[at] = Node { item, left, right }
+  }
+  (nodes, at)
+}
+
+fn total(nodes: Array[Node], at: Int) -> Int {
+  let n = nodes[at]
+  let mut sum = n.item
+  if n.left >= 0 { sum += total(nodes, n.left) * 3 }
+  if n.right >= 0 { sum += total(nodes, n.right) }
+  sum % 1000003
+}
+
+fn paint(mut rows: Array[Wide], n: Int) -> Array[Wide] {
+  if n == 0 {
+    return rows
+  }
+  let k = n % rows.len()
+  let old = rows[k]
+  rows[k] = Wide { a: old.a + n, b: -old.b, c: !old.c, d: old.d, e: old.e, f: 0.0 / old.f }
+  paint(rows, n - 1)
+}
+
+fn snapshots(mut rows: Array[Wide], n: Int, mut kept: Array[Array[Wide]]) -> Array[Array[Wide]] {
+  if n == 0 {
+    return kept.push(rows)
+  }
+  kept = kept.push(rows)
+  rows[n % 2] = Wide { a: n, b: 1.5, c: true, d: '水', e: n * n, f: -0.0 }
+  snapshots(rows, n - 1, kept)
+}
+
+fn poke(mut nodes: Array[Node], at: Int, n: Int) -> Array[Node] {
+  if n == 0 {
+    return nodes
+  }
+  nodes[at] = Node { item: n, left: 10 / (n - 1), right: at }
+  poke(nodes, at, n - 1)
+}
+
+fn main() effects { Console } {
+  let (nodes, root) = grow([], 1, 9)
+  let kept = nodes
+  println((nodes.len(), total(nodes, root), nodes[1], nodes[1022]))
+  let (more, top) = grow(nodes, 5, 3)
+  println((more.len(), total(more, top), kept.len(), kept == nodes, more == nodes))
+  let wide = Wide { a: 1, b: 0.0, c: false, d: 'x', e: 9, f: 0.0 }
+  let rows = [wide, Wide { a: 7, b: 0.0, c: false, d: 'x', e: 9, f: 0.0 }, Wide { a: 1, b: 0.0, c: false, d: '雪', e: 9, f: 0.0 }]
+  println(paint(rows, 100))
+  println(rows)
+  println(snapshots(rows, 4, []))
+  // The division traps after five writes to an array that main still holds.
+  println(poke(nodes, 3, 6))
+}

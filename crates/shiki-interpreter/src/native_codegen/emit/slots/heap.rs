@@ -227,6 +227,7 @@ pub(super) fn convention(
         result,
         borrowed,
         registers: false,
+        framed: None,
         heap: Some(
             Layout {
                 values,
@@ -263,15 +264,44 @@ pub(super) const BUDGET: usize = 768;
 pub(super) const SINGLE_BUDGET: usize = 2048;
 const OVERHEAD: usize = 320;
 
+/// The words which the call `i` holds at once beside its operands: whatever it
+/// loads from Slots and boxes for the arguments, or else gets as its result.
+/// `width` tells how many words of a value exist anyway.
+fn loaded(
+    i: &Instruction,
+    calls: &[Result<DirectCall, Exclusion>],
+    width: impl Fn(&ValueId) -> usize,
+) -> usize {
+    let Op::Call {
+        target: Callee::Direct(id),
+        args,
+        ..
+    } = &i.op
+    else {
+        return 0;
+    };
+    let Some(Ok(call)) = calls.get(id.0) else {
+        return 0;
+    };
+    let more = |(v, pass): (&ValueId, &Pass)| pass.lanes().count().saturating_sub(width(v));
+    let passed: usize = args.iter().zip(&call.params).map(more).sum();
+    passed.max(more((&i.result.id, &call.result)))
+}
+
 /// The native stack that one activation of a framed function may need. Its
-/// boxes live in Slots, but the scalars do not, nor do unboxed records.
+/// boxes live in Slots, but the scalars do not, nor do unboxed records. Every
+/// word which crosses a private boundary is in a register or spilled as well,
+/// until the entry has stored it in a Slot, and from the Slot to the call.
 pub(super) fn framed_stack(
     f: &Function,
+    own: Option<&DirectCall>,
     shapes: &fields::Shapes,
     calls: &[Result<DirectCall, Exclusion>],
 ) -> usize {
     let mut widths = BTreeMap::new();
     let (mut area, mut outgoing) = (0, 0);
+    // These only name the words of their fields once more.
+    let unread = depth::unread(f);
     for b in &f.blocks {
         for d in b
             .params
@@ -279,6 +309,7 @@ pub(super) fn framed_stack(
             .chain(b.instructions.iter().map(|i| &i.result))
         {
             let words = match (&d.ty, shapes.get(&d.id)) {
+                (_, Some(_)) if unread.contains(&d.id) => continue,
                 (_, Some(shape)) => shape.len(),
                 (IrTy::Int | IrTy::Bool | IrTy::Char | IrTy::F64 | IrTy::F32, _) => 1,
                 _ => continue,
@@ -301,13 +332,16 @@ pub(super) fn framed_stack(
         }
     }
     let total = |words: usize| OVERHEAD + 8 * (words + area + outgoing);
-    let all = total(widths.values().sum());
+    let width = |v: &ValueId| widths.get(v).copied().unwrap_or(0);
+    let incoming = own.map_or(0, |call| call.lanes().count());
+    let code = f.blocks.iter().flat_map(|b| &b.instructions);
+    let passed = code.map(|i| loaded(i, calls, width)).max().unwrap_or(0);
+    let all = total(incoming.max(widths.values().sum::<usize>() + passed));
     if all <= BUDGET {
         return all;
     }
-    let width = |v: &ValueId| widths.get(v).copied().unwrap_or(0);
     let live_in = ir::seq::live_in(f, |v| widths.contains_key(&v));
-    let mut most = 0;
+    let mut most = incoming;
     for block in &f.blocks {
         let mut live: BTreeSet<_> = ir::successors(block)
             .into_iter()
@@ -325,7 +359,7 @@ pub(super) fn framed_stack(
                     words += width(&v);
                 }
             }
-            most = most.max(words);
+            most = most.max(words + loaded(inst, calls, width));
             if live.remove(&d) {
                 words -= width(&d);
             }
@@ -408,6 +442,10 @@ impl Layout {
                 }
             }
         }
+        // These only name the words of their fields once more.
+        let unread = depth::unread(f).into_iter();
+        let virtuals = unread.filter(|v| matches!(self.values.get(v), Some(Pass::Fields(_))));
+        widths.extend(virtuals.map(|v| (v, 0)));
         let fixed = OVERHEAD + self.scratch_bytes() + area + outgoing;
         let width = |id: &ValueId| {
             widths.get(id).copied().unwrap_or_else(|| {
@@ -416,8 +454,15 @@ impl Layout {
                     .map_or(MAX_ARGUMENT_WORDS + 1, |p| p.lanes().count())
             })
         };
-        if fixed + 8 * self.values.keys().map(width).sum::<usize>() <= budget {
+        let code = f.blocks.iter().flat_map(|b| &b.instructions);
+        let passed = code.map(|i| loaded(i, calls, width)).max().unwrap_or(0);
+        let incoming: usize = params.iter().map(|p| p.lanes().count()).sum();
+        if fixed + 8 * (self.values.keys().map(width).sum::<usize>() + passed) <= budget {
             return true;
+        }
+        // The entry keeps every argument across its own calls, read or not.
+        if fixed + 8 * incoming > budget {
+            return false;
         }
         let split = self.values.values().any(|p| matches!(p, Pass::Fields(_)));
         let live_in = ir::seq::live_in(f, |_| true);
@@ -430,7 +475,10 @@ impl Layout {
             // Cleanup reads only the owners, not the pointer, length or
             // scalar siblings of a dead bundle. Reserve those words even on
             // failure. Charge the remaining lanes for their SSA lifetimes.
-            let owned = |v: &ValueId| self.values.get(v).map_or(0, |p| p.owner_lanes().len());
+            let owned = |v: &ValueId| {
+                let owners = self.values.get(v).map_or(0, |p| p.owner_lanes().len());
+                owners.min(width(v))
+            };
             let owners: BTreeSet<_> = bp
                 .inputs
                 .iter()
@@ -466,7 +514,7 @@ impl Layout {
                 if live.remove(&d) {
                     bytes -= size;
                 }
-                if bytes + size > budget {
+                if bytes + size.max(8 * loaded(inst, calls, width)) > budget {
                     return false;
                 }
                 bytes -= 8 * reserved(&d);
@@ -524,7 +572,8 @@ impl<M: Module> Slots<'_, '_, M> {
     }
     pub(super) fn drop_owner(&mut self, id: ValueId) {
         let h = self.heap.as_ref().unwrap();
-        if h.pins.contains(&id) || self.literals.contains(&id) {
+        let unowned = &self.promoted.unowned;
+        if h.pins.contains(&id) || self.literals.contains(&id) || unowned.contains(&id) {
             return;
         }
         let vars = self.owner_vars(id);
@@ -583,6 +632,15 @@ impl<M: Module> Slots<'_, '_, M> {
             Pass::Boxed(_) => vec![load(OWNER)],
             Pass::View(_) => vec![load(OWNER), load(PTR), load(LEN)],
             Pass::Closure => vec![load(OWNER), load(0)],
+            Pass::Handle { .. } => vec![load(OWNER)],
+            Pass::Slot => {
+                let mut lanes = [OWNER, PTR, LEN, 0].map(&mut load).to_vec();
+                let kind = b.ins().uload32(MemFlagsData::new(), at, KIND);
+                let inner = b.ins().uload32(MemFlagsData::new(), at, INNER);
+                let inner = b.ins().ishl_imm_u(inner, 32);
+                lanes.push(b.ins().bor(kind, inner));
+                lanes
+            }
             Pass::Option { payload: false, .. } => vec![load(0)],
             Pass::Option { .. } | Pass::Result(_) => vec![load(0), load(LEN)],
             _ => unreachable!(),
@@ -661,6 +719,21 @@ impl<M: Module> Slots<'_, '_, M> {
                     .ins()
                     .iconst(I32, if let Pass::Boxed(k) = pass { k } else { 8 });
                 (tag, kind, none, x, ptr, len)
+            }
+            Pass::Handle { len } => {
+                let ptr = b.ins().load(I64, flags, x, shiki_rt::layout::FIELDS);
+                let len = if len {
+                    b.ins().load(I64, flags, x, shiki_rt::layout::H_LEN)
+                } else {
+                    z
+                };
+                (z, b.ins().iconst(I32, 5), none, x, ptr, len)
+            }
+            Pass::Slot => {
+                let kind = b.ins().ireduce(I32, lanes[4]);
+                let inner = b.ins().ushr_imm_u(lanes[4], 32);
+                let inner = b.ins().ireduce(I32, inner);
+                (lanes[3], kind, inner, x, lanes[1], lanes[2])
             }
             Pass::View(k) => {
                 let mut kind = b.ins().iconst(I32, k);

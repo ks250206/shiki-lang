@@ -45,6 +45,14 @@ pub(in crate::native_codegen) enum Pass {
     /// Closure environment owner and function index.
     Closure,
     Result([i64; 2]),
+    /// Owner of a container of the prelude or of a cell. These records carry
+    /// neither a tag nor an inner kind, and their fields and arity are in the
+    /// header. The Slot of a cell has no length.
+    Handle {
+        len: bool,
+    },
+    /// Owner, pointer, length, word, and the two kinds of any other Slot.
+    Slot,
     /// Closed records and tuples, in declaration order.
     Fields(fields::Fields),
 }
@@ -81,7 +89,8 @@ impl Pass {
             Self::Option { payload, .. } => (I64, 1 + usize::from(payload)),
             Self::Boxed(5) => (I64, 3),
             Self::RowVariant => (I64, 4),
-            Self::Presence | Self::Boxed(_) => (I64, 1),
+            Self::Presence | Self::Boxed(_) | Self::Handle { .. } => (I64, 1),
+            Self::Slot => (I64, 5),
             Self::Result(_) | Self::Closure => (I64, 2),
             Self::View(_) => (I64, 3),
             Self::Fields(shape) => (I64, shape.live().count()),
@@ -103,7 +112,13 @@ impl Pass {
     pub(super) fn owner(self) -> bool {
         matches!(
             self,
-            Self::Boxed(_) | Self::RowVariant | Self::View(_) | Self::Closure | Self::Fields(_)
+            Self::Boxed(_)
+                | Self::RowVariant
+                | Self::View(_)
+                | Self::Closure
+                | Self::Handle { .. }
+                | Self::Slot
+                | Self::Fields(_)
         )
     }
     pub(super) fn is_composite(self) -> bool {
@@ -121,20 +136,27 @@ pub(in crate::native_codegen) struct DirectCall {
     pub(super) borrowed: Vec<bool>,
     pub(super) heap: Option<std::sync::Arc<heap::Layout>>,
     pub registers: bool,
+    /// Only the boundary is private: the body has a Slot frame all the same,
+    /// for the reason given here, and finds its arguments there ([`boundary`]).
+    pub(in crate::native_codegen) framed: Option<Exclusion>,
 }
 
 impl DirectCall {
     /// Zero-argument functions keep the five uniform pointers, because the
     /// JIT and the program entry may call them from outside.
     pub fn prefix(&self) -> usize {
-        1 + usize::from(self.heap.is_some()) + usize::from(!self.registers)
+        1 + usize::from(self.has_parent()) + usize::from(!self.registers)
+    }
+    /// Whether the callee receives the frame of its caller.
+    pub(super) fn has_parent(&self) -> bool {
+        self.heap.is_some() || self.framed.is_some()
     }
     pub fn uniform(&self) -> bool {
         self.params.is_empty()
     }
     /// Whether records of scalars may leave their boxes here.
     pub(super) fn accepts_fields(&self) -> bool {
-        self.heap.as_ref().is_some_and(|h| !h.needs_fields)
+        self.framed.is_some() || self.heap.as_ref().is_some_and(|h| !h.needs_fields)
     }
 
     pub fn lanes(&self) -> impl Iterator<Item = Type> + '_ {
@@ -333,10 +355,86 @@ fn convention(
         borrowed: vec![true; params.len()],
         heap: None,
         registers: false,
+        framed: None,
         params,
         result,
         composite: mixed,
     })
+}
+
+/// The private boundary of a function that keeps its Slot frame (#1254).
+///
+/// Loop copies, stores into rows and the kernels of the containers all work on
+/// Slots, so a body with those is better off with a frame. Its callers still
+/// need no box for a record which they only pass through: the entry puts each
+/// argument into its Slot, a record without a box gives away its owners one by
+/// one, and the exit releases whatever the body still has.
+fn boundary(p: &Program<Function>, n: usize, plan: &abi::Frame) -> Option<DirectCall> {
+    let f = &p.functions[n];
+    if !plan.rc_elision
+        || f.lifted.is_some()
+        || f.declaration.is_some()
+        || !plan.boundaries.is_empty()
+        || f.signature.params.is_empty()
+        || f.signature.params.iter().any(|p| p.local)
+        // These have kernels, which read the Slots of a whole frame.
+        || f.prelude_item().is_some()
+        || crate::simd::native_kernel(&f.signature.item.name, f.signature.params.len()).is_some()
+        || crate::native_codegen::columnar::kernel(p, f).is_some()
+        || crate::native_codegen::sequence::kernel(p, f, true).is_some()
+    {
+        return None;
+    }
+    let mut result = None;
+    for b in &f.blocks {
+        let exit = &b.terminator.as_ref()?.kind;
+        // The entry fills the Slots of its parameters only once.
+        if matches!(exit, Exit::TailJump(_))
+            || map::edges(exit).iter().any(|(e, _)| e.target.0 == 0)
+        {
+            return None;
+        }
+        if let Exit::Return(_) = exit {
+            result = Some(fields::slot(p, &f.signature.result)?);
+        }
+    }
+    let params = &f.blocks[0].params;
+    let record = |ty: &IrTy| fields::Fields::of(p, ty).is_ok();
+    if !params.iter().any(|d| record(&d.ty)) && !record(&f.signature.result) {
+        return None;
+    }
+    Some(DirectCall {
+        params: params
+            .iter()
+            .map(|d| fields::slot(p, &d.ty))
+            .collect::<Option<_>>()?,
+        result: result?,
+        composite: true,
+        borrowed: params.iter().map(|d| plan.accepts_pin(d.id)).collect(),
+        heap: None,
+        registers: false,
+        framed: Some(Exclusion::Root("unboxed-boundary", None)),
+    })
+}
+
+/// Give every other function its [`boundary`], if it can have one. `calls` are
+/// closed already, so no function without a frame calls any of these.
+fn bound(
+    p: &Program<Function>,
+    plans: &[abi::Frame],
+    dynamic: &BTreeSet<usize>,
+    calls: &mut [Result<DirectCall, Exclusion>],
+) {
+    for (n, call) in calls.iter_mut().enumerate() {
+        // The uniform entry of a method shares its records with the body.
+        if let Err(why) = call
+            && !dynamic.contains(&n)
+            && let Some(mut boundary) = boundary(p, n, &plans[n])
+        {
+            boundary.framed = Some(why.clone());
+            *call = Ok(boundary);
+        }
+    }
 }
 
 /// Compute the closed subset of functions that can run without a Slot frame.
@@ -399,12 +497,15 @@ pub(in crate::native_codegen) fn conventions(
     // Mixed-use methods also have a uniform vtable entry. That body
     // receives real boxes and must return real boxes, so never share a
     // virtual parameter or result with it.
-    for id in dynamic {
+    for &id in &dynamic {
         if callers[id].is_empty() || out[id].as_ref().is_ok_and(|c| c.heap.is_some()) {
             out[id] = Err(Exclusion::Root("dynamic-method", None));
         }
     }
     propagate(funcs, &callers, &mut out);
+    if heap_calls && composite && !(0..funcs.len()).any(is_adapter) {
+        bound(p, plans, &dynamic, &mut out);
+    }
     out
 }
 
@@ -490,8 +591,9 @@ pub(super) fn crowded(
     let mut out = BTreeMap::new();
     let indirect = LazyCell::new(|| indirect(funcs.iter().flat_map(|f| &f.blocks)));
     for (n, f) in funcs.iter().enumerate() {
-        if calls[n].is_err() {
-            let bytes = heap::framed_stack(f, &shapes[n], calls);
+        if calls[n].as_ref().map_or(true, |c| c.framed.is_some()) {
+            let own = calls[n].as_ref().ok();
+            let bytes = heap::framed_stack(f, own, &shapes[n], calls);
             if heap::over_budget(bytes) && recurs(funcs, &indirect, n) {
                 out.insert(n, bytes);
             }
@@ -529,12 +631,32 @@ pub(in crate::native_codegen) fn direct_calls(
     let (mut narrow, mut callees) = (BTreeSet::new(), BTreeSet::new());
     let indirect = LazyCell::new(|| indirect(funcs.iter().flat_map(|f| &f.blocks)));
     let mut single = BTreeMap::new();
+    // Keep the private boundaries apart: for its callers, a function with one
+    // has a frame like any other.
+    let mut boundaries = BTreeMap::new();
+    for (n, call) in out.iter_mut().enumerate() {
+        if let Ok(framed) = call
+            && let Some(why) = framed.framed.clone()
+        {
+            boundaries.extend(std::mem::replace(call, Err(why)).ok().map(|c| (n, c)));
+        }
+    }
     loop {
         // Only the last round splits fields, and it can skip `fields::select`.
         // What an earlier round left in a box stays there.
         refusal::withdraw(refusal::Pass::Fields);
         propagate(funcs, &callers, &mut out);
         let mut selected = out.clone();
+        // So has one that lost its own convention in an earlier round.
+        for (&n, boundary) in &boundaries {
+            if let Err(why) = &selected[n] {
+                let framed = Some(why.clone());
+                selected[n] = Ok(DirectCall {
+                    framed,
+                    ..boundary.clone()
+                });
+            }
+        }
         // Joins and heap items of framed functions need no direct call.
         let shapes = if heap_calls && composite {
             fields::select(p, plans, &mut selected, value_ops, |n| {
@@ -543,6 +665,19 @@ pub(in crate::native_codegen) fn direct_calls(
         } else {
             vec![fields::Shapes::new(); funcs.len()]
         };
+        for call in &mut selected {
+            // Without an unboxed record it has nothing to offer.
+            let passes = |c: &DirectCall| {
+                let mut all = c.params.iter().chain([&c.result]);
+                all.any(|p| matches!(p, Pass::Fields(_)))
+            };
+            if let Ok(c) = call
+                && !passes(c)
+                && let Some(why) = c.framed.take()
+            {
+                *call = Err(why);
+            }
+        }
         for call in selected.iter_mut().flatten() {
             call.registers =
                 composite && !call.uniform() && call.result.lanes().count() <= max_results;
@@ -616,7 +751,23 @@ pub(in crate::native_codegen) fn direct_calls(
             // Boxes of a framed function are in its Slots, as before.
             for n in crowded(funcs, &selected, &shapes).into_keys() {
                 let wide = shapes[n].values().any(|s| s.len() > fields::REGISTER_WORDS);
-                changed |= wide && narrow.insert(n);
+                if wide && narrow.insert(n) {
+                    changed = true;
+                    continue;
+                }
+                // Then its private calls may not cost any stack either.
+                let calls = funcs[n].blocks.iter().flat_map(|b| &b.instructions);
+                let callees = calls.filter_map(|i| match i.op {
+                    Op::Call {
+                        target: Callee::Direct(id),
+                        ..
+                    } => Some(id.0),
+                    _ => None,
+                });
+                for k in callees.chain([n]) {
+                    let framed = selected[k].as_ref().is_ok_and(|c| c.framed.is_some());
+                    changed |= framed && boundaries.remove(&k).is_some();
+                }
             }
         }
         if !changed {
@@ -793,7 +944,7 @@ impl<M: Module> Slots<'_, '_, M> {
         };
         let ctx = self.body.ctx;
         let mut argv = vec![ctx];
-        if call.heap.is_some() {
+        if call.has_parent() {
             argv.push(self.frame);
         }
         let area = if call.registers {
@@ -845,7 +996,7 @@ impl<M: Module> Slots<'_, '_, M> {
                     continue;
                 }
                 if pin {
-                    if moved {
+                    if moved && !self.loans.contains(&v) {
                         deferred.push(v);
                     }
                 } else if moved
@@ -896,7 +1047,13 @@ impl<M: Module> Slots<'_, '_, M> {
             Pass::Option { kind, .. } if !self.pairs.contains_key(&dst) => {
                 self.store_option(dst, kind, (values[0], values.get(1).copied()))?;
             }
-            Pass::Result(_) | Pass::Boxed(_) | Pass::RowVariant | Pass::View(_) | Pass::Closure
+            Pass::Result(_)
+            | Pass::Boxed(_)
+            | Pass::RowVariant
+            | Pass::View(_)
+            | Pass::Closure
+            | Pass::Handle { .. }
+            | Pass::Slot
                 if self.heap.is_none() =>
             {
                 let at = self.address(dst);
@@ -943,6 +1100,53 @@ impl<M: Module> Slots<'_, '_, M> {
                 _ => self.bind(id, pass, own),
             }
             lanes = rest;
+        }
+    }
+
+    /// Put the arguments of a private [`boundary`] where the body of a framed
+    /// function expects them. Like `shiki_rt_frame`, mark what the caller still
+    /// owns. A record without a box lends its owners instead: see `loans`.
+    pub(super) fn framed_entry(
+        &mut self,
+        call: &DirectCall,
+        params: &[ValueId],
+        mut lanes: &[Value],
+    ) -> Result<(), Error> {
+        for ((&id, &pass), &pin) in params.iter().zip(&call.params).zip(&call.borrowed) {
+            let (own, rest) = lanes.split_at(pass.lanes().count());
+            lanes = rest;
+            match pass {
+                Pass::Fields(shape) => self.field_entry(id, shape, own),
+                Pass::Scalar(_) => self.define(id, own[0]),
+                _ => {
+                    let at = self.address(id);
+                    self.materialize(at, pass, own)?;
+                    if pin && pass.owner() {
+                        let one = self.body.number(1);
+                        let b = &mut self.body.b;
+                        b.ins().store(MemFlagsData::new(), one, at, BORROWED);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The result of a private [`boundary`]. The exit of the frame then
+    /// releases everything else, so leave it nothing that the caller gets.
+    pub(super) fn framed_return(&mut self, call: &DirectCall, v: ValueId, out: Value, moved: bool) {
+        self.direct_return(call, v, out);
+        let owners = call.result.owner_lanes();
+        if owners.is_empty() || self.literals.contains(&v) {
+            return;
+        }
+        if moved && !self.loans.contains(&v) {
+            self.forget(v);
+        } else {
+            let lanes = self.lanes(v, call.result);
+            for i in owners {
+                self.retain_owner(lanes[i]);
+            }
         }
     }
 
@@ -1210,6 +1414,69 @@ fn main() effects { Console } {
                 _ => {}
             }
         }
+    }
+
+    /// Nobody reads these fields but the constructor, for the depth of its
+    /// value. A type with a bound needs no check, so only its owner crosses.
+    #[test]
+    fn field_selection_passes_every_lane_of_a_depth_check() {
+        let p = core(
+            r#"
+enum List { End, More(Int, List) }
+struct Whole { tree: List, unit: Unit }
+struct In[T] { item: T, k: Int, unread: Int }
+struct Out[T] { a: In[T], n: Int }
+fn option(i: In[Option[List]], n: Int) -> Int {
+  let o = Out { a: i, n: n }
+  o.n + o.a.k
+}
+fn result(i: In[Result[List, Int]], n: Int) -> Int {
+  let o = Out { a: i, n: n }
+  o.n + o.a.k
+}
+fn record(i: In[Whole], n: Int) -> Int {
+  let o = Out { a: i, n: n }
+  o.n + o.a.k
+}
+fn owner(i: In[List], n: Int) -> Int {
+  let o = Out { a: i, n: n }
+  o.n + o.a.k
+}
+fn bounded(i: In[Option[String]], n: Int) -> Int {
+  let o = Out { a: i, n: n }
+  o.n + o.a.k
+}
+fn main() effects { Console } {
+  let t = List.More(1, List.End)
+  println(option(In { item: Some(t), k: 1, unread: 2 }, 3))
+  println(result(In { item: Ok(t), k: 1, unread: 2 }, 3))
+  println(record(In { item: Whole { tree: t, unit: () }, k: 1, unread: 2 }, 3))
+  println(owner(In { item: t, k: 1, unread: 2 }, 3))
+  println(bounded(In { item: Some("a"), k: 1, unread: 2 }, 3))
+}
+"#,
+        );
+        let verified = ir::verify(&p).unwrap();
+        let mut plan = abi::lower(&verified).unwrap();
+        abi::plan_moves(&verified, &mut plan);
+        let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, true, |_| false);
+        let expected = BTreeMap::from([
+            ("option", vec![0, 1, 4, 5]),
+            ("result", vec![0, 1, 4, 5]),
+            ("record", vec![0, 1, 3]),
+            ("owner", vec![0, 1]),
+            ("bounded", vec![0, 5]),
+        ]);
+        let mut seen = BTreeMap::new();
+        for (f, call) in p.functions.iter().zip(calls) {
+            if let Some((&name, _)) = expected.get_key_value(f.signature.item.name.as_str()) {
+                let Pass::Fields(shape) = call.unwrap().params[0] else {
+                    panic!("{name}");
+                };
+                seen.insert(name, shape.live().collect::<Vec<_>>());
+            }
+        }
+        assert_eq!(seen, expected);
     }
 
     /// Arguments behind the registers go to the stack on every target, while

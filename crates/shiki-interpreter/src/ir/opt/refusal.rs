@@ -597,14 +597,28 @@ fn main() {
 ";
 
     /// Only records of scalars have lanes, and `Color` is an enum.
+    // `fill` keeps its frame for the loop.
     const TICKET: &str = "
-enum Color { Red, Green, Blue }
-struct Ticket { c: Color, n: Int }
+enum Color { Red, Green, Mix(Color, Color) }
+struct Ticket { c: Color, m: Map[Int, Int], n: Int }
 fn read(t: Ticket, n: Int) -> Int {
     if n == 0 { return t.n }
     read(t, n - 1) + 1
 }
-fn main() { assert read(Ticket { c: Color.Red, n: 3 }, 4) == 7 }
+fn turn(t: Ticket, k: Int) -> Ticket {
+    Ticket { c: Color.Mix(t.c, Color.Green), m: t.m, n: t.n + t.m.get(k).unwrap_or(1) }
+}
+fn fill(t: Ticket, xs: Array[Int]) -> Ticket {
+    let mut s = t
+    for x in xs { s = Ticket { c: s.c, m: s.m.insert(x, s.n), n: s.n + x } }
+    s
+}
+fn main() {
+    let m: Map[Int, Int] = Map.new()
+    let mut t = Ticket { c: Color.Red, m: m, n: 3 }
+    for i in 0..<3 { t = fill(turn(t, i), [i, 2]) }
+    assert read(t, 4) > 7
+}
 ";
 
     const PROBE: &str = "
@@ -662,6 +676,12 @@ fn main() {
             .sum()
     }
 
+    fn accepted(report: &Value, pass: &str, function: &str) -> u64 {
+        let all = report["functions"].as_array().unwrap().iter();
+        let all = all.filter(|f| f["pass"] == pass && f["function"] == function);
+        all.map(|f| f["accepted"].as_u64().unwrap()).sum()
+    }
+
     #[test]
     fn exhausted_inline_budgets_are_counted() {
         let r = report(&exhausted());
@@ -716,8 +736,16 @@ fn main() { assert turn(Pair { a: 1, b: 2 }, 3).a == 2 }
     }
 
     #[test]
-    fn a_branch_defeats_the_counted_copy() {
+    fn only_a_scalar_branch_keeps_the_counted_copy() {
+        // Arms that compute registers are selected or copied (#1255).
         let r = report(BRANCHING);
+        assert_eq!(accepted(&r, "counted-loop", "clipped"), 1, "{r}");
+        let trap = BRANCHING.replace("s - 1", "s / n");
+        let trap = trap.replace("let mut s = 0", "let mut s = 0\n let n = xs.len()");
+        let r = report(&trap);
+        assert_eq!(accepted(&r, "counted-loop", "clipped"), 1, "{r}");
+        // An arm that reads an array is not.
+        let r = report(&BRANCHING.replace("s = s + xs[i]", "s = s + xs[i - 1]"));
         let counted = count(&r, "counted-loop", "clipped", "forward-branch");
         assert_eq!(counted, 1, "{r}");
         assert_eq!(r["passes"]["general-loop"]["accepted"], 1);
@@ -725,6 +753,131 @@ fn main() { assert turn(Pair { a: 1, b: 2 }, 3).a == 2 }
         let site = site.flat_map(|f| f["refusals"].as_array().unwrap());
         let site = site.clone().find(|r| r["reason"] == "forward-branch");
         assert_eq!(site.unwrap()["loop"], true);
+    }
+
+    /// A loop over `names` with `arms` conditional stores and `ops` additions.
+    fn region(names: &str, arms: usize, ops: usize) -> String {
+        let names: Vec<_> = names.chars().collect();
+        let list = |f: fn(char) -> String, sep| {
+            let all: Vec<_> = names.iter().map(|&n| f(n)).collect();
+            all.join(sep)
+        };
+        let params = list(|n| format!("mut {n}: Array[Int]"), ", ");
+        let reads = list(|n| format!("{n}[i]"), " + ");
+        let args = list(|_| "[1, 2, 3]".into(), ", ");
+        let arms: String = (0..arms)
+            .map(|k| format!("if s % 50 == {k} {{ a[i] = {k} }}\n"))
+            .collect();
+        let ops = "s = s + i\n".repeat(ops);
+        format!(
+            "fn run({params}) -> Int {{
+                let mut s = 0
+                let mut i = 0
+                while i < a.len() {{
+                    s = s + {reads}
+                    a[i] = s
+                    {ops} {arms} i += 1
+                }}
+                s
+            }}
+            fn main() {{ assert run({args}) != 1 }}"
+        )
+    }
+
+    #[test]
+    fn a_large_general_copy_has_to_fit_into_its_budgets() {
+        let refused = |src: &str| {
+            let r = report(src);
+            let all = r["functions"].as_array().unwrap().iter();
+            let all = all.filter(|f| f["pass"] == "general-loop" && f["function"] == "run");
+            let all = all.flat_map(|f| f["refusals"].as_array().unwrap());
+            all.map(|r| r["reason"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        for (names, arms, ops, reason) in [
+            ("abcd", 1, 0, None),
+            // More than 4 buffers, 24 blocks or 96 operations (#1255).
+            ("abcdefgh", 1, 0, None),
+            ("abcdefghj", 1, 0, Some("buffer-limit")),
+            ("ab", 10, 0, None),
+            ("ab", 40, 0, Some("too-many-blocks")),
+            ("ab", 1, 120, None),
+            ("ab", 1, 200, Some("too-many-operations")),
+        ] {
+            let found = refused(&region(names, arms, ops));
+            let want: Vec<_> = reason.into_iter().collect();
+            assert_eq!(found, want, "{names} {arms} {ops}");
+        }
+        // The second large loop of a function finds too little left.
+        let src = region("ab", 1, 120);
+        let at = src.find("let mut i = 0").unwrap();
+        let end = src.find("s\n            }").unwrap();
+        let again = src[at..end].replace("let mut i", "i");
+        let src = format!("{}{again}{}", &src[..end], &src[end..]);
+        assert_eq!(refused(&src), ["copy-budget"]);
+    }
+
+    #[test]
+    fn large_general_copies_share_a_budget_of_the_module() {
+        let one = region("ab", 1, 120);
+        let (run, main) = one.split_once("fn main()").unwrap();
+        let mut src = format!("fn main(){main}{run}");
+        for k in 0..40 {
+            src += &run.replace("fn run(", &format!("fn run{k}("));
+        }
+        let keep: String = (0..40)
+            .map(|k| format!("assert run{k}([1, 2], [3, 4]) != 1\n"))
+            .collect();
+        src = src.replacen("{ assert", &format!("{{ {keep} assert"), 1);
+        let r = report(&src);
+        let all = &r["passes"]["general-loop"];
+        let refused = all["reasons"]["module-copy-budget"].as_u64().unwrap();
+        let accepted = all["accepted"].as_u64().unwrap();
+        assert_eq!(refused + accepted, 41, "{all}");
+        assert!(accepted > 10, "{all}");
+    }
+
+    #[test]
+    fn a_frameless_loop_and_a_part_of_a_loop_have_copies() {
+        let src = "
+enum Op { Inc, Next, Loop(Array[Op]) }
+struct Tape { cells: Array[Int], at: Int }
+fn run(ops: Array[Op], t: Tape) -> Tape {
+    let Tape { cells: mut cells, at: mut at } = t
+    for i in 0..<ops.len() {
+        match ops[i] {
+            Inc => { cells[at] = cells[at] + 1 },
+            Next => { at += 1 },
+            Loop(body) => {
+                let next = run(body, Tape { cells: cells, at: at })
+                cells = next.cells
+                at = next.at
+            },
+        }
+    }
+    Tape { cells: cells, at: at }
+}
+fn ranks(rows: Array[(Int, Int)], order: Array[Int], out: Array[Int]) -> Array[Int] {
+    let mut log = out
+    for i in 1..<order.len() {
+        if rows[order[i]] != rows[order[i - 1]] { log = log.push(i) }
+    }
+    log
+}
+fn main() {
+    let t = run([Op.Inc, Op.Loop([Op.Next, Op.Inc])], Tape { cells: [0, 0], at: 0 })
+    assert t.cells[1] == 1
+    assert ranks([(1, 2), (1, 3)], [0, 1, 1], []).len() == 1
+}
+";
+        let r = report(src);
+        for name in ["run", "ranks"] {
+            assert_eq!(accepted(&r, "general-loop", name), 1, "{name}: {r}");
+        }
+        for reason in ["frameless", "row-escapes", "boxed-element"] {
+            assert_eq!(count(&r, "general-loop", "run", reason), 0, "{r}");
+            assert_eq!(count(&r, "general-loop", "ranks", reason), 0, "{r}");
+        }
     }
 
     #[test]
@@ -799,15 +952,28 @@ fn main() { assert turn(Pair { a: 1, b: 2 }, 3).a == 2 }
     }
 
     #[test]
-    fn a_record_with_an_enum_is_reported() {
+    fn a_record_can_hold_a_handle() {
         let r = report(TICKET);
         assert!(r["passes"]["direct-call"]["accepted"].as_u64().unwrap() > 0);
-        assert!(count(&r, "fields", "read", "not-a-record") > 0, "{r}");
-        let functions = r["functions"].as_array().unwrap().iter();
-        let fields = functions.filter(|f| f["pass"] == "fields");
+        assert!(r["passes"]["fields"]["accepted"].as_u64().unwrap() > 0);
+        let functions = || r["functions"].as_array().unwrap().iter();
+        for name in ["read", "turn", "fill"] {
+            for pass in ["direct-call", "fields"] {
+                let mut f = functions().filter(|f| f["pass"] == pass && f["function"] == name);
+                assert!(
+                    f.any(|f| f["accepted"].as_u64() > Some(0)),
+                    "{name} {pass}: {r}"
+                );
+            }
+            assert_eq!(count(&r, "direct-call", name, "parameter"), 0, "{r}");
+            assert_eq!(count(&r, "fields", name, "boxed-layout"), 0, "{r}");
+            assert_eq!(count(&r, "fields", name, "not-a-record"), 0, "{r}");
+        }
+        // The map and the enums were never candidates themselves.
+        let fields = functions().filter(|f| f["pass"] == "fields");
         let mut subjects = fields.flat_map(|f| f["refusals"].as_array().unwrap());
-        // The enum itself was never a candidate.
-        assert!(subjects.all(|s| s["subject"] == "Ticket"), "{r}");
+        let own = |s: &Value| !s["subject"].as_str().unwrap_or("").contains("WgMap");
+        assert!(subjects.all(|s| own(s) && s["subject"] != "Color"), "{r}");
     }
 
     #[test]

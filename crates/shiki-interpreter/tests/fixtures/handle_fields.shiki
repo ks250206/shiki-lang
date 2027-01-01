@@ -1,0 +1,90 @@
+// #1254: records of containers, cells, recursive enums and boxed records beside
+// scalars, arrays and strings. They pass through methods, loops, escapes,
+// handlers, early returns and recursion. The last call divides by zero.
+enum Tree { Leaf, Node(Tree, Int, Tree) }
+struct Chain { link: Int, rest: Array[Chain] }
+struct Row { xs: Array[Int], name: String, k: Int }
+struct Desk {
+  index: Map[String, Int], seen: Set[Int], hits: Cell[Int], jobs: BinaryHeap[Int], tree: Tree,
+  chain: Chain, maybe: Option[String], rows: Array[Row], n: Int, x: F64
+}
+fn desk(k: Int, c: Cell[Int]) -> Desk {
+  let m: Map[String, Int] = Map.new()
+  let s: Set[Int] = Set.new()
+  let h: BinaryHeap[Int] = BinaryHeap.min()
+  let row = Row { xs: [k, 1], name: "r" + k.to_string(), k: k }
+  Desk {
+    index: m.insert("a", k).insert("b", 2), seen: s.insert(k), hits: c, jobs: h.push(3).push(k),
+    tree: Tree.Node(Tree.Leaf, k, Tree.Leaf), chain: Chain { link: k, rest: [Chain { link: 1, rest: [] }] },
+    maybe: Some("o" + k.to_string()), rows: [row, row], n: k, x: 0.5
+  }
+}
+fn sum(t: Tree) -> Int { match t { Leaf => 0, Node(l, v, r) => sum(l) + v + sum(r) } }
+fn show(d: Desk) effects { Console, State } {
+  println((d.index, d.seen, d.hits.get(), d.jobs.len(), d.tree))
+  println(d.chain)
+  println(d.maybe)
+  println((d.rows, d.n, d.x))
+}
+impl Desk {
+  // Keeps its frame for the rows.
+  fn age(self: Self, by: Int) -> Self {
+    let mut rows = self.rows
+    for i in 0..<rows.len() { rows[i] = Row { xs: rows[i].xs, name: rows[i].name, k: rows[i].k + by } }
+    Desk { index: self.index, seen: self.seen, hits: self.hits, jobs: self.jobs, tree: self.tree, chain: self.chain, maybe: self.maybe, rows: rows, n: self.n + by, x: self.x }
+  }
+  fn note(self: Self, i: Int) -> Self effects { State } {
+    self.hits.set(self.hits.get() + i)
+    let index = self.index.insert("k" + (i % 3).to_string(), self.n)
+    Desk { index: index, seen: self.seen.insert(i % 5), hits: self.hits, jobs: self.jobs.push(i), tree: Tree.Node(self.tree, i, Tree.Leaf), chain: self.chain, maybe: self.maybe, rows: self.rows, n: (self.n + sum(self.tree)) % 1009, x: self.x * 0.5 }
+  }
+  fn drop_one(self: Self) -> (Self, Option[String]) {
+    let (jobs, k) = match self.jobs.pop() { Some((a, b)) => (b, a), None => (self.jobs, 0) }
+    (Desk { index: self.index.remove("k" + (k % 3).to_string()), seen: self.seen, hits: self.hits, jobs: jobs, tree: self.tree, chain: self.chain, maybe: None, rows: self.rows, n: self.n, x: self.x }, self.maybe)
+  }
+}
+fn read(d: Desk) -> Int effects { State } {
+  let mut t = d.index.len() + d.hits.get()
+  for r in d.rows { t += r.k + r.name.byte_len() }
+  t + sum(d.tree)
+}
+fn run(start: Desk, n: Int, last: Int) -> Desk effects { Console, State } {
+  let mut s = start
+  let mut kept: Array[Desk] = []
+  defer { println(("start", start.index, start.hits.get(), start.n)) }
+  for i in 0..<n {
+    let before = s
+    defer { if i % 4 == 3 { println((before.index, before.seen, before.n)) } }
+    s = s.note(i).age(i % 2)
+    if i % 3 == 1 {
+      let (next, text) = s.drop_one()
+      s = next
+      println(text)
+    }
+    if i % 5 == 2 { kept = kept.push(s) }
+    // The same row, tree and cell in two records.
+    if i % 5 == 4 { s = Desk { index: kept[0].index, seen: s.seen, hits: s.hits, jobs: kept[0].jobs, tree: kept[0].tree, chain: s.chain, maybe: Some("again"), rows: [s.rows[1], kept[0].rows[0]], n: s.n, x: s.x } }
+    if read(s) % last == 7 {
+      return s
+    }
+    s = Desk { index: s.index, seen: s.seen, hits: s.hits, jobs: s.jobs, tree: s.tree, chain: s.chain, maybe: s.maybe, rows: s.rows, n: s.n + 100 / (last - i), x: s.x }
+  }
+  for k in kept { show(k) }
+  s
+}
+fn down(d: Desk, n: Int) -> Desk effects { State } {
+  if n == 0 {
+    return d
+  }
+  let r = down(d.note(n), n - 1)
+  Desk { index: r.index, seen: r.seen, hits: r.hits, jobs: r.jobs, tree: d.tree, chain: r.chain, maybe: r.maybe, rows: r.rows, n: r.n + r.index.len(), x: r.x }
+}
+fn main() effects { Console, State } {
+  let c = Cell.new(0)
+  let d = desk(3, c)
+  show(run(d, 9, 50))
+  show(down(d, 6))
+  println(read(desk(1, c)) + read(d))
+  show(run(run(d, 0, 9), 4, 11))
+  show(run(desk(5, Cell.new(2)), 12, 8))
+}

@@ -81,16 +81,22 @@ fn tokens(c: &Counts) -> [usize; 5] {
 /// Returns the run of unoptimized Core with everything enabled: there, no
 /// Core pass has removed the operations under test.
 fn agree(src: &str) -> Run {
-    agree_in(src, &PASSES)
+    agree_in(src, &PASSES)[0].take().unwrap()
 }
 
-fn agree_in(src: &str, passes: &[NativeOptConfig]) -> Run {
+/// The same without `composite-calls`. With it, records which cross calls and
+/// loops have no storage to reuse at all (#1254).
+fn agree_boxed(src: &str) -> Run {
+    agree_in(src, &PASSES)[1].take().unwrap()
+}
+
+fn agree_in(src: &str, passes: &[NativeOptConfig]) -> [Option<Run>; 2] {
     let ast = parse(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
     let checked = check(&ast).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
     let mut output = vec![];
     let error = checked.run(&mut output).err().as_ref().map(key);
     let output = String::from_utf8(output).unwrap();
-    let mut all = None;
+    let mut all = [None, None];
     for raw in [false, true] {
         // What only the switches of the Slot layout may not change.
         let mut fates = None;
@@ -125,19 +131,24 @@ fn agree_in(src: &str, passes: &[NativeOptConfig]) -> Run {
                 if off(2) {
                     assert_eq!(candidates, 0, "{at}");
                 } else {
-                    let now = tokens(c);
-                    assert_eq!(*fates.get_or_insert(now), now, "{at}");
+                    let now = (tokens(c), c.alloc_count, c.cow_count);
+                    let first = *fates.get_or_insert(now);
+                    // A record without a box has nothing to reuse, and may not
+                    // allocate or copy in its stead.
+                    let boxless = off(1) && first.0[0] < candidates;
+                    let boxless = boxless && first.1 <= now.1 && first.2 <= now.2;
+                    assert!(first.0 == now.0 || boxless, "{first:?} {now:?} {at}");
                 }
                 // The verifier of the layout never has to fall back.
                 let expected = off(0).then_some("disabled");
                 assert!(run.frames.iter().all(|f| f.identity == expected), "{at}");
-                if raw && set == 0 && all.is_none() {
-                    all = Some(run);
+                if raw && !off(0) && !off(2) {
+                    all[usize::from(off(1))].get_or_insert(run);
                 }
             }
         }
     }
-    all.unwrap()
+    all
 }
 
 const TYPES: &str = r#"
@@ -199,7 +210,7 @@ fn main() effects {{ Console }} {{
 /// below never copies (#580).
 #[test]
 fn a_scalar_last_field_acquires_the_record() {
-    let run = agree(&format!(
+    let run = agree_boxed(&format!(
         "{TYPES}fn push(p: Pack, k: Int) -> Pack {{
   let names = p.names
   let tail = p.tail
@@ -306,7 +317,7 @@ fn main() effects {{ Console }} {{ println(sum(walk(build(0, 10), {k}, \"w\"))) 
 /// loop, and one lives within an iteration.
 #[test]
 fn tokens_around_a_versioned_loop() {
-    let run = agree(&format!(
+    let run = agree_boxed(&format!(
         "{TYPES}struct Work {{ xs: Array[Int], sum: Int, name: String }}
 fn advance(w: Work, by: Int) -> Work {{
   let xs = w.xs
@@ -538,7 +549,8 @@ fn random_programs(shard: u64) {
     let mut total = [0; 5];
     let mut traps = 0;
     for seed in (1..=24).filter(|s| s % 4 == shard) {
-        let run = agree_in(&random_program(seed), &[ALL, OFF]);
+        let [run, _] = agree_in(&random_program(seed), &[ALL, OFF]);
+        let run = run.unwrap();
         traps += usize::from(run.error.is_some());
         for (sum, n) in total.iter_mut().zip(tokens(&run.counts)) {
             *sum += n;

@@ -140,6 +140,11 @@ pub struct Generated {
     /// Issue #1241: entry checks left out of a loop copy whose guard has
     /// already tested that the limit has room for them.
     pub hoisted_call_checks: usize,
+    /// Issue #1255: general loops with a copy of all or some of their blocks.
+    pub general_copies: usize,
+    /// Issue #1255: branches of emitted blocks which select the results of two
+    /// scalar arms instead.
+    pub selected_branches: usize,
     pub(crate) slots: bool,
     /// Issue #609: static Slot layout per emitted function.
     pub slot_frames: Vec<SlotStats>,
@@ -1245,6 +1250,8 @@ struct Runtime {
     // COFF creates a .refptr section per PIC data symbol. Share one across
     // all slot sites so large programs fit within the section count limit.
     shapes: BTreeMap<Vec<u8>, i64>,
+    /// What the large loop copies of the functions so far have left.
+    loop_copies: usize,
     /// See [`packed_records`].
     packed: std::collections::BTreeSet<ir::AdtId>,
     slot_pool: Option<(cranelift_module::DataId, Vec<u8>)>,
@@ -1459,6 +1466,7 @@ fn generate_internal<M: Module>(
         limits,
         instrument: !bootstrap && std::env::var("SHIKI_NATIVE_INSTRUMENT").as_deref() == Ok("1"),
         shapes: BTreeMap::new(),
+        loop_copies: emit::slots::LOOP_COPIES,
         packed,
         slot_pool: None,
         option_names: None,
@@ -1530,7 +1538,11 @@ fn generate_internal<M: Module>(
             }
         }
         for call in calls {
-            rt.exclusions.push(call.as_ref().err().cloned());
+            // A private boundary explains the frame behind it.
+            rt.exclusions.push(
+                call.as_ref()
+                    .map_or_else(|e| Some(e.clone()), |c| c.framed.clone()),
+            );
             rt.direct.push(call.ok());
         }
         // A direct method can also be address-taken. Emit its verified

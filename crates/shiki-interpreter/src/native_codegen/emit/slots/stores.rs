@@ -23,6 +23,7 @@ pub(super) fn analyze(
     regs: &BTreeMap<ValueId, Register>,
     reads: &project::Reads,
     early: &[Vec<early::Early>],
+    heapless: bool,
 ) -> BTreeMap<ValueId, Store> {
     let mut stores = BTreeMap::new();
     if !f.blocks.iter().flat_map(|b| &b.instructions).any(|i| {
@@ -53,6 +54,15 @@ pub(super) fn analyze(
             let [record, update] = pair else {
                 unreachable!()
             };
+            // Without a frame each step drops its own last borrows. The fast
+            // path skips both steps, so neither may end another live range.
+            if heapless
+                && steps[at..at + 2].iter().any(|s| {
+                    s.acquire.is_some() || s.consume.is_some() || !s.last_borrows.is_empty()
+                })
+            {
+                continue;
+            }
             if let (Op::Record(fields), &Op::Push(source, value)) = (&record.op, &update.op)
                 && value == record.result.id
                 && steps[at + 1].args == [Action::Move(source), Action::Move(value)]
@@ -127,6 +137,9 @@ pub(super) fn analyze(
             }
             // No reference may have been taken or retained before this
             // suffix. Only dead, unchanged projections may be bypassed.
+            if heapless && view.is_some() {
+                continue;
+            }
             let mut start = at;
             if let Some(x) = view {
                 while refs > 0 && start > 0 {
@@ -146,7 +159,10 @@ pub(super) fn analyze(
                     continue;
                 }
             }
-            if early[bi][start..=at].iter().any(|e| !e.arrays.is_empty()) {
+            if early
+                .get(bi)
+                .is_some_and(|e| e[start..=at].iter().any(|e| !e.arrays.is_empty()))
+            {
                 continue;
             }
             // The last projection of a scalarized row, or of a record inside
@@ -243,6 +259,9 @@ impl<M: Module> Slots<'_, '_, M> {
         let Some(index) = index else {
             return self.direct_push(store);
         };
+        if self.heap.is_some() {
+            return self.heapless_store(store, index);
+        }
         let fallback = self.body.b.create_block();
         let join = self.body.b.create_block();
         let at = self.read(index);
@@ -284,9 +303,7 @@ impl<M: Module> Slots<'_, '_, M> {
         if let Some(t) = token.filter(|v| !self.fields.contains_key(v)) {
             self.transfer(&[], &[], 0, &[t], &[], &[])?;
         }
-        let b = &mut self.body.b;
-        let off = b.ins().imul_imm_s(at, row.stride(true));
-        let ptr = b.ins().iadd(data, off);
+        let ptr = self.element(data, at, row);
         self.store_fields(store, ptr);
         self.forget(source);
         let dst = self.address(result);
@@ -295,5 +312,31 @@ impl<M: Module> Slots<'_, '_, M> {
         self.body.b.ins().jump(join, &[]);
         self.body.b.switch_to_block(fallback);
         Ok(join)
+    }
+
+    /// The same in a function without a frame, whose owners are registers.
+    fn heapless_store(&mut self, store: &Store, index: ValueId) -> Result<Block, Error> {
+        debug_assert!(store.view.is_none() && store.token.is_none());
+        let fallback = self.body.b.create_block();
+        let join = self.body.b.create_block();
+        let at = self.read(index);
+        let [owner, data, len] = self.exclusive(store.source, fallback);
+        let b = &mut self.body.b;
+        let fits = b.ins().icmp(IntCC::UnsignedLessThan, at, len);
+        let full = self.writable(Lane::Row(store.row), owner, len, fits);
+        self.require(full, fallback);
+        self.guard_buffer(owner, store.row, fallback);
+        let ptr = self.element(data, at, store.row);
+        self.store_fields(store, ptr);
+        self.resized(store.source, store.result, [owner, data, len]);
+        self.body.b.ins().jump(join, &[]);
+        self.body.b.switch_to_block(fallback);
+        Ok(join)
+    }
+
+    fn element(&mut self, data: Value, at: Value, row: Row) -> Value {
+        let b = &mut self.body.b;
+        let offset = b.ins().imul_imm_s(at, row.stride(true));
+        b.ins().iadd(data, offset)
     }
 }

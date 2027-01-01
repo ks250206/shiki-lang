@@ -576,6 +576,16 @@ impl Jit {
         self.generated.hoisted_call_checks
     }
 
+    /// General loops with a copy, maybe of only some blocks (Issue #1255).
+    pub fn general_copies(&self) -> usize {
+        self.generated.general_copies
+    }
+
+    /// Branches emitted as a selection between two scalar arms (Issue #1255).
+    pub fn selected_branches(&self) -> usize {
+        self.generated.selected_branches
+    }
+
     /// Run main with the CLI's Result/Option exit contract (ADR 0114).
     /// Ordinary calls, including calls to main from user code, return normally.
     pub fn run_entry(&self, main: FnId, deadline: Option<Deadline>) -> Fallible<()> {

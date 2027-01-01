@@ -1698,6 +1698,16 @@ static int write_compact(Frame *f, const Site *s, Slot *out, Slot a, Slot item,
   } else if (!element_desc(item, &d)) return 0;
   size_t n = a.u.len + (size_t)push;
   if (!n || n > SIZE_MAX / d.stride) return -1;
+  // An empty buffer that nothing else refers to takes the layout of its first
+  // element. `Array.with_capacity` reserves it before that layout is known.
+  if (!a.u.len && s->imm && a.kind == ARRAY && !a.borrowed && h && storage(h) == SLOT_STORAGE &&
+      h->layout == PAYLOAD_SEPARATE && a.ptr == h->fields && !h->len && h->desc->stride == sizeof(Slot) &&
+      buffer(h)->capacity && unique(h)) {
+    buffer(h)->capacity = buffer(h)->capacity * sizeof(Slot) / d.stride;
+    buffer(h)->text_len = buffer(h)->ascii_prefix = 0;
+    *h->desc = d;
+    h->depth = 1;
+  }
   int inplace = s->imm && !a.borrowed && h && storage(h) == d.storage &&
                 h->layout == PAYLOAD_SEPARATE && a.ptr == h->fields &&
                 a.u.len == h->len && unique(h) && item.owner != h &&
@@ -2988,7 +2998,10 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
         if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
         if (!left) h->depth = 1;
         else if (dropped >= h->depth && !(packed && h->desc->static_depth)) update_array_depth(h);
-      } else if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
+      } else {
+        if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
+        if (!left) h->depth = 1;
+      }
       if (!keeps_buffer(h, left)) {
         // Without memory for a move, the larger buffer is still valid.
         size_t cap = left ? left : 1;
@@ -3018,7 +3031,7 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
       h = allocate(f, left, lane_width(a));
       if (!h) goto oom;
       h->desc->storage = storage(a.owner);
-      h->depth = a.owner->depth;
+      h->depth = left ? a.owner->depth : 1;
       rt_copy(f->counts, h->fields, a.ptr, left * lane_width(a));
       out->kind = ARRAY;
     } else if (op == 21 && a.kind == ARRAY) {
@@ -3062,6 +3075,8 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
         h = take(&r[s->ids[1]]).owner;
         if (right) rt_move(f->counts, (char *)h->fields + left, h->fields, right);
         if (left) rt_copy(f->counts, h->fields, a.ptr, left);
+        // Every byte moved: forget what was known of the old positions.
+        drop_index(h);
         buffer(h)->ascii_prefix = 0;
         buffer(h)->text_len = total;
       } else {
@@ -3343,6 +3358,8 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
           if (f->counts) f->counts->payload_bytes += (cap - buffer(h)->capacity) * width;
           buffer(h)->capacity = cap;
         }
+        // The first element of an empty buffer.
+        if (pair && h->depth < 2) h->depth = 2;
         if (moves && moves[0]) (void)take(&r[s->ids[0]]);
         else (void)retain(f, a);
       } else {

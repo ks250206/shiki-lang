@@ -1,27 +1,65 @@
 use super::abi::{Output, text};
 use regex::{Match, Regex, RegexBuilder};
+use std::sync::{Mutex, PoisonError};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 // Keys include inline flags and are limited to 1024 bytes by run_result.
-// Share the compiled matcher (including its scratch pool) within one thread.
+// Each level keeps this many patterns, the most recently used first.
 const CACHE_SIZE: usize = 64;
-type Cache = VecDeque<(String, Rc<Regex>)>;
-thread_local! {
-    static PATTERNS: RefCell<Cache> = const { RefCell::new(VecDeque::new()) };
+struct Lru<T>(VecDeque<(String, T)>);
+
+impl<T: Clone> Lru<T> {
+    const fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    fn get(&mut self, pattern: &str) -> Option<T> {
+        let i = self.0.iter().position(|(key, _)| key == pattern)?;
+        if i != 0 {
+            let entry = self.0.remove(i)?;
+            self.0.push_front(entry);
+        }
+        Some(self.0[0].1.clone())
+    }
+
+    fn insert(&mut self, pattern: &str, value: T) {
+        // Two threads can compile the same pattern at once.
+        if self.get(pattern).is_none() {
+            self.0.truncate(CACHE_SIZE - 1);
+            self.0.push_front((pattern.into(), value));
+        }
+    }
 }
 
+// A thread uses its matchers, with their scratch pools, without a lock. A
+// clone of a Regex shares the compiled program but has a pool of its own, so
+// a new worker takes the program from the process instead of compiling it.
+// Only a pattern that compiled enters either level.
+thread_local! {
+    static PATTERNS: RefCell<Lru<Rc<Regex>>> = const { RefCell::new(Lru::new()) };
+}
+static PROGRAMS: Mutex<Lru<Regex>> = Mutex::new(Lru::new());
+
 fn compile_result(pattern: &str) -> Result<Rc<Regex>, String> {
-    if let Some(re) = PATTERNS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let i = cache.iter().position(|(key, _)| key == pattern)?;
-        if i != 0 {
-            let entry = cache.remove(i)?;
-            cache.push_front(entry);
-        }
-        Some(Rc::clone(&cache[0].1))
-    }) {
+    if let Some(re) = PATTERNS.with(|cache| cache.borrow_mut().get(pattern)) {
         return Ok(re);
     }
+    let programs = || PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
+    let shared = programs().get(pattern);
+    let re = match shared {
+        Some(re) => re,
+        None => {
+            let re = compile(pattern)?;
+            programs().insert(pattern, re.clone());
+            re
+        }
+    };
+    let re = Rc::new(re);
+    PATTERNS.with(|cache| cache.borrow_mut().insert(pattern, Rc::clone(&re)));
+    Ok(re)
+}
+
+fn compile(pattern: &str) -> Result<Regex, String> {
     let build = |p: &str| {
         RegexBuilder::new(p)
             .size_limit(1 << 20)
@@ -42,27 +80,44 @@ fn compile_result(pattern: &str) -> Result<Rc<Regex>, String> {
                 format!("invalid or oversized regex: {reason}")
             })
     };
-    let re = match build(pattern) {
-        Ok(re) => re,
+    match build(pattern) {
+        Ok(re) => Ok(re),
         Err(error) => match literal_braces(pattern).map(|p| build(&p)) {
-            Some(Ok(re)) => re,
-            _ => return Err(error),
+            Some(Ok(re)) => Ok(re),
+            _ => Err(error),
         },
-    };
-    let re = Rc::new(re);
-    PATTERNS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() == CACHE_SIZE {
-            cache.pop_back();
-        }
-        cache.push_front((pattern.into(), Rc::clone(&re)));
-    });
-    Ok(re)
+    }
 }
 
 const LIMIT: usize = 16 << 20;
 fn span(m: Match<'_>) -> [usize; 2] {
     [m.start(), m.end()]
+}
+
+fn write_offset(out: &mut Vec<u8>, mut x: usize) {
+    let mut digits = [0; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (x % 10) as u8;
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[at..]);
+}
+
+/// `[start,end]` or `null`, as serde_json writes them.
+fn write_span(out: &mut Vec<u8>, span: Option<(usize, usize)>) {
+    let Some((start, end)) = span else {
+        return out.extend_from_slice(b"null");
+    };
+    out.push(b'[');
+    write_offset(out, start);
+    out.push(b',');
+    write_offset(out, end);
+    out.push(b']');
 }
 
 /// `pattern` with every `{` that cannot start a counted repetition escaped,
@@ -327,25 +382,47 @@ fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, S
         _ => vec![b'['],
     };
     let mut last = 0;
-    for (i, caps) in re.captures_iter(s).enumerate() {
-        if i >= MATCHES {
+    // The matches of `captures_iter`, with one set of locations for all.
+    let mut caps = re.capture_locations();
+    let mut from = 0;
+    let mut previous = None;
+    let mut count = 0;
+    while let Some(m) = re.captures_read_at(&mut caps, s, from) {
+        if m.is_empty() && previous == Some(m.end()) {
+            // An empty match may not touch the match before it.
+            let Some(c) = s[from..].chars().next() else {
+                break;
+            };
+            from += c.len_utf8();
+            previous = None;
+            continue;
+        }
+        from = m.end();
+        previous = Some(from);
+        if count >= MATCHES {
             return Err("regex match limit exceeded".into());
         }
-        if i > 0 {
+        if count > 0 {
             out.push(b',');
         }
+        count += 1;
         if op == "segments" {
-            let m = caps.get(0).ok_or_else(|| format!("pattern.{op} failed"))?;
             out.push(b'[');
             serde_json::to_writer(&mut out, &s[last..m.start()]).map_err(|e| e.to_string())?;
             out.push(b',');
             last = m.end();
         }
         if let Some(idx) = index {
-            serde_json::to_writer(&mut out, &caps.get(idx).map(span)).map_err(|e| e.to_string())?;
+            write_span(&mut out, caps.get(idx));
         } else {
-            let groups = caps.iter().map(|m| m.map(span)).collect::<Vec<_>>();
-            serde_json::to_writer(&mut out, &groups).map_err(|e| e.to_string())?;
+            out.push(b'[');
+            for i in 0..caps.len() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_span(&mut out, caps.get(i));
+            }
+            out.push(b']');
         }
         if out.len() > SPANS {
             return Err("regex output limit exceeded".into());
@@ -453,7 +530,7 @@ pub(super) fn execute(op: &str, args: &[&[u8]], native: bool) -> Result<Vec<u8>,
                         if i > 0 {
                             out.push(b',');
                         }
-                        serde_json::to_writer(&mut out, &span(m)).map_err(|e| e.to_string())?;
+                        write_span(&mut out, Some((m.start(), m.end())));
                     }
                     out.push(b']');
                     Ok(out)
@@ -582,7 +659,7 @@ fn match_limit_is_the_interpreters() {
 
 #[test]
 fn alternating_patterns_are_reused_and_evicted_in_lru_order() {
-    PATTERNS.with(|cache| cache.borrow_mut().clear());
+    PATTERNS.with(|cache| cache.borrow_mut().0.clear());
     let hot = compile_result("[a-z]+_[0-9]+").unwrap();
     let cold = compile_result("[0-9]+").unwrap();
     for i in 2..CACHE_SIZE {
@@ -591,13 +668,13 @@ fn alternating_patterns_are_reused_and_evicted_in_lru_order() {
     assert!(Rc::ptr_eq(&hot, &compile_result("[a-z]+_[0-9]+").unwrap()));
     let error = compile_result("[").unwrap_err();
     assert_eq!(compile_result("[").unwrap_err(), error);
-    PATTERNS.with(|cache| assert_eq!(cache.borrow().back().unwrap().0, "[0-9]+"));
+    PATTERNS.with(|cache| assert_eq!(cache.borrow().0.back().unwrap().0, "[0-9]+"));
     compile_result("extra").unwrap();
     assert!(!Rc::ptr_eq(&cold, &compile_result("[0-9]+").unwrap()));
     assert!(Rc::ptr_eq(&hot, &compile_result("[a-z]+_[0-9]+").unwrap()));
-    PATTERNS.with(|cache| assert_eq!(cache.borrow().len(), CACHE_SIZE));
+    PATTERNS.with(|cache| assert_eq!(cache.borrow().0.len(), CACHE_SIZE));
     std::thread::spawn(|| {
-        PATTERNS.with(|cache| assert!(cache.borrow().is_empty()));
+        PATTERNS.with(|cache| assert!(cache.borrow().0.is_empty()));
         assert_eq!(
             run("find_all", &[b"[0-9]+", "式1-23".as_bytes()]).unwrap(),
             b"[[3,4],[5,7]]"
@@ -605,4 +682,83 @@ fn alternating_patterns_are_reused_and_evicted_in_lru_order() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn threads_share_bounded_programs_but_no_failures() {
+    let known = |pattern: &str| {
+        let programs = PROGRAMS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(programs.0.len() <= CACHE_SIZE);
+        programs.0.iter().any(|(key, _)| key == pattern)
+    };
+    // More patterns than either level holds, from eight threads at once.
+    std::thread::scope(|scope| {
+        for t in 0..8 {
+            scope.spawn(move || {
+                for i in 0..3 * CACHE_SIZE {
+                    let n = (i * 7 + t) % (2 * CACHE_SIZE);
+                    let pattern = format!("(x{n})(é)?");
+                    let subject = format!("-x{n}é x{n}");
+                    let w = pattern.len() - "()(é)?".len();
+                    let expected = format!(
+                        "[[[1,{a}],[1,{b}],[{b},{a}]],[[{c},{d}],[{c},{d}],null]]",
+                        a = w + 3,
+                        b = w + 1,
+                        c = w + 4,
+                        d = 2 * w + 4
+                    );
+                    let got = run("captures_all", &[pattern.as_bytes(), subject.as_bytes()]);
+                    assert_eq!(String::from_utf8(got.unwrap()).unwrap(), expected);
+                    assert!(compile_result("(shared failure").is_err());
+                }
+                PATTERNS.with(|cache| assert_eq!(cache.borrow().0.len(), CACHE_SIZE));
+            });
+        }
+    });
+    assert!(!known("(shared failure"));
+}
+
+#[test]
+fn captures_visit_the_matches_of_captures_iter() {
+    let subjects = [
+        "",
+        "a",
+        "ab ba",
+        "aab",
+        "é",
+        "aéb𝄞b",
+        "日本 a語",
+        "\n\n",
+        "b\u{301}a",
+    ];
+    for pattern in [
+        "",
+        "a*",
+        "a|",
+        "|a",
+        "(a)|(b)",
+        "(a*)(b)?",
+        r"\b",
+        r"(?m)^",
+        "(?m)$",
+        r"\B",
+        "(é)?",
+        ".?",
+        r"(\w*)\s*",
+        "b(a)?$",
+        "(?:)(a)?",
+    ] {
+        let re = Regex::new(pattern).unwrap();
+        for subject in subjects {
+            let want: Vec<Vec<_>> = re
+                .captures_iter(subject)
+                .map(|caps| caps.iter().map(|m| m.map(span)).collect())
+                .collect();
+            assert_eq!(
+                captures(&re, subject, "captures_all", &[]).unwrap(),
+                serde_json::to_vec(&want).unwrap(),
+                "{pattern:?} in {subject:?}"
+            );
+        }
+    }
 }

@@ -71,7 +71,7 @@ impl h.Bench for TemplateParse {
     let cs = text.chars().collect()
     let text_len = cs.len()
     let vars = self.base.vars
-    let mut rendered = ""
+    let mut rendered = String.with_capacity(text_len)
     let mut i = 0
     while i < text_len {
       if i + 1 < text_len && cs[i] == '{' && cs[i + 1] == '{' {
@@ -90,7 +90,7 @@ impl h.Bench for TemplateParse {
           continue
         }
       }
-      rendered += cs[i].to_string()
+      rendered = rendered.push_char(cs[i])
       i += 1
     }
     TemplateParse { base: self.base, rendered: rendered, checksum_val: h.u32(self.checksum_val + rendered.byte_len()) }

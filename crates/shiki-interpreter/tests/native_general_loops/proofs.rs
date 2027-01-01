@@ -1,7 +1,7 @@
 //! Issue #1241: what the guard of a loop copy proves about branches, masks,
 //! remainders and checked arithmetic. Every program runs in the evaluator,
 //! with the original loops, and with the copies.
-use super::{compare, cycles, graph, parity, promoted, reachable};
+use super::{compare, cycles, graph, on_big_stack, parity, promoted, reachable};
 use shiki_interpreter::{check, ir, native_codegen::jit};
 use shiki_syntax::{Diagnostic, parse};
 use std::{collections::BTreeMap, thread};
@@ -238,24 +238,28 @@ fn inlined_leaves_stay_in_the_copy_of_a_general_loop() {
         ],
     );
     // Only the pipeline of an object expands a leaf that can trap.
-    for (call, trap) in [
-        ("run([1.0, 0.5, 0.25], [0.0, 0.0, 0.0], 3, 1)", None),
-        ("run([1.0], [0.0, 0.0], 2, 1)", Some("SHK-R007")),
-        ("run([1.0, 2.0], [0.0, 0.0], 2, Int.MAX)", Some("SHK-R001")),
-    ] {
-        let src = format!("{run}\nfn main() {{ let _ = {call} }}");
-        let ast = parse(&src).unwrap();
-        let checked = check(&ast).unwrap();
-        let want = checked.run(&mut vec![]).err();
-        let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
-        let verified = ir::opt::verify_aot(&mut core, &Default::default()).unwrap();
-        let jit = jit::compile_verified(&verified).unwrap();
-        let got = jit.call_counted(jit.function("main").unwrap(), None, &mut Default::default());
-        let site = |d: &Diagnostic| (d.code, d.span, d.backtrace.clone());
-        assert_eq!(got.err().as_ref().map(site), want.as_ref().map(site));
-        assert_eq!(want.map(|d| d.code), trap);
-        assert_eq!(checks(jit.clif()).0, 0, "{}", jit.clif());
-    }
+    on_big_stack(|| {
+        for (call, trap) in [
+            ("run([1.0, 0.5, 0.25], [0.0, 0.0, 0.0], 3, 1)", None),
+            ("run([1.0], [0.0, 0.0], 2, 1)", Some("SHK-R007")),
+            ("run([1.0, 2.0], [0.0, 0.0], 2, Int.MAX)", Some("SHK-R001")),
+        ] {
+            let src = format!("{run}\nfn main() {{ let _ = {call} }}");
+            let ast = parse(&src).unwrap();
+            let checked = check(&ast).unwrap();
+            let want = checked.run(&mut vec![]).err();
+            let mut core =
+                ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+            let verified = ir::opt::verify_aot(&mut core, &Default::default()).unwrap();
+            let jit = jit::compile_verified(&verified).unwrap();
+            let got =
+                jit.call_counted(jit.function("main").unwrap(), None, &mut Default::default());
+            let site = |d: &Diagnostic| (d.code, d.span, d.backtrace.clone());
+            assert_eq!(got.err().as_ref().map(site), want.as_ref().map(site));
+            assert_eq!(want.map(|d| d.code), trap);
+            assert_eq!(checks(jit.clif()).0, 0, "{}", jit.clif());
+        }
+    });
 }
 
 #[test]

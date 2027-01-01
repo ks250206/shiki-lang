@@ -95,7 +95,7 @@ jobs:
           node-version: 24
       - uses: ./.github/actions/setup-shiki
         with:
-          version: v0.15.0
+          version: v0.15.1
       - run: python3 -B scripts/stdlib_fast.py
 
   # Designated writer for `linux-release` rust-cache on main.

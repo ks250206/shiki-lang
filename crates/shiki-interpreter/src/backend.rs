@@ -6433,6 +6433,7 @@ impl Lower<'_> {
                     "Array.filled"
                     | "Array.from_fn"
                     | "Array.with_capacity"
+                    | "String.with_capacity"
                     | "Int.parse_radix"
                     | "F64.from_bits"
                     | "Map.from"

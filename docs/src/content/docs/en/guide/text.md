@@ -360,6 +360,20 @@ heo
 abc
 ```
 
+To append one character at a time, write `s = s.push_char(c)`. It gives the same value as `s + c.to_string()`. If you know roughly how large the result will be, start from `String.with_capacity(n)`. `n` counts UTF-8 bytes, and a value outside 0 through 16,777,216 raises a runtime error (`SHK-R007`). Capacity is only a speed hint: the value equals `""`, and you can append more than `n` bytes.
+
+```shiki stage2
+fn main() effects { Console } {
+  let mut word = String.with_capacity(8)
+  for c in "a式🍎".chars() { word = word.push_char(c) }
+  println((word, word.byte_len()))
+}
+```
+
+```text title="Output"
+("a式🍎", 8)
+```
+
 Use `join(",")` on an array to insert a separator. For conversions between integers and strings in base `r`, use `to_string_radix(r)` and `Int.parse_radix(s, r)`. See [Values and types](../values/).
 
 ### Write a number in exponent notation

@@ -13,8 +13,11 @@ pub(super) const MAX_WORDS: usize = 32;
 /// The deepest record inside a record. Also bounds a type that holds itself.
 const MAX_DEPTH: usize = 8;
 
-/// Each field occupies a contiguous range, in declaration order. A view
-/// contributes its owner, data pointer and length.
+/// Each field occupies a contiguous range, in declaration order. A record
+/// inside contributes its own fields, as far as they fit. Any other field is a
+/// *leaf* with the lanes of its [`leaf`] pass: one word for a scalar, and for
+/// every handle the runtime can describe from its header alone. What is inside
+/// of such an opaque value does not matter here (#1254).
 ///
 /// The ownership plan counts one reference per record. Here it stands for one
 /// reference to every owner inside (#1245): to retain the record retains each
@@ -25,8 +28,11 @@ const MAX_DEPTH: usize = 8;
 pub(in crate::native_codegen) struct Fields {
     ends: [u8; MAX_WORDS],
     floats: u32,
-    nested: bool,
-    /// The words with the owner of a view.
+    /// The fields which are records without a box of their own.
+    nested: u32,
+    /// The first word of every leaf.
+    heads: u32,
+    /// The words with an owner. It is always the first word of its leaf.
     owners: u32,
     words: u8,
     /// The words which cross a call. All of them, except in a parameter of
@@ -34,14 +40,23 @@ pub(in crate::native_codegen) struct Fields {
     live: u32,
 }
 
+type Layouts = BTreeMap<IrTy, Result<Fields, Reason>>;
+
+/// A type that holds itself has no finite layout, not even as a child.
+const ENDLESS: Reason = "nesting-depth";
+
 impl Fields {
+    /// The layout depends on the type alone. Every function, and the splitting
+    /// of records in front of this analysis, sees the same one.
     pub(super) fn of(p: &Program<Function>, ty: &IrTy) -> Result<Self, Reason> {
-        Self::at(p, ty, 0)
+        Self::at(p, ty, 0, &mut Layouts::new())
     }
-    fn at(p: &Program<Function>, ty: &IrTy, depth: usize) -> Result<Self, Reason> {
-        if depth > MAX_DEPTH {
-            return Err("nesting-depth");
-        }
+    fn at(
+        p: &Program<Function>,
+        ty: &IrTy,
+        depth: usize,
+        seen: &mut Layouts,
+    ) -> Result<Self, Reason> {
         let IrTy::Adt(id, args) = ty else {
             return Err("not-a-record");
         };
@@ -49,6 +64,24 @@ impl Fields {
         let Shape::Record(fields) = &adt.shape else {
             return Err("not-a-record");
         };
+        if let Some(&known) = seen.get(ty) {
+            return known;
+        }
+        if depth > MAX_DEPTH {
+            return Err(ENDLESS);
+        }
+        let shape = Self::layout(p, ty, fields, args, depth, seen);
+        seen.insert(ty.clone(), shape);
+        shape
+    }
+    fn layout(
+        p: &Program<Function>,
+        ty: &IrTy,
+        fields: &[ir::Field],
+        args: &[IrTy],
+        depth: usize,
+        seen: &mut Layouts,
+    ) -> Result<Self, Reason> {
         if !(1..=MAX_WORDS).contains(&fields.len()) {
             return Err("field-count");
         }
@@ -58,41 +91,47 @@ impl Fields {
         ) {
             return Err("boxed-layout");
         }
+        // What each field needs at least, and the layout of a record in it.
+        let mut parts = vec![];
+        for field in fields {
+            let ty = ir::subst(&field.ty, args);
+            let child = match Self::at(p, &ty, depth + 1, seen) {
+                Err(ENDLESS) => return Err(ENDLESS),
+                child => child.ok(),
+            };
+            parts.push((leaf(p, &ty).ok_or("field-type")?, child));
+        }
+        let mut rest: usize = parts.iter().map(|(pass, _)| pass.lanes().count()).sum();
+        if rest > MAX_WORDS {
+            return Err("word-cap");
+        }
         let mut shape = Self {
             ends: [0; MAX_WORDS],
             floats: 0,
-            nested: false,
+            nested: 0,
+            heads: 0,
             owners: 0,
             words: 0,
             live: 0,
         };
-        for (k, field) in fields.iter().enumerate() {
-            if usize::from(shape.words) == MAX_WORDS {
-                return Err("word-cap");
-            }
-            let width = match ir::subst(&field.ty, args) {
-                IrTy::Int | IrTy::Bool | IrTy::Char => 1,
-                // Native F32 registers, like F32 Slots, contain widened floats.
-                IrTy::F64 | IrTy::F32 => {
-                    shape.floats |= 1 << shape.words;
-                    1
+        for (k, (pass, child)) in parts.into_iter().enumerate() {
+            let at = shape.len();
+            let width = pass.lanes().count();
+            rest -= width;
+            // The first records take the room which the others do not need.
+            if let Some(child) = child.filter(|c| at + c.len() + rest <= MAX_WORDS) {
+                shape.nested |= 1 << k;
+                shape.floats |= child.floats << at;
+                shape.heads |= child.heads << at;
+                shape.owners |= child.owners << at;
+                shape.words += child.words;
+            } else {
+                shape.heads |= 1 << at;
+                shape.owners |= u32::from(pass.owner()) << at;
+                for (i, _) in pass.lanes().enumerate().filter(|&(_, ty)| ty == F64) {
+                    shape.floats |= 1 << (at + i);
                 }
-                IrTy::Array(_) | IrTy::String | IrTy::Octets => {
-                    shape.owners |= 1 << shape.words;
-                    3
-                }
-                ty @ IrTy::Adt(..) => {
-                    let child = Self::at(p, &ty, depth + 1)?;
-                    shape.nested = true;
-                    shape.floats |= child.floats << shape.words;
-                    shape.owners |= child.owners << shape.words;
-                    child.words
-                }
-                _ => return Err("field-type"),
-            };
-            shape.words += width;
-            if usize::from(shape.words) > MAX_WORDS {
-                return Err("word-cap");
+                shape.words += width as u8;
             }
             shape.ends[k] = shape.words;
         }
@@ -101,10 +140,15 @@ impl Fields {
     }
 
     pub(super) fn flat(self) -> bool {
-        self.scalar() && !self.nested
+        self.scalar() && self.nested == 0 && self.leaves() == self.len()
     }
 
-    /// A record of scalars only, possibly of such records.
+    /// Whether field `k` is a record without a box of its own.
+    pub(super) fn nests(self, k: usize) -> bool {
+        self.nested & (1 << k) != 0
+    }
+
+    /// A record without owners, possibly with such records inside.
     pub(super) fn scalar(self) -> bool {
         self.owners == 0
     }
@@ -140,7 +184,7 @@ impl Fields {
 }
 
 impl Fields {
-    /// Fields that hold no record, over all levels. A view is one of them.
+    /// Fields that hold no unboxed record, over all levels.
     pub(super) fn leaves(self) -> usize {
         self.leaf(self.len())
     }
@@ -151,8 +195,73 @@ impl Fields {
     }
     /// How many leaves start in front of a word at which one does.
     fn leaf(self, word: usize) -> usize {
-        word - 2 * self.owners().filter(|&k| k < word).count()
+        (self.heads & mask(0..word)).count_ones() as usize
     }
+}
+
+/// How one field crosses a call if it keeps its box. Its first lane holds the
+/// only reference, if any. Together the lanes restore every byte of its Slot
+/// that the runtime can observe, so a record which is built again from them
+/// cannot be told from the original.
+pub(super) fn leaf(p: &Program<Function>, ty: &IrTy) -> Option<Pass> {
+    match ty {
+        IrTy::Int
+        | IrTy::Bool
+        | IrTy::Char
+        | IrTy::F64
+        | IrTy::F32
+        | IrTy::Array(_)
+        | IrTy::String
+        | IrTy::Octets
+        | IrTy::Function(..)
+        | IrTy::Adt(..) => slot(p, ty),
+        _ => None,
+    }
+}
+
+/// The lanes of any value, also of one without a place in a frameless function.
+pub(super) fn slot(p: &Program<Function>, ty: &IrTy) -> Option<Pass> {
+    let repr = Repr::of_core(p, ty, true)?;
+    if let Some(pass) = heap::pass(p, ty, repr) {
+        return Some(pass);
+    }
+    let handle = |id: &ir::AdtId| {
+        let name = p.adts[id.0].item.name.as_str();
+        if name == "$Cell" {
+            return Some(Pass::Handle { len: false });
+        }
+        let name = name
+            .strip_prefix("<prelude>::")
+            .or_else(|| name.strip_prefix("std::wasmgc_prelude::"))?;
+        // Their constructors and every native edit write a whole record with
+        // neither a tag nor a payload kind.
+        matches!(
+            name,
+            "WgMap" | "WgSet" | "WgDeque" | "WgKeyHeap" | "WgEnumMap" | "WgEnumSet"
+        )
+        .then_some(Pass::Handle { len: true })
+    };
+    match ty {
+        IrTy::Adt(id, _) if repr == Repr::BoxedAdt => handle(id),
+        _ => None,
+    }
+    .or(Some(Pass::Slot))
+}
+
+/// The type of every field, and whether it is a record without its own box.
+pub(super) fn children(p: &Program<Function>, ty: &IrTy) -> Vec<(IrTy, bool)> {
+    let IrTy::Adt(id, args) = ty else {
+        return vec![];
+    };
+    let Shape::Record(fields) = &p.adts[id.0].shape else {
+        return vec![];
+    };
+    let shape = Fields::of(p, ty);
+    fields
+        .iter()
+        .enumerate()
+        .map(|(k, f)| (ir::subst(&f.ty, args), shape.is_ok_and(|s| s.nests(k))))
+        .collect()
 }
 
 fn mask(words: std::ops::Range<usize>) -> u32 {
@@ -220,17 +329,24 @@ pub(super) fn select(
         }
     }
     let mut results = vec![None; calls.len()];
-    let direct = |n: usize| calls.get(n).and_then(|c| c.as_ref().ok())?.heap.as_ref();
+    let frameless = |n: usize| matches!(calls.get(n), Some(Ok(c)) if c.heap.is_some());
+    // Only the boundary of a function with a frame can be private (#1254).
+    let private = |n: usize| matches!(calls.get(n), Some(Ok(c)) if c.has_parent());
     for (n, (f, plan)) in p.functions.iter().zip(plans).enumerate() {
         if !plan.rc_elision || f.declaration.is_some() {
             continue;
         }
+        let unread = depth::unread(f);
         for (bi, b) in f.blocks.iter().enumerate() {
             let mut candidate = |id, ty: &IrTy| {
                 if plan.values.get(&id) == Some(&Repr::BoxedAdt) {
                     match Fields::of(p, ty) {
                         // Its function has no stack for a wide record.
-                        Ok(shape) if narrow(n) && shape.len() > REGISTER_WORDS => {
+                        Ok(shape)
+                            if narrow(n)
+                                && shape.len() > REGISTER_WORDS
+                                && !unread.contains(&id) =>
+                        {
                             if report {
                                 graph.shapeless.insert((n, id), "stack-budget");
                                 refuse(p, n, "stack-budget", ty);
@@ -250,12 +366,12 @@ pub(super) fn select(
             };
             // The frame of a Slot function receives its parameters in boxes.
             // Any other join can carry the fields in registers.
-            if direct(n).is_some() || bi != 0 {
+            if private(n) || bi != 0 {
                 for d in &b.params {
                     candidate(d.id, &d.ty);
                 }
             }
-            if direct(n).is_some()
+            if private(n)
                 && let Exit::Return(v) = b.terminator.as_ref().unwrap().kind
             {
                 results[n].get_or_insert(v);
@@ -272,9 +388,14 @@ pub(super) fn select(
                 ) {
                     candidate(i.result.id, &i.result.ty);
                 }
+                // Only the depth of these counts, so none needs a box.
+                if unread.contains(&i.result.id) {
+                    graph.roots.push((n, i.result.id));
+                }
             }
             if bi == 0
-                && let Some(layout) = direct(n)
+                && private(n)
+                && let Ok(call) = &calls[n]
             {
                 // The calling convention passes what exceeds its registers
                 // in the outgoing area of the caller, which `fits_stack`
@@ -283,19 +404,14 @@ pub(super) fn select(
                 // on both SysV and AArch64.
                 let mut words = 0;
                 let mut floats = 0;
-                for d in &b.params {
-                    let key = (n, d.id);
-                    graph.roots.push(key);
-                    if let Some(pass) = layout.values.get(&d.id) {
-                        words += pass.lanes().count();
-                        floats += pass.lanes().filter(|&ty| ty == F64).count();
-                    }
+                for (d, pass) in b.params.iter().zip(&call.params) {
+                    graph.roots.push((n, d.id));
+                    words += pass.lanes().count();
+                    floats += pass.lanes().filter(|&ty| ty == F64).count();
                 }
-                for d in &b.params {
+                for (d, pass) in b.params.iter().zip(&call.params) {
                     let key = (n, d.id);
-                    if let Some(shape) = graph.shapes.get(&key)
-                        && let Some(pass) = layout.values.get(&d.id)
-                    {
+                    if let Some(shape) = graph.shapes.get(&key) {
                         let extra = shape.len().saturating_sub(pass.lanes().count());
                         let fp = shape.floats.count_ones() as usize;
                         if narrow(n) && words + extra > heap::MAX_ARGUMENT_WORDS {
@@ -310,7 +426,7 @@ pub(super) fn select(
                 }
             }
         }
-        if direct(n).is_none() {
+        if !frameless(n) {
             // A framed edge moves one reference from Slot to Slot (#1246), but
             // a record with more keeps the others in Slots of its own (#1245).
             for d in f.blocks.iter().skip(1).flat_map(|b| &b.params) {
@@ -333,17 +449,24 @@ pub(super) fn select(
             .map(|d| d.id)
             .collect();
         // A flat parameter can arrive in a box. Unpacking it would
-        // lose the storage donated to a still-boxed replacement.
+        // lose the storage donated to a still-boxed replacement. The same goes
+        // for any record that enters a frame: the boxed version reuses it.
+        let arrives = |v: ValueId| {
+            !frameless(n) && private(n) && f.blocks[0].params.iter().any(|d| d.id == v)
+        };
         for step in plans[n].blocks.iter().flat_map(|b| &b.steps) {
             if let Some(slot) = step.consume
-                && (direct(n).is_some() || joins.contains(&slot))
-                && graph.shapes.get(&(n, slot)).is_some_and(|s| s.flat())
+                && (frameless(n) || joins.contains(&slot))
+                && graph
+                    .shapes
+                    .get(&(n, slot))
+                    .is_some_and(|s| s.flat() || arrives(slot))
             {
                 graph.require((n, slot), (n, step.result));
             }
         }
         // A framed caller passes the fields of a flat heap item in registers.
-        let edits = value_ops && direct(n).is_none();
+        let edits = value_ops && !frameless(n);
         let popped = if edits {
             keyed::popped(p, f)
         } else {
@@ -376,17 +499,27 @@ pub(super) fn select(
                         graph.reject.extend(boxed.map(|v| (v, "framed-callee")));
                     }
                     Op::Record(fields) => {
-                        for &(_, v) in fields {
-                            // An aggregate child must itself be virtual.
-                            if matches!(plans[n].values.get(&v), Some(Repr::BoxedAdt)) {
+                        for &(k, v) in fields {
+                            if !matches!(plans[n].values.get(&v), Some(Repr::BoxedAdt)) {
+                                continue;
+                            }
+                            // A record inside must itself be virtual, while
+                            // an opaque field is its box.
+                            if graph.shapes.get(&dst).is_some_and(|s| !s.nests(k.0)) {
+                                graph.reject.push(((n, v), "opaque-field"));
+                            } else {
                                 graph.together((n, v), dst);
                             }
                         }
                     }
-                    Op::Field(v, _)
+                    Op::Field(v, k)
                         if plans[n].values.get(&i.result.id) == Some(&Repr::BoxedAdt) =>
                     {
-                        graph.together((n, *v), dst)
+                        if graph.shapes.get(&(n, *v)).is_some_and(|s| !s.nests(k.0)) {
+                            graph.reject.push((dst, "opaque-field"));
+                        } else {
+                            graph.together((n, *v), dst);
+                        }
                     }
                     Op::Field(..) => {}
                     Op::Call {
@@ -439,7 +572,7 @@ pub(super) fn select(
                 let payload = payload.iter().map(|d| ((n, d.id), "switch-edge"));
                 graph.reject.extend(payload);
                 for (&v, d) in edge.args.iter().zip(explicit) {
-                    if direct(n).is_some() {
+                    if frameless(n) {
                         graph.together((n, v), (n, d.id));
                     } else {
                         // A framed edge can read the fields of a box.
@@ -490,15 +623,14 @@ pub(super) fn select(
     let live = project(p, &selected);
     for (n, call) in calls.iter_mut().enumerate() {
         let Ok(call) = call else { continue };
-        let Some(layout) = &mut call.heap else {
-            continue;
-        };
-        if selected[n].is_empty() {
+        if selected[n].is_empty() || !call.has_parent() {
             continue;
         }
-        let h = std::sync::Arc::make_mut(layout);
-        for (&v, &shape) in &selected[n] {
-            h.values.insert(v, Pass::Fields(shape));
+        if let Some(layout) = &mut call.heap {
+            let h = std::sync::Arc::make_mut(layout);
+            for (&v, &shape) in &selected[n] {
+                h.values.insert(v, Pass::Fields(shape));
+            }
         }
         for (param, d) in call.params.iter_mut().zip(&p.functions[n].blocks[0].params) {
             if let Some(&shape) = selected[n].get(&d.id) {
@@ -513,10 +645,12 @@ pub(super) fn select(
     selected
 }
 
-/// Only for the report of [`refusal`].
+/// Only for the report of [`refusal`]. A handle of the runtime is no more a
+/// record than an enum is: it always crosses as one opaque word (#1254).
 fn is_record(p: &Program<Function>, ty: &IrTy) -> bool {
     refusal::working();
     matches!(ty, IrTy::Adt(id, _) if matches!(p.adts[id.0].shape, Shape::Record(_)))
+        && !matches!(slot(p, ty), Some(Pass::Handle { .. }))
 }
 
 /// Report a record that stays boxed in function `n`.
@@ -529,9 +663,16 @@ fn refuse(p: &Program<Function>, n: usize, why: Reason, ty: &IrTy) {
 
 /// The words of every virtual record that some operation reads, as a least
 /// fixed point over calls and joins. A word which a parameter only forwards to
-/// another unread word stays dead, also around a recursive call.
+/// another unread word stays dead, also around a recursive call. A constructor
+/// reads what the check of its depth needs, even if nobody reads the record.
 fn project(p: &Program<Function>, selected: &[Shapes]) -> BTreeMap<Node, u32> {
     let mut live = BTreeMap::<Node, u32>::new();
+    for (n, (f, shapes)) in p.functions.iter().zip(selected).enumerate() {
+        for (v, all) in depth::of(p, f, shapes) {
+            let words = all.into_iter().fold(0, |m, deep| m | deep.words());
+            live.insert((n, v), words);
+        }
+    }
     let mut changed = true;
     while std::mem::take(&mut changed) {
         for (n, f) in p.functions.iter().enumerate() {
@@ -619,6 +760,86 @@ fn project(p: &Program<Function>, selected: &[Shapes]) -> BTreeMap<Node, u32> {
         }
     }
     live
+}
+
+/// Records which only collect the fields for one call that borrows them, or for
+/// the check of their depth. Their operands outlive the call, so such a record
+/// needs no references of its own.
+/// `dropped` tells which owners go early behind an instruction (#580).
+pub(super) fn lent(
+    f: &Function,
+    plan: &abi::Frame,
+    shapes: &Shapes,
+    direct: &[Option<DirectCall>],
+    dropped: impl Fn(usize, usize, ValueId) -> bool,
+) -> BTreeSet<ValueId> {
+    let mut out = BTreeSet::new();
+    if shapes.values().all(|s| s.scalar()) {
+        return out;
+    }
+    let unread = depth::unread(f);
+    let mut uses = BTreeMap::<ValueId, usize>::new();
+    for b in &f.blocks {
+        let operands = b.instructions.iter().flat_map(|i| ir::seq::operands(&i.op));
+        let exit = ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind);
+        for v in operands.chain(exit) {
+            *uses.entry(v).or_default() += 1;
+        }
+    }
+    for (bi, (b, bp)) in f.blocks.iter().zip(&plan.blocks).enumerate() {
+        // The records that wait for their use, each with the fields it holds
+        // and the records inside which nothing else reads.
+        let mut open = BTreeMap::<ValueId, (Vec<ValueId>, Vec<ValueId>)>::new();
+        for (at, (i, step)) in b.instructions.iter().zip(&bp.steps).enumerate() {
+            let source = ir::seq::operands(&i.op).first().copied();
+            let moved = |v: &ValueId| {
+                step.args.contains(&Action::Move(*v))
+                    || step.last_borrows.contains(v)
+                    || (step.take || step.last_projection) && source == Some(*v)
+                    || [step.consume, step.acquire.map(|t| t.slot)].contains(&Some(*v))
+                    || dropped(bi, at, *v)
+            };
+            open.retain(|_, (fields, _)| !fields.iter().any(moved));
+            match &i.op {
+                Op::Record(operands) => {
+                    let d = i.result.id;
+                    let (mut fields, mut inside) = (vec![], vec![]);
+                    for &(_, v) in operands {
+                        match open.remove(&v).filter(|_| unread.contains(&d)) {
+                            Some((more, records)) => {
+                                fields.extend(more);
+                                inside.extend(records);
+                            }
+                            None => fields.push(v),
+                        }
+                    }
+                    if shapes.get(&d).is_some_and(|s| !s.scalar()) && !fields.iter().any(moved) {
+                        inside.push(d);
+                        match uses.get(&d) {
+                            None => out.extend(inside),
+                            Some(1) => {
+                                open.insert(d, (fields, inside));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+                Op::Call {
+                    target: Callee::Direct(id),
+                    args,
+                    ..
+                } => {
+                    if let Some(call) = &direct[id.0] {
+                        for (v, _) in args.iter().zip(&call.borrowed).filter(|(_, pin)| **pin) {
+                            out.extend(open.remove(v).map(|_| *v));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 pub(super) type Variables = BTreeMap<ValueId, (Fields, Vec<cranelift_frontend::Variable>)>;
@@ -842,6 +1063,7 @@ impl<M: Module> Slots<'_, '_, M> {
         p: &Program<Function>,
         inst: &Instruction,
         step: &abi::Step,
+        failure: Block,
     ) -> Result<bool, Error> {
         let d = &inst.result;
         let mut taken = false;
@@ -862,6 +1084,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 let mut lanes = vec![self.body.b.ins().iconst(I64, 0); shape.len()];
                 // One value can fill several fields, each with a reference.
                 let mut owned = BTreeMap::<ValueId, usize>::new();
+                let types = children(p, &d.ty);
                 for &(k, v) in fields {
                     let range = shape
                         .range(k.0)
@@ -871,14 +1094,24 @@ impl<M: Module> Slots<'_, '_, M> {
                         if child.scalar() {
                             continue;
                         }
-                    } else if shape.owners().any(|k| k == range.start) {
-                        // All views share the owner, pointer and length layout.
-                        lanes[range].copy_from_slice(&self.bundle(v, Pass::View(4)));
-                    } else {
+                    } else if self.regs.contains_key(&v) {
                         lanes[range.start] = self.read(v);
                         continue;
+                    } else {
+                        let pass =
+                            leaf(p, &types[k.0].0).ok_or_else(|| reject(d.span, "record leaf"))?;
+                        let owner = shape.owners().any(|k| k == range.start);
+                        lanes[range].copy_from_slice(&self.lanes(v, pass));
+                        if !owner {
+                            continue;
+                        }
                     }
                     *owned.entry(v).or_default() += 1;
+                }
+                self.check_depth(d, &lanes, failure)?;
+                // See [`lent`].
+                if self.loans.contains(&d.id) {
+                    owned.clear();
                 }
                 for &(k, v) in fields {
                     let Some(rest) = owned.get_mut(&v) else {
@@ -929,14 +1162,10 @@ impl<M: Module> Slots<'_, '_, M> {
                 taken = self.project_views(d.id, *v, range.clone(), &lanes, step);
                 if let Some(&(child, _)) = self.fields.get(&d.id) {
                     self.bind_fields(d.id, child, values);
-                } else if shape.owners().any(|k| k == range.start) {
-                    let repr = if matches!(d.ty, IrTy::Array(_)) {
-                        Repr::Array
-                    } else {
-                        Repr::String
-                    };
-                    let pass =
-                        heap::pass(p, &d.ty, repr).ok_or_else(|| reject(d.span, "view field"))?;
+                } else if self.regs.contains_key(&d.id) {
+                    self.define(d.id, values[0]);
+                } else {
+                    let pass = leaf(p, &d.ty).ok_or_else(|| reject(d.span, "field leaf"))?;
                     if self.heap.is_some() {
                         self.bind(d.id, pass, values);
                     } else {
@@ -946,8 +1175,6 @@ impl<M: Module> Slots<'_, '_, M> {
                         // must leave a loan's reference with its parent.
                         self.mark_loan(d.id, at);
                     }
-                } else {
-                    self.define(d.id, values[0]);
                 }
                 if self.heap.is_none() && step.last_projection && !shape.scalar() && !taken {
                     self.transfer(&[], &[], 0, &[*v], &[], &[])?;

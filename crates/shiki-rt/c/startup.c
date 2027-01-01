@@ -261,7 +261,8 @@ static void emit_failure(void) {
     free(pending.message);
 }
 
-#if defined(SHIKI_TASKS) && !defined(SHIKI_NO_CHECKED_ARRAY)
+#if defined(SHIKI_TASKS) && (!defined(SHIKI_NO_CHECKED_ARRAY) || !defined(SHIKI_NO_JSON_DOM) || \
+                             !defined(SHIKI_NO_JSON_QUOTE) || !defined(SHIKI_NO_REGEX_GROUPS))
 // A task without a fast entry limit may still pack if nothing stops it.
 // Leave pending requests for the portable loop to consume at its original
 // call site.

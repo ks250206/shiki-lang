@@ -3,14 +3,13 @@
 //! program runs on the evaluator and on the JIT, with the passes below turned
 //! off one after the other. Values, output and diagnostics agree, and no build
 //! leaks or releases a reference twice.
+use super::cells;
+pub(super) use shiki_interpreter::native_codegen::jit::Counts;
 use shiki_interpreter::{
     check, ir,
-    native_codegen::{
-        NativeOptConfig, NativeOptPass,
-        jit::{self, Counts},
-    },
+    native_codegen::{NativeOptConfig, NativeOptPass, jit},
 };
-use shiki_syntax::{Diagnostic, parse};
+use shiki_syntax::Diagnostic;
 use std::collections::BTreeMap;
 
 const PASSES: [&str; 8] = [
@@ -65,7 +64,11 @@ impl<'a> Assign<'a> {
         for item in src.split("struct ").skip(1) {
             let (name, fields) = item.split_once(" {").unwrap();
             let fields = fields.split_once('}').unwrap().0;
-            for field in fields.split(", ") {
+            let mut depth = 0;
+            for field in fields.split(|c: char| {
+                depth += i32::from(c == '[') - i32::from(c == ']');
+                depth == 0 && c == ','
+            }) {
                 let field = field.split(':').next().unwrap().trim();
                 let old = owners.insert(field, name);
                 assert!(old.is_none(), "{field} is ambiguous");
@@ -222,24 +225,27 @@ impl<'a> Assign<'a> {
     }
 }
 
-struct Run {
+pub(super) struct Run {
     /// The code of the trap that ended the program.
-    code: Option<&'static str>,
-    output: String,
+    pub(super) code: Option<&'static str>,
+    /// Where in the source that trap is.
+    pub(super) at: Option<usize>,
+    pub(super) output: String,
     /// With every pass.
-    counts: Counts,
+    pub(super) counts: Counts,
     /// Without the ownership passes, so every record keeps its box.
-    boxed: Counts,
+    pub(super) boxed: Counts,
 }
 
-fn agree(src: &str) -> Run {
+pub(super) fn agree(src: &str) -> Run {
     let src = Assign::expand(src);
     on_a_deep_stack(|| compare(&src))
 }
 
 fn compare(src: &str) -> Run {
-    let ast = parse(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    let ast = cells::load(src);
     let checked = check(&ast).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    let seed = cells::Seed::new(src);
     let mut output = vec![];
     let error = checked.run(&mut output).err();
     let output = String::from_utf8(output).unwrap();
@@ -251,7 +257,7 @@ fn compare(src: &str) -> Run {
     let more = [generic, NativeOptConfig::all()].map(|native| ("none", native));
     for (passes, native) in all.into_iter().chain(more) {
         let opt = ir::opt::OptConfig::from_disable_list(passes).unwrap();
-        let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+        let mut core = seed.core();
         let verified = ir::opt::verify_aot(&mut core, &opt)
             .unwrap_or_else(|e| panic!("{passes}: {e:?}\n{src}"));
         let jit = jit::compile_verified_with_opt(&verified, native, &opt)
@@ -274,6 +280,7 @@ fn compare(src: &str) -> Run {
     }
     let boxed = counts.swap_remove(6);
     Run {
+        at: error.as_ref().map(|e| e.span.start),
         code: error.map(|e| e.code),
         output,
         counts: counts.swap_remove(0),
@@ -282,13 +289,13 @@ fn compare(src: &str) -> Run {
 }
 
 /// A program that must end normally.
-fn completes(src: &str) -> Run {
+pub(super) fn completes(src: &str) -> Run {
     let run = agree(src);
     assert_eq!(run.code, None, "{src}");
     run
 }
 
-fn traps(src: &str, code: &str) -> Run {
+pub(super) fn traps(src: &str, code: &str) -> Run {
     let run = agree(src);
     assert_eq!(run.code, Some(code), "{src}");
     run

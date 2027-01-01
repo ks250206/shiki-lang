@@ -13,7 +13,7 @@ const TEXT_LIMIT: usize = if cfg!(target_family = "wasm") {
     16 << 20
 };
 /// The longest array `Array.filled` and `Array.from_fn` make (ADR 0221), and
-/// the largest capacity `Array.with_capacity` takes:
+/// the largest capacity `Array.with_capacity` and `String.with_capacity` take:
 /// 2^24 elements, the bytes of the largest byte array of the standard
 /// library (`standard::BYTE_LIMIT`).
 pub(crate) const ARRAY_LENGTH: usize = 1 << 24;
@@ -986,6 +986,7 @@ pub(super) fn eq_ignore_case(a: &str, b: &str) -> bool {
 }
 
 /// The static builtins of ADR 0115 (`Array.filled`, `Array.from_fn`,
+/// `Array.with_capacity`, `String.with_capacity`,
 /// `Int.parse_radix`, `F64.from_bits`) and the diverging `panic`, `todo`
 /// and `unreachable`, shared by every evaluator. `None` for another name.
 pub fn static_builtin<M: crate::operations::Operations>(
@@ -1063,6 +1064,12 @@ pub fn static_builtin<M: crate::operations::Operations>(
             vm.check_comptime_len(n, span)?;
             Ok(V::Array(Vec::with_capacity(n.min(1 << 20)).into(), 1))
         })(),
+        // A text is immutable here, so there is nothing to reserve.
+        "String.with_capacity" => usize::try_from(args[0].integer())
+            .ok()
+            .filter(|&n| n <= ARRAY_LENGTH)
+            .map(|_| text(String::new()))
+            .ok_or_else(|| invalid(span, "invalid string capacity: expected 0..=16777216").into()),
         "Int.parse_radix" => (|| {
             let V::Lit(L::String(s)) = &args[0] else {
                 unreachable!("checked String argument")

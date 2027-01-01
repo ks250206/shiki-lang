@@ -1,0 +1,42 @@
+import std.regex
+import std.serde
+
+// Workers match with the same and with their own patterns, and parse, quote
+// and share parts of one text. Results do not depend on the schedule.
+async fn work(n: Int) -> (Int, Int, String, Option[serde.Value]) effects { Async } {
+  let text = shared()
+  let mut matches = 0
+  let mut bytes = 0
+  let mut last = ""
+  for i in 0..<40 {
+    for pattern in ["(\\w+)-(\\d+)?", "(k" + (i % 90 + n).to_string() + ")|(é)", "(bad" + i.to_string()] {
+      matches += regex.captures_all(pattern, text).map(fn(rows: Array[Array[Option[String]]]) { rows.len() }).unwrap_or(1)
+      let out = regex.replace_all_with(pattern, text, fn(row: Array[Option[String]]) {
+        "<" + row[row.len() - 1].unwrap_or("none") + ">"
+      })
+      last = match out { Ok(s) => s, Err(e) => e }
+      bytes += last.byte_len()
+    }
+  }
+  let doc = serde.parse_json("{\"id\":" + n.to_string() + ",\"text\":\"" + text + "\\n\",\"rows\":[[1,2.5],[null,true]]}").unwrap()
+  bytes += doc.to_json().byte_len()
+  (matches, bytes, last, doc.get("text"))
+}
+
+fn shared() -> String { "ab-12 é k3-k17 " + "x-1 雪 ".repeat(20) }
+
+async fn rows(part: serde.Value) -> String effects { Async } {
+  let mut sum = ""
+  for _ in 0..<200 { sum = part.to_json() }
+  sum
+}
+
+async fn main() effects { Async, Console, Clock } {
+  for r in await Task.all([1, 2, 3, 4, 5, 6, 7, 8], 4, work) { println(r) }
+  let doc = serde.parse_json("[{\"a\":[1,\"two\",null]},[false,{\"b\":{}}],\"\\u00e9\",-0.0]").unwrap()
+  let parts = doc.as_array().unwrap()
+  println(await Task.all(parts.concat(parts), 4, rows))
+  println(doc)
+  // A deadline and a request to stop keep the loops of the portable bodies.
+  println(await Task.timeout(60000, work(9)))
+}

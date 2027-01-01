@@ -958,6 +958,7 @@ prelude String.pad_end: fn(Int, String) -> String
 prelude String.pad_start: fn(Int, Char) -> String
 prelude String.pad_start: fn(Int, String) -> String
 prelude String.parent: fn() -> Option[String]
+prelude String.push_char: fn(Char) -> String
 prelude String.repeat: fn(Int) -> String
 prelude String.replace: fn(String, String) -> String
 prelude String.replacen: fn(String, String, Int) -> String

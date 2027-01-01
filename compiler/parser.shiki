@@ -4897,7 +4897,7 @@ fn qualified(p: Input, a: Int, b: Int) -> Name {
     let label = if p.shared.contains(member) && unqualified { scoped } else { member }
     let subscription = signatures.subscription(owner, member) && (!p.declared.contains(owner) || member == "new" || member == "subscribe") && !p.statics.contains(scoped)
     let builtin_owner = ["Map", "Set", "SortedMap", "SortedSet", "Deque", "EnumMap", "EnumSet", "Array", "Char", "Int", "F64", "Soa", "BinaryHeap", "Csv", "Json", "Toml", "Yaml", "Io", "Udp", "Task", "Serial", "Tcp", "Http", "WebSocket", "Rpc", "EventStore", "Sql", "Db", "Cli", "Process", "Fs", "Clock", "Calendar", "Raster", "C", "Wit", "Ai", "Channel", "Gc", "Mutex", "Semaphore", "Atomic", "Cell", "Dns", "Smtp", "Sys", "Signal", "Https", "Http2", "Http3", "Env", "Uuid", "Random", "Crypto", "Bytes", "Compress", "WebFormat", "Hash", "Digest", "Ident", "Regex", "Safetensors", "SciFormat", "Linear", "Cnn", "Eis", "BigInt", "BigFloat", "Decimal", "Rational", "Interval", "Plot", "WebRtc", "Console"].contains(owner)
-    let builtin = unqualified && !user && !p.statics.contains(scoped) && (subscription || (owner == "Simd" && !p.declared.contains(owner)) || builtin_owner && !(implicit_name(owner) && p.declared.contains(owner)))
+    let builtin = unqualified && !user && !p.statics.contains(scoped) && (subscription || (owner == "Simd" || owner == "String" && member == "with_capacity") && !p.declared.contains(owner) || builtin_owner && !(implicit_name(owner) && p.declared.contains(owner)))
     if p.const_names.contains(owner) || member == "zero" && (owner == "Int" || owner == "F64") {
       return n
     }

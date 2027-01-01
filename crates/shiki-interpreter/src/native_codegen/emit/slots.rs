@@ -14,6 +14,8 @@ use cranelift_module::FuncOrDataId;
 
 mod chains;
 mod chunks;
+mod depth;
+mod diamond;
 mod direct;
 mod early;
 mod fields;
@@ -38,6 +40,7 @@ mod stores;
 mod version;
 pub use direct::Exclusion;
 pub(in crate::native_codegen) use direct::{DirectCall, conventions, direct_calls};
+pub use general::MODULE_BUDGET as LOOP_COPIES;
 pub use map::SlotStats;
 pub(in crate::native_codegen) use map::report;
 use map::{Copies, Facts, SlotId, SlotMap};
@@ -324,6 +327,8 @@ struct Slots<'a, 'b, M> {
     /// Immediate words of indexed tuples used only by equality.
     tuple_cache: BTreeMap<ValueId, Vec<Value>>,
     fields: fields::Variables,
+    /// What the constructors of these records look at, see [`depth`].
+    depths: depth::Checks,
     returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
     /// results. `None` gives each call its own, as before #610.
@@ -349,6 +354,9 @@ struct Slots<'a, 'b, M> {
     promoted: version::Promotion,
     /// Emitted (bounds, overflow) checks actually omitted.
     elided: (usize, usize),
+    /// Collects the overflow flags of an arm that may not be taken, instead of
+    /// a trap for each.
+    overflow: Option<Vec<Value>>,
     /// The entry test that still holds at this point.
     entry: Option<SharedEntry>,
     /// The entry tests of the whole activation, see [`Slots::entry_tests`].
@@ -2011,12 +2019,16 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
     }
     if matches!(root, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
         "<prelude>::WgSet" | "std::wasmgc_prelude::WgSet"))
-        && *root == sig.result
         && args.len() == 2
     {
+        let same = *root == sig.result;
         return match name {
-            "set_insert" if primitive(callee, "tree_put") => Some(9),
-            "set_remove" if primitive(callee, "tree_remove") => Some(8),
+            // A Set is the record of its tree, like a Map.
+            "set_contains" if sig.result == IrTy::Bool && primitive(callee, "tree_get") => {
+                Some(MAP_CONTAINS)
+            }
+            "set_insert" if same && primitive(callee, "tree_put") => Some(9),
+            "set_remove" if same && primitive(callee, "tree_remove") => Some(8),
             _ => None,
         };
     }
@@ -2058,13 +2070,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
     // The caller and this body read the same plan (#610).
-    let direct = if indirect_entry {
+    let convention = if indirect_entry {
         None
     } else {
         rt.direct[n].clone()
     };
+    let (direct, boundary) = match convention {
+        Some(c) if c.framed.is_some() => (None, Some(c)),
+        c => (c, None),
+    };
+    let private = direct.as_ref().or(boundary.as_ref());
     let mut regs = scalar::registers(&mut b, plan);
-    let indirect = direct.is_none()
+    let indirect = private.is_none()
         && (indirect_entry || rt.indirect_only[n])
         && rt.tracked.is_empty()
         && !rt.adapters.contains_key(&n)
@@ -2074,7 +2091,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let layout = direct.as_ref().and_then(|c| c.heap.as_ref());
     let mut returns = vec![];
     let mut zeros = vec![];
-    if let Some(c) = direct.as_ref().filter(|c| c.registers) {
+    if let Some(c) = private.filter(|c| c.registers) {
         for ty in c.result.lanes() {
             let var = b.declare_var(ty);
             let zero = if ty == F64 {
@@ -2090,18 +2107,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let incoming = b.block_params(start).to_vec();
     let ctx = incoming[0];
     let null = b.ins().iconst(ptr, 0);
-    let (parent, call, result, counts) = if direct.as_ref().is_some_and(|d| !d.uniform()) {
+    let (parent, call, result, counts) = if let Some(c) = private.filter(|c| !c.uniform()) {
         let counts = if rt.instrument {
             *incoming.last().unwrap()
-        } else if layout.is_some() {
+        } else if c.has_parent() {
             // Runtime RC counters can be requested independently of CLIF
             // instrumentation, including by the JIT.
             b.ins().load(I64, MemFlagsData::new(), incoming[1], 16)
         } else {
             null
         };
-        let c = direct.as_ref().unwrap();
-        let parent = if layout.is_some() { incoming[1] } else { null };
+        let parent = if c.has_parent() { incoming[1] } else { null };
         let dst = if c.registers {
             null
         } else {
@@ -2184,6 +2200,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         b.switch_to_block(slow);
         room = Some((begin, outcome));
     }
+    // The arguments that this activation has to release, in reverse.
+    let mut owned = vec![];
+    if let Some(c) = private {
+        let mut k = c.prefix();
+        for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
+            if !pin {
+                owned.extend(pass.owner_lanes().into_iter().map(|i| incoming[k + i]));
+            }
+            k += pass.lanes().count();
+        }
+        owned.reverse();
+    }
     if !wrapper {
         let entered = if own {
             body.cold_enter(n)?
@@ -2195,21 +2223,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().brif(entered, bad, &[], ok, &[]);
         body.b.switch_to_block(bad);
         // Owned arguments were transferred before the depth check.
-        if let Some(c) = &direct {
-            let mut k = c.prefix();
-            let mut owned = vec![];
-            for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
-                if !pin {
-                    owned.extend(pass.owner_lanes().into_iter().map(|i| incoming[k + i]));
-                }
-                k += pass.lanes().count();
-            }
-            for owner in owned.into_iter().rev() {
-                body.helper("shiki_rt_release", &[counts, owner]);
-            }
+        for &owner in &owned {
+            body.helper("shiki_rt_release", &[counts, owner]);
         }
         let mut failed = vec![entered];
-        failed.extend(zeros);
+        failed.extend(&zeros);
         body.b.ins().return_(&failed);
         body.b.switch_to_block(ok);
     }
@@ -2412,6 +2430,26 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     if let Some(layout) = layout {
         loans.extend(layout.pins.iter().copied());
     }
+    // The caller holds every owner of a borrowed record until we are back.
+    if let Some(c) = &boundary {
+        let passes = c.params.iter().zip(&c.borrowed);
+        loans.extend(
+            params
+                .iter()
+                .zip(passes)
+                .filter(|&(_, (pass, &pin))| pin && matches!(pass, direct::Pass::Fields(_)))
+                .map(|(&v, _)| v),
+        );
+    }
+    if !tracking {
+        loans.extend(fields::lent(
+            f,
+            plan,
+            &body.rt.fields[n],
+            &body.rt.direct,
+            |b, at, v| early.get(b).is_some_and(|e| e[at].arrays.contains(&v)),
+        ));
+    }
     let payloads = payload::Payloads::new(
         p,
         f,
@@ -2451,7 +2489,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }),
     };
     if !frameless && !tracking {
+        let unread = depth::unread(f);
         let shapes = body.rt.fields[n].iter();
+        let shapes = shapes.filter(|(v, _)| !(unread.contains(v) && loans.contains(v)));
         map.reserve(&facts, shapes.map(|(&v, s)| (v, s.owners().count())));
     }
     out.slot_frames.push(map.stats(
@@ -2493,12 +2533,19 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().jump(ready, &[]);
         (null, null)
     } else {
+        // The arguments of a private boundary are not in the frame of the
+        // caller, so the frame starts without them.
+        let slots: Vec<_> = params.iter().map(|&v| map.slot(v).0).collect();
+        let (slots, borrows) = match boundary {
+            Some(_) => (&[][..], &[][..]),
+            None => (&slots[..], &borrows[..]),
+        };
         let spec = body.site(
             f.signature.item.span,
             if extra { size } else { 0 },
             (size + usize::from(extra) + 2 * usize::from(callback)) as i64,
-            &params.iter().map(|&v| map.slot(v).0).collect::<Vec<_>>(),
-            &borrows,
+            slots,
+            borrows,
         )?;
         if indirect && let Some(cell) = indirect::cell_leaf(p, f, &regs) {
             body.cell_entry(cell, parent, call, counts, previous);
@@ -2516,10 +2563,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         };
         body.b.ins().brif(local, entry, &[], oom, &[]);
         body.b.switch_to_block(oom);
+        for &owner in &owned {
+            body.helper("shiki_rt_release", &[counts, owner]);
+        }
         if !wrapper {
             body.leave_frame(previous);
         }
-        body.b.ins().return_(&[one]);
+        let mut failed = vec![one];
+        failed.extend(&zeros);
+        body.b.ins().return_(&failed);
         if let Some(code) = kernel {
             body.b.switch_to_block(entry);
             if code == sequence::HEAP_KEY_DIRECTION {
@@ -2546,6 +2598,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
                 let dst = body.b.ins().iadd_imm_s(local, at(size));
                 body.b.ins().store(flags, key, dst, 0);
+            }
+            if code == sequence::RESERVE_ARRAY {
+                use shiki_rt::layout::{SLOTS, STRIDE};
+                let IrTy::Array(item) = &f.signature.result else {
+                    unreachable!("checked by the kernel")
+                };
+                let layout = body.b.ins().iconst(ptr, reserved_layout(p, item));
+                let at = SLOTS + size as i32 * STRIDE;
+                body.b.ins().store(MemFlagsData::new(), layout, local, at);
             }
             if callback {
                 use shiki_rt::layout::{SLOTS, STRIDE};
@@ -2646,7 +2707,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .rt
         .share_results
         .then(|| direct::result_lanes(f, &body.rt.direct));
-    let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
+    let flow = (config.slot_sync && !frameless)
+        .then(|| flow::Flow::new(f, &map, &handlers, boundary.is_none()));
     // Relative offsets keep the table position independent and linear in
     // the total length of the names. Pure direct functions never spill.
     let mut tag_names = BTreeMap::new();
@@ -2743,6 +2805,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         } else {
             fields::declare(&mut body.b, &body.rt.fields[n])
         },
+        depths: if tracking {
+            BTreeMap::new()
+        } else {
+            depth::of(p, f, &body.rt.fields[n])
+        },
         returns,
         pairs,
         shared_lanes,
@@ -2766,6 +2833,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         proofs,
         promoted: Default::default(),
         elided: (0, 0),
+        overflow: None,
         entry: None,
         tests: BTreeMap::new(),
         room,
@@ -2779,6 +2847,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         s.indirect_entry(parent, call, &params, f.lifted.is_none());
     } else if let Some(call) = &direct {
         s.direct_entry(call, &params, &incoming[call.prefix()..]);
+    } else if let Some(call) = &boundary {
+        s.framed_entry(call, &params, &incoming[call.prefix()..])?;
     } else {
         for &id in &params {
             s.reload(id);
@@ -2820,16 +2890,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let tested = !s.tests.is_empty();
     let need =
         |blocks: &mut dyn Iterator<Item = usize>| hoist::need(f, frames.as_ref(), tested, blocks);
-    let loops = if (!frameless || layout.is_some())
-        && !tracking
-        && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
-    {
+    let mut later = BTreeSet::new();
+    let version = |b: &mut FunctionBuilder<'_>, budget: &mut usize, turn: version::Turn<'_>| {
         version::analyze(
-            &mut copying,
+            budget,
             &s.integers,
             p,
             f,
-            &mut s.body.b,
+            b,
             &s.regs,
             &dots,
             matches!(loop_mode, LoopMode::DotF64x2),
@@ -2838,7 +2906,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             &s.proofs,
             |blocks| need(&mut blocks.iter().copied()),
             &facts,
+            turn,
         )
+    };
+    let mut loops = if (!frameless || layout.is_some())
+        && !tracking
+        && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
+    {
+        let turn = version::Turn::First(&mut later);
+        version(&mut s.body.b, &mut copying, turn)
     } else {
         let reason = if frameless { "frameless" } else { "loop-mode" };
         version::refuse_all(f, Pass::CountedLoop, reason, |h| dots.contains_key(&h));
@@ -2846,7 +2922,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     };
     // Other loops that access a dense array through one unchanged buffer. The
     // `bce` switch disables them together with every other range fact.
-    let regions = if !frameless
+    let regions = if (!frameless || layout.is_some())
         && !tracking
         && s.proofs.enabled
         && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
@@ -2860,6 +2936,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             map: &s.map,
             polled: &polled,
             order: &order,
+            pins: s.heap.as_ref().map(|h| &h.pins),
             integers: &s.integers,
             proofs: &s.proofs,
             facts: &facts,
@@ -2867,7 +2944,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         general::analyze(
             &context,
             &mut s.body.b,
-            copying,
+            &mut copying,
+            &mut s.body.rt.loop_copies,
             loops.len(),
             |b| dots.contains_key(&b) || loops.values().any(|l| l.blocks.contains_key(&b)),
             |blocks| need(&mut blocks.iter().copied()),
@@ -2879,6 +2957,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         });
         BTreeMap::new()
     };
+    out.general_copies += regions.len();
+    if !later.is_empty() {
+        let taken = |b| regions.values().any(|r| r.blocks.contains_key(&b));
+        let turn = version::Turn::Second(&later, loops.len() + regions.len(), &taken);
+        loops.extend(version(&mut s.body.b, &mut copying, turn));
+    }
     let mut versioned: BTreeSet<_> = loops
         .values()
         .flat_map(|l| l.blocks.keys().copied())
@@ -2919,8 +3003,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         project::Reads::default()
     };
-    let stores = if !frameless && !tracking && s.rc && config.value_ops {
-        stores::analyze(p, f, plan, &s.regs, &row_reads, &early)
+    let stores = if (!frameless || layout.is_some()) && !tracking && s.rc && config.value_ops {
+        stores::analyze(p, f, plan, &s.regs, &row_reads, &early, layout.is_some())
     } else {
         BTreeMap::new()
     };
@@ -2988,6 +3072,22 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             })
             && (frameless || s.map.dead(plan, f, from, ir::BlockId(to), false).is_empty())
     });
+    let diamonds = if tracking
+        || !s.proofs.enabled
+        || !matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
+    {
+        BTreeMap::new()
+    } else {
+        diamond::analyze(&diamond::Context {
+            f,
+            plan,
+            regs: &s.regs,
+            integers: &s.integers,
+            early: &early,
+            map: (!frameless).then_some(&s.map),
+            polled: &polled,
+        })
+    };
     let mut arms = BTreeMap::new();
     for (&head, chain) in &chains {
         for &(_, b) in &chain.cases {
@@ -3162,6 +3262,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.join_heap(&heaps, bi, at);
             if active.is_none()
                 && let Some(store) = stores.get(&d.id)
+                && !s.pinned(store.source)
             {
                 debug_assert!(store_join.is_none());
                 store_join = Some(s.direct_store(store)?);
@@ -3215,6 +3316,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     version::Version::General(_) => {
                         let at = s.checked_index(inst, source, index, false, failure)?;
                         s.promoted_store(source, at, value, stores.get(&value));
+                        if layout.is_some() {
+                            s.pass_along(source, d.id);
+                        }
                         continue;
                     }
                     version::Version::Counted(v)
@@ -3246,7 +3350,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.transfer(&[], &[], 0, unread, &[], &[])?;
                 continue;
             }
-            if !s.fields.is_empty() && s.field_op(p, inst, step)? {
+            if !s.fields.is_empty() && s.field_op(p, inst, step, failure)? {
                 if layout.is_none() {
                     if s.regs.contains_key(&d.id) && !early::inlined(inst, plan, &s.regs, early) {
                         s.sync(&[d.id]);
@@ -3454,7 +3558,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             if layout.is_some() && !matches!(inst.op, Op::Call { .. }) {
                 s.heap_value(p, inst, step, plan.values[&d.id], failure)?;
                 s.release_last(inst, step);
-                if matches!(inst.op, Op::Own(_))
+                if matches!(inst.op, Op::Own(_) | Op::Update { .. } | Op::Push(..))
                     && let Some(join) = store_join.take()
                 {
                     s.body.b.ins().jump(join, &[]);
@@ -3843,6 +3947,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     s.body.b.ins().jump(exit, &done);
                 }
             }
+            Exit::Return(v) if let Some(call) = &boundary => {
+                let moved = bp.exits[0].args.contains(&Action::Move(*v));
+                s.framed_return(call, *v, result, moved);
+                let zero = s.body.number(0);
+                let done = [zero.into(), none.into(), zero.into()];
+                s.body.b.ins().jump(exit, &done);
+            }
             Exit::Return(v) => {
                 s.sync(&[*v]);
                 let zero = s.body.number(0);
@@ -3934,6 +4045,27 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         switch.set_entry(u128::from(key), arms[&(block, true)]);
                     }
                     switch.emit(&mut s.body.b, value, arms[&(chain.last, false)]);
+                } else if let Some(d) = diamonds.get(&bi)
+                    && chunk.is_none_or(|c| d.blocks().all(|b| c.blocks.contains(&b)))
+                    && let Some(dest) = match (active.map(|v| v.blocks()), free) {
+                        (Some(copy), _) | (None, Some(hoist::Copy { blocks: copy, .. })) => d
+                            .blocks()
+                            .all(|b| copy.contains_key(&b))
+                            .then(|| copy[&d.join]),
+                        // Another loop may start with guards, in front of the
+                        // join or behind this block.
+                        _ => (![bi, d.join].iter().any(|b| {
+                            loops.contains_key(b)
+                                || regions.contains_key(b)
+                                || hoisted.contains_key(b)
+                                || dots.contains_key(b)
+                                || simd_candidates.contains_key(b)
+                        }))
+                        .then(|| blocks[d.join]),
+                    }
+                {
+                    out.selected_branches += 1;
+                    s.select_arms(f, plan, bi, d, [a, b], dest, failure)?;
                 } else {
                     let cond = s.read(*condition);
                     s.body.b.ins().brif(cond, a, &[], b, &[]);
@@ -4082,6 +4214,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 } else if let Some(c) = hoisted.get(&target).filter(|c| !c.blocks.contains_key(&bi))
                 {
                     c.entry
+                } else if let Some(r) = regions.get(&target).filter(|r| r.retried(bi)) {
+                    r.entry
                 } else if let Some(l) = loops
                     .get(&target)
                     .filter(|l| active.is_none() && l.latch == bi)
@@ -4199,10 +4333,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     && !payloads.unused.contains(v)
                     && s.fields.get(v).is_none_or(|(shape, _)| !shape.scalar())
             });
-            // The records of a general copy never had an owner in their Slots.
-            if let Some(version::Version::General(r)) = active {
-                dead.retain(|v| !r.rows.contains_key(v) && !r.children.contains_key(v));
-            }
+            // These never had an owner in their Slots.
+            dead.retain(|v| !s.promoted.unowned.contains(v));
             if edge.src.is_empty() && transfer.acquire.is_empty() {
                 s.forget_literals(&mut dead);
             }
@@ -4287,16 +4419,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             let target = e.target.0;
             // Inside a copy, `continue` above has taken every inner edge. The
-            // latch of an original loop that writes also asks again: a shared
-            // array has its own buffer after the first update.
+            // latch of an original loop may also ask again.
             let dest = if let Some(&dest) = free.and_then(|c| c.blocks.get(&target)) {
                 dest
             } else if let Some(c) = hoisted.get(&target).filter(|c| !c.blocks.contains_key(&bi)) {
                 c.entry
-            } else if let Some(r) = regions
-                .get(&target)
-                .filter(|r| !r.blocks.contains_key(&bi) || !r.writes.is_empty())
-            {
+            } else if let Some(r) = regions.get(&target).filter(|r| r.retried(bi)) {
                 r.entry
             } else if active.is_some() {
                 blocks[target]
@@ -4496,6 +4624,32 @@ fn flat_descriptor(p: &Program<Function>, ty: &IrTy) -> Option<Vec<u8>> {
     };
     let shape = describe(p, ty, fields, &record_descriptor(adt), true)?;
     (shape[shiki_rt::layout::DESC_REFS as usize] == 0).then_some(shape)
+}
+
+/// How an array will store elements of type `item`: the stride above the
+/// Slot kind of a scalar, a text or a complex number, or above zero. It only
+/// sizes a reservation. The first push picks the storage in any case, so a
+/// wrong guess costs a reallocation and nothing else.
+fn reserved_layout(p: &Program<Function>, item: &IrTy) -> i64 {
+    let (kind, stride) = match item {
+        IrTy::Int => (1, 8),
+        IrTy::Bool => (2, 1),
+        IrTy::String => (3, i64::from(shiki_rt::layout::VIEW_SIZE)),
+        IrTy::Char => (35, 8),
+        IrTy::F64 => (79, 8),
+        IrTy::F32 => (122, 4),
+        IrTy::Adt(id, _) if p.adts[id.0].item.name == "@Complex" => (6, 16),
+        _ => {
+            let row = version::Row::element(p, item).map(|row| row.stride(true));
+            // A tag word, then the widest case (see `element_desc`).
+            let cases = || {
+                let words = 8 * (1 + i64::from(*enum_layout(p, item)?.get(2)?));
+                Some(words + if words == scalar::STRIDE { 8 } else { 0 })
+            };
+            (0, row.or_else(cases).unwrap_or(scalar::STRIDE))
+        }
+    };
+    stride << 8 | kind
 }
 
 fn descriptor(p: &Program<Function>, i: &Instruction, name: &[u8]) -> Option<Vec<u8>> {

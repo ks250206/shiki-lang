@@ -6605,6 +6605,12 @@ fn direct_prelude(cx: Context, s: State, at: ir.Span, name: String, args: Array[
       }
       Ok(Some(prelude_target(cx, s, at, "array_get", [args[0], types.Ty.TyInt], [vs[0], index], result)?))
     },
+    // `s + c.to_string()`, without the call frame that an append in a loop
+    // would otherwise push and pop for every character.
+    "<prelude>.string_push_char" if !cx.p.table.bootstrap => {
+      let (s, text) = emit(cx, s, at, Ty.String, Op.Intrinsic("value.text", [vs[1]]))?
+      Ok(Some(emit(cx, s, at, ty, Op.Concat(vs[0], text))?))
+    },
     // The native evaluator charges only the user's callback. Calling a
     // prelude wrapper as well changes both recursion depth and trap site.
     "<prelude>.option_and_then" if cx.p.table.native.numbers => {

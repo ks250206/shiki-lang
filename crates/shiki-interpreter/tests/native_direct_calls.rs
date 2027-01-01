@@ -18,6 +18,12 @@ use shiki_syntax::{Diagnostic, parse};
 
 #[path = "native_cases/aggregates.rs"]
 mod aggregates;
+#[path = "native_cases/cells.rs"]
+mod cells;
+#[path = "native_cases/depths.rs"]
+mod depths;
+#[path = "native_cases/handles.rs"]
+mod handles;
 #[path = "native_cases/states.rs"]
 mod states;
 

@@ -390,8 +390,8 @@ const SHARED_METHOD_DOCS = {
   peek: { ja: '優先度最高の要素を削除せずに Option で返します。', en: 'Peeks at the top priority element without removing it.' },
   new: { ja: '新しいインスタンスを作成します。', en: 'Constructs a new instance.' },
   with_capacity: {
-    ja: 'n を検証して、n 個ほど追加する予定の空の Array[T] または Soa[T] を作成します。負値と、Array では 16,777,216 を超える値は SHK-R007 です。容量は速度のためのヒントで、長さは 0 です。インタープリタは最初の push で確保し（Array は 1,048,576 要素、Soa は 65,536 行まで）、ほかのターゲットは検証だけを行います。',
-    en: 'Validates n and returns an empty Array[T] or Soa[T] that expects about n pushes. A negative n, or more than 16,777,216 for Array, traps with SHK-R007. Capacity is only a speed hint and the length is 0: the interpreter reserves it on the first push (up to 1,048,576 elements for Array, 65,536 rows for Soa), and other targets only validate n.',
+    ja: 'n を検証して、n 個ほど追加する予定の空の Array[T] または Soa[T]、あるいは n バイトほど追加する予定の空の String を作成します。負値と、Array と String では 16,777,216 を超える値は SHK-R007 です。容量は速度のためのヒントで、長さは 0 です。Native は Array と String の領域を一度に確保し、インタープリタは最初の push で確保します（Array は 1,048,576 要素、Soa は 65,536 行まで）。それ以外は検証だけを行います。',
+    en: 'Validates n and returns an empty Array[T] or Soa[T] that expects about n pushes, or an empty String that expects about n bytes. A negative n, or more than 16,777,216 for Array and String, traps with SHK-R007. Capacity is only a speed hint and the length is 0: Native reserves Array and String at once, the interpreter reserves on the first push (up to 1,048,576 elements for Array, 65,536 rows for Soa), and everything else only validates n.',
   },
   from_array: { ja: '行の配列 Array[T] をフィールドごとの列に分解して Soa[T] を構築します。', en: 'Builds a Soa[T] by splitting an Array[T] of struct rows into per-field columns.' },
   from_columns: { ja: '各フィールドに列配列 Array[F] を並べた構造体リテラルから Soa[T] を構築します（列長不一致は SHK-R007、不変条件付き構造体は SHK-T012）。', en: 'Builds a Soa[T] from a struct literal whose fields are column arrays Array[F] (mismatched lengths trap with SHK-R007; invariant-guarded structs report SHK-T012).' },
@@ -422,6 +422,7 @@ const SHARED_METHOD_DOCS = {
   substring: { ja: '文字位置 [start, end) の部分文字列を Option で返します。', en: 'Returns the substring in character range [start, end) as Option[String].' },
   rfind: { ja: '部分文字列が最後に現れる位置を Option で返します。', en: 'Finds the last occurrence index of a substring.' },
   replacen: { ja: '先頭から最大 n 件まで部分文字列を置換します。', en: 'Replaces up to n occurrences of a substring.' },
+  push_char: { ja: '末尾に 1 文字を追加した新しい文字列を返します。', en: 'Returns a new string with one character appended.' },
   repeat: { ja: '文字列を n 回繰り返した文字列を返します。', en: 'Repeats the string n times.' },
   pad_start: { ja: '指定幅になるよう先頭に文字を詰めます。', en: 'Pads the start of the string to the target width.' },
   pad_end: { ja: '指定幅になるよう末尾に文字を詰めます。', en: 'Pads the end of the string to the target width.' },

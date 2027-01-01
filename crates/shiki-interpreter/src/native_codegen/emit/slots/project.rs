@@ -958,6 +958,21 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.body.b.def_var(self.promoted.rows[&d][k.0].0, value);
                 }
             }
+            Op::Intrinsic(ir::intrinsic::Intrinsic::ValueEq, args)
+                if args.iter().all(|v| self.promoted.rows.contains_key(v)) =>
+            {
+                // The analysis admits no field with another equality.
+                let [x, y] = [0, 1].map(|k| self.promoted.rows[&args[k]].clone());
+                let b = &mut self.body.b;
+                let mut equal = b.ins().iconst(I8, 1);
+                for ((x, _), (y, _)) in x.into_iter().zip(y) {
+                    let (x, y) = (b.use_var(x), b.use_var(y));
+                    let same = b.ins().icmp(IntCC::Equal, x, y);
+                    equal = b.ins().band(equal, same);
+                }
+                let value = b.ins().uextend(I64, equal);
+                self.define(d, value);
+            }
             _ => return Ok(false),
         }
         Ok(true)
