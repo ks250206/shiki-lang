@@ -5,6 +5,8 @@
 
 #[path = "support/array_clif.rs"]
 mod array_clif;
+#[path = "native_general_loops/proofs.rs"]
+mod proofs;
 use array_clif::stride_loads;
 use shiki_interpreter::{
     check,
@@ -15,7 +17,7 @@ use shiki_interpreter::{
     native_abi::NativeOptConfig,
     native_codegen::{self, jit},
 };
-use shiki_syntax::parse;
+use shiki_syntax::{Diagnostic, parse};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Run `main` everywhere and return the CLIF with promotion. The `bce` switch
@@ -53,6 +55,12 @@ fn compare_without(src: &str, error: Option<(&str, &str)>, passes: &str) -> Stri
         assert_eq!(
             actual.as_ref().map(|d| (d.code, d.span, &d.message)),
             expected.as_ref().map(|d| (d.code, d.span, &d.message)),
+            "{disable}: {src}"
+        );
+        let trace = |d: &Diagnostic| d.backtrace.as_ref().map(|t| t.frames.clone());
+        assert_eq!(
+            actual.as_ref().and_then(trace),
+            expected.as_ref().and_then(trace),
             "{disable}: {src}"
         );
         assert_eq!(
@@ -1509,6 +1517,7 @@ fn main() { assert run(CALL) == 2 }
 #[test]
 fn copies_share_one_weighted_budget() {
     // ADR 0445 charges a copy its instructions and two for every buffer.
+    // Literals are free (Issue #1241).
     const BUDGET: usize = 256;
     let scan = |fill: usize| {
         format!(
@@ -1532,10 +1541,14 @@ fn copies_share_one_weighted_budget() {
         let mut core = lower(src);
         ir::opt::verify_native(&mut core, &ir::opt::OptConfig::default()).unwrap();
         let f = &core.functions[0];
-        let weights: Vec<_> = loops(f)
+        let weight = |b: &usize| {
+            let ops = f.blocks[*b].instructions.iter();
+            ops.filter(|i| !matches!(i.op, Op::Literal(_))).count()
+        };
+        let weights: Vec<usize> = loops(f)
             .iter()
-            .map(|l| l.iter().map(|&b| f.blocks[b].instructions.len()).sum())
-            .collect::<Vec<usize>>();
+            .map(|l| l.iter().map(weight).sum())
+            .collect();
         let clif = parity(src);
         let all = cycles(&clif, 0);
         // The copies of a general loop keep one check for each array.
@@ -1546,7 +1559,7 @@ fn copies_share_one_weighted_budget() {
         assert!(general.iter().all(|n| n == &general[0]), "{weights:?}");
         (weights, copies)
     };
-    for (fill, ops, copies) in [(46, 56, 4), (47, 57, 3), (52, 62, 3)] {
+    for (fill, ops, copies) in [(47, 56, 4), (48, 57, 3), (53, 62, 3)] {
         let (weights, found) = measure(&program(&scan(fill).repeat(4)), 0);
         assert_eq!(weights, [ops; 4]);
         assert_eq!(4 * (ops + 4 * 2) <= BUDGET, copies == 4);
@@ -1556,9 +1569,9 @@ fn copies_share_one_weighted_budget() {
     for extra in [0, 1] {
         let counted = format!(
             "for k in 0..<a.len() {{ s = s + a[k]\n {} }}\n",
-            "s = s + k\n".repeat(39 + extra)
+            "s = s + k\n".repeat(40 + extra)
         );
-        let (weights, found) = measure(&program(&(counted + &scan(52).repeat(3))), 1);
+        let (weights, found) = measure(&program(&(counted + &scan(53).repeat(3))), 1);
         let used = weights[0] + 2 + 3 * (weights[1] + 4 * 2);
         assert_eq!((weights[1], used), (62, BUDGET + extra), "{weights:?}");
         assert_eq!(found, 3 - extra);
@@ -1627,7 +1640,9 @@ fn main() {
         assert_eq!((all.len(), fast.len()), (2, 1), "{n}: {clif}");
         // No record is retained, released or built. Only the polls call.
         assert_eq!(fast[0].matches("call ").count(), 2 - n, "{}", fast[0]);
-        assert!(fast[0].contains("uge"), "{}", fast[0]);
+        // The guards prove every index of `pick`, `table.len() - 1` included.
+        // The scan in `first` has no bound.
+        assert_eq!(fast[0].contains("uge"), n == 1, "{}", fast[0]);
     }
 }
 

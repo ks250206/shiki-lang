@@ -2201,3 +2201,155 @@ fn counted_loops_read_virtual_array_fields() {
         assert_eq!(field_counts(&stderr), (2, 2), "{disable}: {stderr}");
     }
 }
+
+#[path = "../../shiki-interpreter/tests/support/loop_depth.rs"]
+mod loop_depth;
+
+/// Issue #1241. An object publishes the depth limit, so its loops run without
+/// depth checks if there is room for every call in them. One level less, and
+/// the original loop has to stop in the same iteration at the same call as
+/// the interpreter, below the same frames.
+#[test]
+fn loops_without_depth_checks_still_stop_at_the_limit() {
+    use shiki_interpreter::CALL_DEPTH_LIMIT;
+    // The levels that are missing, and the innermost frames of the trap. The
+    // call in `twice` is the first to find out in the sixth iteration.
+    let missing: [(usize, &[&str]); 4] = [
+        (0, &[]),
+        (1, &["low", "twice"]),
+        (2, &["low", ""]),
+        (3, &["", "down"]),
+    ];
+    let case = |name: &str, missing: usize, frames: &[&str]| {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let depth = CALL_DEPTH_LIMIT - loop_depth::LEVELS + missing;
+        let src = loop_depth::program(name, depth);
+        fs::write(dir.join("式.shiki"), &src).unwrap();
+        success(build(dir, "loop.exe").output().unwrap());
+        let mut reference = Command::new(CLI);
+        reference.args(["run", "式.shiki", "--target", "interpreter"]);
+        reference.args(["--pipeline", "core"]);
+        let [want, got] = [reference, Command::new(dir.join("loop.exe"))].map(|mut c| {
+            c.current_dir(dir)
+                .env("SHIKI_BACKTRACE", "full")
+                .env_remove("SHIKI_NATIVE_COUNTS");
+            c.output().unwrap()
+        });
+        let text = String::from_utf8(want.stderr.clone()).unwrap();
+        assert_eq!(want.status.success(), frames.is_empty(), "{name}: {text}");
+        if !frames.is_empty() {
+            assert!(text.contains("error[SHK-R005]: call depth limit exceeded"));
+        }
+        for (n, frame) in frames.iter().enumerate() {
+            let frame = if frame.is_empty() { name } else { frame };
+            assert!(text.contains(&format!("\n  {n}: {frame} at ")), "{text}");
+        }
+        assert_eq!(
+            (
+                got.status.code(),
+                &got.stdout,
+                String::from_utf8(got.stderr).unwrap()
+            ),
+            (want.status.code(), &want.stdout, text),
+            "{name}, {missing} levels missing"
+        );
+    };
+    std::thread::scope(|s| {
+        for name in loop_depth::LOOPS {
+            s.spawn(move || {
+                for (n, frames) in missing {
+                    case(name, n, frames);
+                }
+            });
+        }
+    });
+}
+
+/// Issue #1241. In an object the copies of these loops really run. A trap in
+/// an inlined leaf then reports the frames that the copy never entered.
+#[test]
+fn inlined_leaves_trap_below_their_frames_in_a_loop_copy() {
+    const LOOPS: &str = "
+fn eval_a(i: Int, j: Int, c: Int) -> Int { 1000000 / ((i + j) * (i + j + 1) / 2 + i + c) }
+fn at(v: Array[Int], j: Int) -> Int { v[j] }
+fn opaque(n: Int) -> Int { if n <= 0 { 1 } else { opaque(n - 1) } }
+fn mul(v: Array[Int], mut out: Array[Int], from: Int, n: Int, c: Int) -> Array[Int] {
+  for i in 0..<out.len() {
+    let mut s = 0
+    for j in from..<n { s += eval_a(i, j, c) * v[j & 7] }
+    out[i] = s
+  }
+  out
+}
+fn scan(v: Array[Int], from: Int) -> Int {
+  let mut i = from
+  let mut s = opaque(0)
+  while at(v, i) < 9 {
+    s += eval_a(i, v[i], 1)
+    i += 1
+  }
+  s + opaque(0)
+}
+fn main() effects { Console } {
+  let v = [1, 2, 3, 4, 5, 6, 7, 9]
+  println(mul(v, [0, 0, 0], 0, 20, 1))
+  println(mul(v, [], 0, 20, 1))
+  println(mul(v, v, 3, 3, 0))
+  println(mul(v, v, 0, 9, 1))
+  println(scan(v, 0))
+  println(v)
+  CALL
+}
+";
+    let run = |call: &str, trap: Option<(&str, [&str; 2])>| {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join("式.shiki"), LOOPS.replace("CALL", call)).unwrap();
+        success(build(dir, "leaf.exe").output().unwrap());
+        let mut reference = Command::new(CLI);
+        reference.args(["run", "式.shiki", "--target", "interpreter"]);
+        reference.args(["--pipeline", "core"]);
+        let [want, got] = [reference, Command::new(dir.join("leaf.exe"))].map(|mut c| {
+            c.current_dir(dir)
+                .env("SHIKI_BACKTRACE", "full")
+                .env_remove("SHIKI_NATIVE_COUNTS");
+            c.output().unwrap()
+        });
+        let text = String::from_utf8(want.stderr).unwrap();
+        assert_eq!(want.status.success(), trap.is_none(), "{call}: {text}");
+        if let Some((code, frames)) = trap {
+            assert!(text.contains(&format!("error[{code}]")), "{text}");
+            for (n, frame) in frames.iter().enumerate() {
+                assert!(text.contains(&format!("\n  {n}: {frame} at ")), "{text}");
+            }
+        }
+        let error = String::from_utf8(got.stderr).unwrap();
+        assert_eq!(
+            (got.status.code(), got.stdout, error),
+            (want.status.code(), want.stdout, text),
+            "{call}"
+        );
+    };
+    std::thread::scope(|s| {
+        for (call, trap) in [
+            ("", None),
+            // The divisor is zero at `i == 0` and `j == 2`.
+            (
+                "println(mul(v, [0, 0, 0], 0, 9, -3))",
+                Some(("SHK-R002", ["eval_a", "mul"])),
+            ),
+            (
+                "println(mul(v, [0, 0], 4611686018427387904, Int.MAX, 1))",
+                Some(("SHK-R001", ["eval_a", "mul"])),
+            ),
+            (
+                "println(scan([1, 2, 3], 0))",
+                Some(("SHK-R007", ["at", "scan"])),
+            ),
+            ("println(scan(v, -1))", Some(("SHK-R007", ["at", "scan"]))),
+        ] {
+            s.spawn(move || run(call, trap));
+        }
+    });
+}

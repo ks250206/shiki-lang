@@ -325,12 +325,12 @@ fn merge(f: &mut Function) {
 /// Dominance over the split graph of the verifier: block `b` is node `2b`
 /// before its first and node `2b + 1` after its last instruction. The handler
 /// edge leaves the first one.
-pub(super) struct Dominance {
+pub(crate) struct Dominance {
     span: Vec<Option<(usize, usize)>>,
 }
 
 impl Dominance {
-    pub(super) fn new(f: &Function) -> Self {
+    pub(crate) fn new(f: &Function) -> Self {
         let idom = split_dominators_with(&f.blocks, &[]);
         let mut children = vec![Vec::new(); idom.len()];
         for (n, parent) in idom.iter().enumerate().skip(1) {
@@ -368,7 +368,7 @@ impl Dominance {
 
     /// Whether every path to a point of block `to` has entered block `from`.
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn entered(&self, from: usize, to: usize) -> bool {
+    pub(crate) fn entered(&self, from: usize, to: usize) -> bool {
         match (self.span[2 * from], self.span[2 * to]) {
             (Some((start, end)), Some((at, _))) => start <= at && at <= end,
             _ => false,

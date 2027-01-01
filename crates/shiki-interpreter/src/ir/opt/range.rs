@@ -551,6 +551,13 @@ impl Ranges<'_> {
 /// Certify checks of `f` which never fire. `f` must be verified Core, and the
 /// facts hold only for exactly this function.
 pub fn analyze(f: &Function) -> RangeFacts {
+    analyze_with_spans(f).0
+}
+
+/// The certified checks, and an interval of each `Int` value that is never
+/// negative. Like the checks, the intervals describe the fully checked program.
+/// There are none in a function without checked arithmetic.
+pub(crate) fn analyze_with_spans(f: &Function) -> (RangeFacts, BTreeMap<ValueId, (i64, i64)>) {
     let mut facts = RangeFacts::default();
     let checked = |op: &Op| {
         matches!(
@@ -565,7 +572,7 @@ pub fn analyze(f: &Function) -> RangeFacts {
     };
     let ops = || f.blocks.iter().flat_map(|b| &b.instructions);
     if !ops().any(|i| checked(&i.op) || access(&i.op).is_some()) {
-        return facts;
+        return (facts, BTreeMap::new());
     }
     let count = f
         .blocks
@@ -598,7 +605,7 @@ pub fn analyze(f: &Function) -> RangeFacts {
         }
     }
     if !ops().any(|i| checked(&i.op)) {
-        return facts;
+        return (facts, BTreeMap::new());
     }
     let guards = guards(f, &order, &rep);
     let mut ranges = Ranges {
@@ -644,7 +651,13 @@ pub fn analyze(f: &Function) -> RangeFacts {
             }
         }
     }
-    facts
+    let spans = ranges.state.iter().enumerate();
+    let spans = spans
+        .filter_map(|(id, x)| Some((ValueId(id), (*x)?)))
+        .filter(|(_, x)| x.lo >= 0)
+        .map(|(id, x)| (id, (x.lo, x.hi)))
+        .collect();
+    (facts, spans)
 }
 
 #[cfg(test)]

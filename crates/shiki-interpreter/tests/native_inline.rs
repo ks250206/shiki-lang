@@ -404,6 +404,39 @@ fn an_entry_test_is_shared_in_a_straight_line_region_or_by_a_loop() {
     }
 }
 
+#[path = "support/loop_depth.rs"]
+mod loop_depth;
+
+/// The loops of these programs have a copy without depth checks, in functions
+/// with and without a frame. `loops_without_depth_checks_still_stop_at_the_limit`
+/// of the CLI runs them. A JIT publishes no limit, so that it always takes the
+/// original loop.
+#[test]
+fn loop_copies_leave_out_every_depth_check() {
+    for name in loop_depth::LOOPS {
+        for missing in 0..4 {
+            let depth = CALL_DEPTH_LIMIT - loop_depth::LEVELS + missing;
+            let run = compare(&loop_depth::program(name, depth), |_| {});
+            assert_eq!(run.result.is_err(), missing > 0, "{name}");
+        }
+    }
+    // Every program has all of the loops.
+    let src = loop_depth::program("framed", 1);
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap();
+    let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let v = verify_aot(&mut p, &OptConfig::all()).unwrap();
+    let count = |f: &Function| {
+        let ops = f.blocks.iter().flat_map(|b| &b.instructions);
+        ops.filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
+            .count()
+    };
+    let counts = loop_depth::LOOPS.map(|name| count(named(v.program(), name)));
+    assert_eq!(counts, [4, 3, 3, 3]);
+    let jit = jit::compile_verified(&v).unwrap();
+    assert_eq!(jit.hoisted_checks(), counts.iter().sum::<usize>());
+}
+
 /// The entry of an `std.ffi` helper is no cancellation point in a task build
 /// (ADR 0375), so its test says nothing about the check of another callee.
 #[test]

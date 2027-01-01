@@ -137,6 +137,9 @@ pub struct Generated {
     /// Issue #896: entry checks which reuse the test of an earlier one in the
     /// same straight-line region. Each keeps its own slow path.
     pub shared_call_checks: usize,
+    /// Issue #1241: entry checks left out of a loop copy whose guard has
+    /// already tested that the limit has room for them.
+    pub hoisted_call_checks: usize,
     pub(crate) slots: bool,
     /// Issue #609: static Slot layout per emitted function.
     pub slot_frames: Vec<SlotStats>,
@@ -1612,7 +1615,7 @@ fn generate_internal<M: Module>(
                 // Recompute the facts on this final verified function (after AD
                 // lowering and every pass), never reusing IDs from earlier Core.
                 let proofs = if policy.bce {
-                    let mut facts = ir::opt::range::analyze(f);
+                    let (mut facts, spans) = ir::opt::range::analyze_with_spans(f);
                     facts.in_bounds.extend(ir::opt::bounds::proven_in_bounds(f));
                     facts
                         .no_overflow
@@ -1621,6 +1624,7 @@ fn generate_internal<M: Module>(
                         enabled: true,
                         in_bounds: facts.in_bounds,
                         no_overflow: facts.no_overflow,
+                        spans,
                     }
                 } else {
                     emit::slots::Proofs::default()

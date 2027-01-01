@@ -69,6 +69,12 @@ pub(super) struct Region {
     pub displaced: BTreeMap<usize, Vec<(ValueId, ValueId)>>,
     /// The records which the copy keeps in registers.
     pub rows: BTreeMap<ValueId, Row>,
+    pub need: Option<hoist::Need>,
+    /// Conditions behind which an access or a checked result needs no check.
+    pub guards: Vec<reach::Guard>,
+    pub safe: BTreeSet<ValueId>,
+    /// The innermost counted loops of the copy, by header.
+    pub chunks: BTreeMap<usize, chunks::Chunk>,
 }
 
 /// What the analysis reads. None of it changes.
@@ -82,6 +88,9 @@ pub(super) struct Context<'a> {
     /// The cycle-closing edges and reverse postorder of `control_flow`.
     pub polled: &'a BTreeSet<(usize, usize)>,
     pub order: &'a [usize],
+    pub integers: &'a BTreeMap<ValueId, i64>,
+    pub proofs: &'a Proofs,
+    pub facts: &'a reach::Facts<'a>,
 }
 
 /// `budget` is what the `counted` copies have left, and `taken` holds the
@@ -92,6 +101,7 @@ pub(super) fn analyze(
     mut budget: usize,
     counted: usize,
     taken: impl Fn(usize) -> bool,
+    need: impl Fn(&BTreeSet<usize>) -> Option<hoist::Need>,
 ) -> BTreeMap<usize, Region> {
     let mut found = BTreeMap::new();
     let indexed = |i: &Instruction| matches!(i.op, Op::Index(..) | Op::Update { .. });
@@ -111,18 +121,8 @@ pub(super) fn analyze(
     for from in &mut preds {
         from.retain(|b| reachable.contains(b));
     }
-    let mut latches = BTreeMap::<_, Vec<_>>::new();
-    for &(from, to) in x.polled {
-        latches.entry(to).or_default().push(from);
-    }
     let refuse = |header, reason| version::refuse(x.f, Pass::GeneralLoop, header, reason);
-    let mut loops = Vec::new();
-    for (header, from) in latches {
-        match natural_loop(&preds, header, from) {
-            Ok(body) => loops.push((header, body)),
-            Err(reason) => refuse(header, reason),
-        }
-    }
+    let mut loops = natural_loops(&preds, x.polled, MAX_BLOCKS, refuse);
     // Prefer the outermost loop: its guard runs least often. Two natural
     // loops are nested or disjoint, so an accepted one covers all inside.
     loops.sort_by_key(|(header, body)| (std::cmp::Reverse(body.len()), *header));
@@ -167,18 +167,21 @@ pub(super) fn analyze(
         let read = all - written;
         let distinct = all * all.saturating_sub(1) / 2 - read * read.saturating_sub(1) / 2;
         let fields = arrays.rows.values().map(|r| r.count).sum();
-        let cost = version::cost(x.f, body.iter().copied(), fields, distinct, all);
+        let (proven, guards, safe) = reached(x, header, &body, &arrays);
+        let conditions = distinct + guards.len();
+        let cost = version::cost(x.f, body.iter().copied(), fields, conditions, all);
         if cost > budget {
             refuse(header, "copy-budget");
             continue;
         }
         refusal::accept(Pass::GeneralLoop);
         // A read-only copy repeats all checks of the original.
-        let guarded = if arrays.writes.is_empty() {
+        let mut guarded = if arrays.writes.is_empty() {
             BTreeSet::new()
         } else {
             dominated(x, header, &body, &arrays.names)
         };
+        guarded.extend(proven);
         budget -= cost;
         covered.extend(body.iter().copied());
         found.insert(
@@ -186,10 +189,14 @@ pub(super) fn analyze(
             Region {
                 header,
                 entry: b.create_block(),
-                blocks: body.into_iter().map(|i| (i, b.create_block())).collect(),
+                need: need(&body),
+                blocks: body.iter().map(|&i| (i, b.create_block())).collect(),
                 lanes: arrays.lanes,
                 writes: arrays.writes,
                 guarded,
+                guards,
+                safe,
+                chunks: chunks::plain(x.f, b, x.polled, x.integers, |b| !body.contains(&b)),
                 names: arrays.names,
                 displaced: arrays.displaced,
                 rows: arrays.rows,
@@ -199,6 +206,28 @@ pub(super) fn analyze(
     found
 }
 
+/// The natural loops of at most `most` blocks, by header. `refuse` learns why
+/// another loop is none of them.
+pub(super) fn natural_loops(
+    preds: &[Vec<usize>],
+    polled: &BTreeSet<(usize, usize)>,
+    most: usize,
+    refuse: impl Fn(usize, Reason),
+) -> Vec<(usize, BTreeSet<usize>)> {
+    let mut latches = BTreeMap::<_, Vec<_>>::new();
+    for &(from, to) in polled {
+        latches.entry(to).or_default().push(from);
+    }
+    let mut loops = Vec::new();
+    for (header, from) in latches {
+        match natural_loop(preds, header, from, most) {
+            Ok(body) => loops.push((header, body)),
+            Err(reason) => refuse(header, reason),
+        }
+    }
+    loops
+}
+
 /// The blocks which reach a latch without passing the header. `preds` lists
 /// reachable blocks only. The header must be their only entry, over ordinary
 /// and exceptional edges alike. It then dominates all of them.
@@ -206,11 +235,12 @@ fn natural_loop(
     preds: &[Vec<usize>],
     header: usize,
     mut work: Vec<usize>,
+    most: usize,
 ) -> Result<BTreeSet<usize>, Reason> {
     let mut body = BTreeSet::from([header]);
     while let Some(b) = work.pop() {
         if body.insert(b) {
-            if body.len() > MAX_BLOCKS {
+            if body.len() > most {
                 return Err("too-many-blocks");
             }
             work.extend(&preds[b]);
@@ -222,6 +252,39 @@ fn natural_loop(
     } else {
         Err("irregular-control-flow")
     }
+}
+
+/// The accesses of the loop that need no check behind the returned guards, and
+/// the checked results that cannot trap there.
+fn reached(
+    x: &Context<'_>,
+    header: usize,
+    body: &BTreeSet<usize>,
+    arrays: &Arrays,
+) -> (Vec<ValueId>, Vec<reach::Guard>, BTreeSet<ValueId>) {
+    let inputs = &x.plan.blocks[header].inputs;
+    let length = |a: ValueId| {
+        let root = arrays.names.get(&a).copied().unwrap_or(a);
+        inputs.contains(&root).then_some(root)
+    };
+    let mut scope = reach::Scope::new(x.facts, header, body, false, &length);
+    let mut proven = vec![];
+    for &b in body {
+        for i in &x.f.blocks[b].instructions {
+            let (array, index) = match i.op {
+                Op::Index(a, k) => (a, k),
+                Op::Update { source, index, .. } => (source, index),
+                _ => continue,
+            };
+            if !x.proofs.in_bounds.contains(&i.result.id)
+                && scope.index(arrays.names[&array], index, b)
+            {
+                proven.push(i.result.id);
+            }
+        }
+    }
+    scope.all_arithmetic(x.f, body.iter().copied());
+    (proven, scope.guards, scope.safe)
 }
 
 /// The name of each root at one point of the loop.
@@ -320,7 +383,7 @@ fn candidate(x: &Context<'_>, header: usize, body: &BTreeSet<usize>) -> Result<A
         if block.unwind.is_some() {
             return Err("handler");
         }
-        if f.inline_path(bi) != path {
+        if !f.inline_path(bi).starts_with(path) {
             return Err("inlined-path");
         }
         if !bp.tokens.iter().all(token) {

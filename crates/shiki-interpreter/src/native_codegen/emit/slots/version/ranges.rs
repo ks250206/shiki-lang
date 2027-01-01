@@ -8,7 +8,7 @@ pub(crate) enum Argument {
     Invariant(ValueId),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Operation {
     Add,
     Sub,
@@ -96,7 +96,9 @@ impl<'a> Ranges<'a> {
         arrays: &mut Arrays,
     ) -> bool {
         if let Some(offset) = self.offsets.get(&index) {
-            if !offset.steps.is_empty() {
+            if offset.steps.is_empty() {
+                arrays.counted.insert(source);
+            } else {
                 arrays.safe.extend(offset.steps.iter().map(|s| s.0));
                 arrays.offsets.push((source, offset.clone()));
             }

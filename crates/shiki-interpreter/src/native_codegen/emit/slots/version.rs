@@ -139,6 +139,7 @@ pub(super) struct Loop {
     pub blocks: BTreeMap<usize, Block>,
     /// Without one, the latch counts down to the next poll, see [`chunks`].
     pub chunk: Option<chunks::Chunk>,
+    pub need: Option<hoist::Need>,
 }
 
 #[derive(Default)]
@@ -153,7 +154,12 @@ pub(super) struct Arrays {
     pub row_names: BTreeMap<ValueId, ValueId>,
     /// Index and Update sites covered by the entry length guards.
     pub guarded: BTreeSet<ValueId>,
+    /// Arrays with the counter itself as an index. They have to be as long as
+    /// the bound. The guards of all other accesses name what they need.
+    pub counted: BTreeSet<ValueId>,
     pub offsets: Vec<(ValueId, Offset)>,
+    /// Further conditions, for an index that is no affine expression.
+    pub reaches: Vec<reach::Guard>,
     pub safe: BTreeSet<ValueId>,
     pub rows: BTreeMap<ValueId, Row>,
     pub carried: BTreeMap<ValueId, ValueId>,
@@ -200,12 +206,13 @@ pub(super) fn reads_only(p: &Program<Function>, f: &Function, plan: &abi::Frame)
     };
     let preds = bounds::predecessors(f);
     let loops = bounds::loop_headers(f, &preds, true);
+    let facts = reach::Facts::new(f, &literals, &proofs);
     control_flow(f).0.iter().all(|&(_, header)| {
         simd::dot(f, header).is_none()
             && loops.iter().any(|l| {
                 l.header == header
                     && !l.byte_bound
-                    && candidate(p, f, l, &preds, &regs, plan, &proofs, &literals)
+                    && candidate(p, f, l, &preds, &regs, plan, &proofs, &literals, &facts)
                         .is_ok_and(|(_, arrays)| arrays.scalar_reads())
             })
     })
@@ -220,7 +227,8 @@ pub(super) const FUNCTION_BUDGET: usize = 256;
 
 /// What one copy takes from [`FUNCTION_BUDGET`], for either kind of loop:
 /// its instructions, the fields of its virtual records, four for each guard
-/// beyond those of a plain buffer and two for each buffer (ADR 0445).
+/// beyond those of a plain buffer and two for each buffer (ADR 0445). Literals
+/// are free: most of them become an immediate operand.
 pub(super) fn cost(
     f: &Function,
     blocks: impl IntoIterator<Item = usize>,
@@ -228,8 +236,9 @@ pub(super) fn cost(
     guards: usize,
     buffers: usize,
 ) -> usize {
-    let ops = blocks.into_iter().map(|i| f.blocks[i].instructions.len());
-    ops.sum::<usize>() + fields + guards * 4 + buffers * 2
+    let ops = blocks.into_iter().flat_map(|i| &f.blocks[i].instructions);
+    let ops = ops.filter(|i| !matches!(i.op, Op::Literal(_))).count();
+    ops + fields + guards * 4 + buffers * 2
 }
 
 /// `budget` keeps what the copies found here leave for general loops.
@@ -246,6 +255,8 @@ pub(super) fn analyze(
     frameless: bool,
     plan: &abi::Frame,
     proofs: &Proofs,
+    need: impl Fn(&[usize]) -> Option<hoist::Need>,
+    facts: &reach::Facts<'_>,
 ) -> BTreeMap<usize, Loop> {
     let mut found = BTreeMap::new();
     if !f
@@ -290,7 +301,8 @@ pub(super) fn analyze(
             refuse("byte-bound");
             continue;
         }
-        let (chain, arrays) = match candidate(p, f, l, &preds, regs, plan, proofs, literals) {
+        let (chain, arrays) = match candidate(p, f, l, &preds, regs, plan, proofs, literals, facts)
+        {
             Ok(found) => found,
             Err(reason) => {
                 refuse(reason);
@@ -305,7 +317,7 @@ pub(super) fn analyze(
             f,
             chain.iter().copied(),
             arrays.rows.values().map(|r| r.count).sum(),
-            arrays.offsets.len(),
+            arrays.offsets.len() + arrays.reaches.len(),
             arrays.lanes.len(),
         );
         if cost > *budget {
@@ -341,6 +353,7 @@ pub(super) fn analyze(
                 inclusive: inclusive.is_some(),
                 step: inclusive.unwrap_or(Argument::Literal(1)),
                 entered: true,
+                limited: l.array.is_some() || !arrays.counted.is_empty(),
             };
             let blocks = chain.iter().copied().collect();
             chunks::Chunk::new(f, b, l.header, &[latch], blocks, range)
@@ -358,6 +371,7 @@ pub(super) fn analyze(
                 latch,
                 generic: arrays.write.is_empty().then(|| b.create_block()),
                 blocks: chain.iter().map(|&i| (i, b.create_block())).collect(),
+                need: need(&chain),
                 arrays,
                 chunk,
             },
@@ -445,6 +459,7 @@ fn candidate(
     plan: &abi::Frame,
     proofs: &Proofs,
     literals: &BTreeMap<ValueId, i64>,
+    facts: &reach::Facts<'_>,
 ) -> Result<(Vec<usize>, Arrays), Reason> {
     let h = &f.blocks[l.header];
     let Exit::Branch {
@@ -568,6 +583,9 @@ fn candidate(
         let stride = ranges.argument(stride).ok_or("counter-step")?;
         arrays.inclusive_stride = Some(stride);
     }
+    let body = chain.iter().copied().collect();
+    let length = |_| None;
+    let mut scope = reach::Scope::new(facts, l.header, &body, true, &length);
     let mut ops = 0;
     for &bi in &chain {
         let block = &f.blocks[bi];
@@ -621,7 +639,9 @@ fn candidate(
                     if !(regs.contains_key(&value) || arrays.rows.contains_key(&value)) {
                         return Err(boxed_store(p, &i.result.ty));
                     }
-                    if !ranges.guard(root, index, d, &mut arrays) {
+                    if !(ranges.guard(root, index, d, &mut arrays)
+                        || proofs.enabled && scope.index(root, index, bi))
+                    {
                         return Err(index_reason(f, index));
                     }
                     let IrTy::Array(ty) = &i.result.ty else {
@@ -634,6 +654,7 @@ fn candidate(
                         }
                         arrays.row_names.insert(d, root);
                     }
+                    arrays.guarded.insert(d);
                     arrays.write.insert(root);
                     arrays.lanes.insert(root, lane);
                     current.insert(d, root);
@@ -656,8 +677,11 @@ fn candidate(
                         a
                     };
                     let lane = lane(p, &i.result.ty).ok_or_else(|| boxed_read(p, &i.result.ty))?;
-                    let guarded = ranges.guard(a, k, d, &mut arrays);
-                    if !guarded {
+                    let guarded = ranges.guard(a, k, d, &mut arrays)
+                        || proofs.enabled && scope.index(a, k, bi);
+                    if guarded {
+                        arrays.guarded.insert(d);
+                    } else {
                         unguarded.get_or_insert(k);
                     }
                     if let Lane::Row(row) = lane {
@@ -748,6 +772,12 @@ fn candidate(
         }
         current.extend(forwarded);
     }
+    if proofs.enabled {
+        scope.safe.extend(arrays.safe.iter().copied());
+        scope.all_arithmetic(f, chain.iter().skip(1).copied());
+    }
+    arrays.reaches = scope.guards;
+    arrays.safe.extend(scope.safe);
     // The header edge releases dead Slots *before* dispatch. A record
     // overwritten unconditionally may be live only on the zero-trip exit.
     // Check every owner dispatch will load, including the parent Slot of a
@@ -872,6 +902,7 @@ fn switch_loop(
                     arrays.lanes.insert(a, Lane::Row(row));
                     arrays.rows.insert(value, row);
                     arrays.guarded.insert(value);
+                    arrays.counted.insert(a);
                 } else if !scalar::inlined(i, plan, regs)
                     || !ir::seq::operands(&i.op)
                         .iter()
@@ -947,6 +978,9 @@ pub(super) fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
 pub(super) enum Version<'a> {
     Counted(&'a Loop),
     General(&'a general::Region),
+    /// No facts about arrays: [`translate`] emits these blocks like the
+    /// original ones, only without depth checks.
+    Hoisted(&'a hoist::Copy),
 }
 
 impl<'a> Version<'a> {
@@ -954,13 +988,14 @@ impl<'a> Version<'a> {
         match self {
             Self::Counted(l) => &l.blocks,
             Self::General(r) => &r.blocks,
+            Self::Hoisted(c) => &c.blocks,
         }
     }
 
     pub fn counted(self) -> Option<&'a Loop> {
         match self {
             Self::Counted(l) => Some(l),
-            Self::General(_) => None,
+            Self::General(_) | Self::Hoisted(_) => None,
         }
     }
 }
@@ -988,6 +1023,8 @@ pub(super) struct Promotion {
     pub invariants: BTreeSet<ValueId>,
     pub indirect: BTreeSet<ValueId>,
     pub fallback: Option<Block>,
+    /// The limit has room for every inlined call of this copy, see [`hoist`].
+    pub room: bool,
 }
 
 impl Promotion {

@@ -853,6 +853,7 @@ impl<M: Module> Slots<'_, '_, M> {
         let fallback = self.body.b.create_block();
         promotion.indirect = l.arrays.indirect.clone();
         promotion.fallback = Some(fallback);
+        promotion.room = self.require_room(l.need, fallback);
         let bound = self.read(l.bound);
         let first = self.read(l.counter);
         if l.dynamic_start {
@@ -905,14 +906,16 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.load(source, LEN, I64),
                 ]
             };
-            // With a nonnegative start, a taken edge implies bound > 0.
-            // In particular never inspect the Header of an empty input.
+            // With a nonnegative start, a taken edge implies bound > 0. So an
+            // array as long as the bound has a Header. Any other one may be
+            // shorter, and if it is empty, there is no Header to inspect.
             if Some(source) != l.exact {
-                let valid = self
-                    .body
-                    .b
-                    .ins()
-                    .icmp(IntCC::UnsignedGreaterThanOrEqual, len, bound);
+                let valid = if l.arrays.counted.contains(&source) {
+                    let b = &mut self.body.b;
+                    b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, len, bound)
+                } else {
+                    owner
+                };
                 self.require(valid, fallback);
             }
             for (_, offset) in l.arrays.offsets.iter().filter(|(a, _)| *a == source) {
@@ -942,7 +945,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 .uload16(I64, MemFlagsData::trusted(), owner, LANE_WIDTH);
             let hit = b.ins().icmp_imm_s(IntCC::Equal, width, lane.width());
             let hit = writable.map_or(hit, |ok| b.ins().band(hit, ok));
-            let last = pos + 1 == l.arrays.lanes.len() && l.arrays.invariants.is_empty();
+            let last = pos + 1 == l.arrays.lanes.len()
+                && l.arrays.invariants.is_empty()
+                && l.arrays.reaches.is_empty();
             if last && l.axpy.is_none() {
                 b.ins().brif(hit, start, &[], fallback, &[]);
             } else {
@@ -961,6 +966,8 @@ impl<M: Module> Slots<'_, '_, M> {
         for (&name, root) in &l.arrays.row_names {
             promotion.buffers.insert(name, promotion.buffers[root]);
         }
+        let reaches = &l.arrays.reaches;
+        self.require_reach(reaches, |a| promotion.buffers[&a].len, fallback);
         if !l.arrays.invariants.is_empty() {
             for (&id, &(source, arg)) in &l.arrays.invariants {
                 let at = self.argument(arg);
@@ -973,6 +980,8 @@ impl<M: Module> Slots<'_, '_, M> {
             // AXPY consumes a prefix before the cloned header test.
             promotion.pairs = Some(self.axpy_guard(a, &promotion));
             self.body.b.ins().jump(l.blocks[&a.header], &[]);
+        } else if !reaches.is_empty() {
+            self.body.b.ins().jump(start, &[]);
         }
         self.body.b.switch_to_block(fallback);
         promotion
@@ -1154,7 +1163,9 @@ impl<M: Module> Slots<'_, '_, M> {
         let mut promotion = version::Promotion {
             names: r.names.clone(),
             guarded: r.guarded.clone(),
+            safe: r.safe.clone(),
             rows: self.declare_rows(&r.rows),
+            room: self.require_room(r.need, original),
             ..Default::default()
         };
         let mut owners = Vec::<(ValueId, Value)>::new();
@@ -1201,6 +1212,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 .buffers
                 .extend(names.map(|(&name, _)| (name, buffer)));
         }
+        self.require_reach(&r.guards, |a| promotion.buffers[&a].len, original);
         self.body.b.ins().jump(r.blocks[&r.header], &[]);
         promotion
     }
@@ -1614,7 +1626,9 @@ impl<M: Module> Slots<'_, '_, M> {
                 let x = self.read(x);
                 if let Some(&n) = self.integers.get(&y).filter(|&&n| n != 0 && n != -1) {
                     constant_division(&mut self.body.b, x, n, rem)
-                } else if self.proofs.no_overflow.contains(&d.id) {
+                } else if self.proofs.no_overflow.contains(&d.id)
+                    || self.promoted.safe.contains(&d.id)
+                {
                     let y = self.read(y);
                     self.elided.1 += 1;
                     if rem {

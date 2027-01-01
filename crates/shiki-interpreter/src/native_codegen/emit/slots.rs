@@ -22,11 +22,13 @@ mod flow;
 mod frames;
 mod general;
 mod heap;
+mod hoist;
 mod indirect;
 mod map;
 mod payload;
 mod probes;
 mod project;
+mod reach;
 mod scalar;
 mod stores;
 mod version;
@@ -125,6 +127,8 @@ pub(in crate::native_codegen) struct Proofs {
     /// Checked arithmetic that cannot trap: loop increments, and results of
     /// the interval analysis. A division here has a nonzero divisor.
     pub no_overflow: BTreeSet<ValueId>,
+    /// Both ends of the `Int` values that are never negative.
+    pub spans: BTreeMap<ValueId, (i64, i64)>,
 }
 
 /// The entry test of a `NativeCallCheck`, for later checks of the same
@@ -162,16 +166,19 @@ fn keeps_entry(op: &Op) -> bool {
 }
 
 /// The blocks entered only by the plain jump of one predecessor, in the same
-/// logical frame. No back-edge, join or unwind edge leads there.
-fn straight_line(f: &Function) -> BTreeSet<usize> {
+/// logical frame. No back-edge, join or unwind edge leads there. `order` holds
+/// the reachable blocks. Only these have a first block to start from: an
+/// unreachable cycle can consist of such jumps alone.
+fn straight_line(f: &Function, order: &[usize]) -> BTreeSet<usize> {
     let mut entries = vec![0usize; f.blocks.len()];
     let mut out = BTreeSet::new();
     entries[0] = 1;
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for t in crate::ir::successors(b) {
-            entries[t.0] += 1;
-        }
-        if let Exit::Jump(e) = &b.terminator.as_ref().unwrap().kind
+    // An edge from an unreachable block counts too, which only splits a chain.
+    for t in f.blocks.iter().flat_map(crate::ir::successors) {
+        entries[t.0] += 1;
+    }
+    for &bi in order {
+        if let Exit::Jump(e) = &f.blocks[bi].terminator.as_ref().unwrap().kind
             && f.inline_path(bi) == f.inline_path(e.target.0)
         {
             out.insert(e.target.0);
@@ -2751,6 +2758,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     for pass in [Pass::CountedLoop, Pass::GeneralLoop] {
         refusal::enter(pass, n, &f.signature.item.name);
     }
+    let facts = std::cell::LazyCell::new(|| reach::Facts::new(f, &s.integers, &s.proofs));
+    let tested = !s.tests.is_empty();
+    let need =
+        |blocks: &mut dyn Iterator<Item = usize>| hoist::need(f, frames.as_ref(), tested, blocks);
     let loops = if (!frameless || layout.is_some())
         && !tracking
         && matches!(loop_mode, LoopMode::SlotBaseline | LoopMode::DotF64x2)
@@ -2767,6 +2778,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             frameless,
             plan,
             &s.proofs,
+            |blocks| need(&mut blocks.iter().copied()),
+            &facts,
         )
     } else {
         let reason = if frameless { "frameless" } else { "loop-mode" };
@@ -2789,10 +2802,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             map: &s.map,
             polled: &polled,
             order: &order,
+            integers: &s.integers,
+            proofs: &s.proofs,
+            facts: &facts,
         };
-        general::analyze(&context, &mut s.body.b, copying, loops.len(), |b| {
-            dots.contains_key(&b) || loops.values().any(|l| l.blocks.contains_key(&b))
-        })
+        general::analyze(
+            &context,
+            &mut s.body.b,
+            copying,
+            loops.len(),
+            |b| dots.contains_key(&b) || loops.values().any(|l| l.blocks.contains_key(&b)),
+            |blocks| need(&mut blocks.iter().copied()),
+        )
     } else {
         let reason = if frameless { "frameless" } else { "loop-mode" };
         version::refuse_all(f, Pass::GeneralLoop, reason, |h| {
@@ -2800,7 +2821,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         });
         BTreeMap::new()
     };
-    let versioned: BTreeSet<_> = loops
+    let mut versioned: BTreeSet<_> = loops
         .values()
         .flat_map(|l| l.blocks.keys().copied())
         .chain(regions.values().flat_map(|r| r.blocks.keys().copied()))
@@ -2813,6 +2834,25 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .values()
         .flat_map(|c| c.blocks.iter().map(move |&b| (b, c)))
         .collect();
+    let hoisted = if tracking {
+        BTreeMap::new()
+    } else {
+        hoist::analyze(
+            f,
+            &mut s.body.b,
+            frames.as_ref(),
+            tested,
+            &polled,
+            &order,
+            &s.integers,
+            |b| {
+                let routed = config.value_ops && !frameless;
+                pure(f, plan, b, &s.regs, direct.as_ref(), routed, &trees)
+            },
+            |b| versioned.contains(&b) || dots.contains_key(&b) || simd_candidates.contains_key(&b),
+        )
+    };
+    versioned.extend(hoisted.values().flat_map(|c| c.blocks.keys()));
     // All copies share the same poll budget. A generic write retries
     // dispatch at the original header after CoW. Read-only fallbacks
     // stay generic because their layout cannot change.
@@ -2828,7 +2868,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     };
     // Entry tests carried along plain jumps, by target. A target emitted
     // before its predecessor finds none and tests again.
-    let chained = straight_line(f);
+    let chained = straight_line(f, &order);
+    let batches = hoist::batches(
+        f,
+        plan,
+        &chained,
+        &s.regs,
+        &s.integers,
+        &s.proofs,
+        |(b, at)| early.get(b).is_some_and(|e| !e[at].arrays.is_empty()),
+        |id| out.frames[id].name.starts_with("std.ffi."),
+    );
     let mut entries = BTreeMap::new();
     // The skipped tests of a chain stay in place without a predecessor. Their
     // edges to the arms start in blocks that the first test can also enter.
@@ -2865,6 +2915,19 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         let promotion = s.promote(r, blocks[r.header]);
         clones.extend(r.blocks.iter().map(|(&i, &dest)| {
             let version = (version::Version::General(r), promotion.clone());
+            (i, dest, Some(version))
+        }));
+    }
+    for c in hoisted.values() {
+        s.body.b.switch_to_block(c.entry);
+        let room = s.require_room(Some(c.need), blocks[c.header]);
+        s.body.b.ins().jump(c.blocks[&c.header], &[]);
+        let promotion = version::Promotion {
+            room,
+            ..Default::default()
+        };
+        clones.extend(c.blocks.iter().map(|(&i, &dest)| {
+            let version = (version::Version::Hoisted(c), promotion.clone());
             (i, dest, Some(version))
         }));
     }
@@ -2921,6 +2984,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         if active.is_none() {
             s.promoted = Default::default();
         }
+        // Such a copy has only the destinations of its edges in common with
+        // the others.
+        let (active, free) = match active {
+            Some(version::Version::Hoisted(c)) => (None, Some(c)),
+            _ => (active, None),
+        };
         if insert {
             let code = s
                 .body
@@ -3063,12 +3132,26 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                         s.promoted_store(source, at, value, stores.get(&value));
                         continue;
                     }
-                    version::Version::Counted(_) => {}
+                    version::Version::Counted(_) | version::Version::Hoisted(_) => {}
                 }
             }
             let early = early.get(bi).map(|steps| &steps[at]);
             // Arrays which a later write in this block must find unshared.
             let unread = early.map_or(&[][..], |e| &e.arrays);
+            if let Op::NativeCallCheck(id) = inst.op
+                && (s.promoted.room || batches.at((bi, at), &(id.0, d.span)).is_none())
+            {
+                if s.promoted.room {
+                    out.hoisted_call_checks += 1;
+                } else {
+                    out.shared_call_checks += 1;
+                }
+                let unit = s.body.b.ins().iconst(I64, 0);
+                s.define(d.id, unit);
+                s.entry = entry.filter(|_| unread.is_empty());
+                s.transfer(&[], &[], 0, unread, &[], &[])?;
+                continue;
+            }
             if !s.fields.is_empty() && s.field_op(p, inst, step)? {
                 if layout.is_none() {
                     if s.regs.contains_key(&d.id) && !early::inlined(inst, plan, &s.regs, early) {
@@ -3164,9 +3247,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 // For an entry-only check there is no work between push and
                 // pop. The fast path proves depth and absence of polling;
                 // only the slow path needs a caller row and runtime entry.
+                let own: hoist::Check;
+                let mut checks = &[][..];
                 let checked = if let Op::NativeCallCheck(id) = inst.op {
                     // The same name decides in `bridges_c` of startup.c.
                     let ffi = out.frames[id.0].name.starts_with("std.ffi.");
+                    own = (id.0, d.span);
+                    checks = batches.at((bi, at), &own).unwrap();
                     if let Some(valid) = s.room.or_else(|| s.tests.get(&path.len()).copied()) {
                         out.shared_call_checks += 1;
                         let b = &mut s.body.b;
@@ -3201,24 +3288,30 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 } else {
                     None
                 };
-                if !wrapper {
+                let call_site = |s: &mut Slots<'_, '_, M>, out: &mut Generated, span| {
+                    if wrapper {
+                        return;
+                    }
                     let caller = s.body.number(out.frames.len());
                     out.frames.push(Frame {
                         function: ir::FnId(logical),
                         name: out.frames[logical].name.clone(),
-                        span: d.span,
+                        span,
                     });
-                    s.body
-                        .b
-                        .ins()
-                        .store(MemFlagsData::new(), caller, ctx, offset);
+                    let b = &mut s.body.b;
+                    b.ins().store(MemFlagsData::new(), caller, ctx, offset);
+                };
+                if checks.is_empty() {
+                    call_site(&mut s, out, d.span);
                 }
-                if let Op::NativeCallCheck(id) = inst.op {
+                if let Some((done, own)) = checked {
                     // ADR 0422. Even when the text is produced later, a
                     // failed entry still belongs to this exact call span.
-                    let code = s.body.cold_check(id.0, logical)?;
-                    s.check_cold(code, failure);
-                    let (done, own) = checked.unwrap();
+                    for &(id, span) in checks {
+                        call_site(&mut s, out, span);
+                        let code = s.body.cold_check(id, logical)?;
+                        s.check_cold(code, failure);
+                    }
                     if own {
                         let slow = s.body.b.ins().iconst(I8, 1);
                         s.body.b.ins().jump(done, &[slow.into()]);
@@ -3600,9 +3693,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             flow.leave(&s.synced);
         }
         let mut edges = vec![];
-        let chunk = match active {
-            Some(version) => version.counted().and_then(|l| l.chunk.as_ref()),
-            None => counted_blocks.get(&bi).copied(),
+        let chunk = match (active, free) {
+            (Some(version::Version::General(r)), _) => chunks::around(&r.chunks, bi),
+            (Some(version), _) => version.counted().and_then(|l| l.chunk.as_ref()),
+            (_, Some(c)) => chunks::around(&c.chunks, bi),
+            _ => counted_blocks.get(&bi).copied(),
         };
         match &t.kind {
             Exit::Return(v) if frameless => {
@@ -3864,9 +3959,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     continue;
                 }
                 let target = e.target.0;
-                let inside = active.and_then(|v| v.blocks().get(&target));
+                let inside = active
+                    .and_then(|v| v.blocks().get(&target))
+                    .or_else(|| free.and_then(|c| c.blocks.get(&target)));
                 let dest = if let Some(&dest) = inside {
                     dest
+                } else if let Some(c) = hoisted.get(&target).filter(|c| !c.blocks.contains_key(&bi))
+                {
+                    c.entry
                 } else if let Some(l) = loops
                     .get(&target)
                     .filter(|l| active.is_none() && l.latch == bi)
@@ -4053,7 +4153,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // Inside a copy, `continue` above has taken every inner edge. The
             // latch of an original loop that writes also asks again: a shared
             // array has its own buffer after the first update.
-            let dest = if let Some(r) = regions
+            let dest = if let Some(&dest) = free.and_then(|c| c.blocks.get(&target)) {
+                dest
+            } else if let Some(c) = hoisted.get(&target).filter(|c| !c.blocks.contains_key(&bi)) {
+                c.entry
+            } else if let Some(r) = regions
                 .get(&target)
                 .filter(|r| !r.blocks.contains_key(&bi) || !r.writes.is_empty())
             {

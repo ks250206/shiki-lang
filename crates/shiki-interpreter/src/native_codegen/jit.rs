@@ -564,6 +564,12 @@ impl Jit {
         )
     }
 
+    /// Entry checks left out of a loop copy, which its guard made instead
+    /// (Issue #1241). The original loop still counts in [`Self::call_checks`].
+    pub fn hoisted_checks(&self) -> usize {
+        self.generated.hoisted_call_checks
+    }
+
     /// Run main with the CLI's Result/Option exit contract (ADR 0114).
     /// Ordinary calls, including calls to main from user code, return normally.
     pub fn run_entry(&self, main: FnId, deadline: Option<Deadline>) -> Fallible<()> {
