@@ -63,6 +63,7 @@ pub(in crate::native_codegen) fn imports(
     }
     if value_ops {
         import(m, "shiki_rt_project")?;
+        import(m, "shiki_rt_detach")?;
         import(m, "shiki_rt_text_eq")?;
     }
     Ok(())
@@ -1103,6 +1104,10 @@ impl<M: Module> Slots<'_, '_, M> {
             .into_iter()
             .map(|v| self.map.slot(v).0)
             .collect();
+        // A virtual record never crosses an edge here, so it can only die.
+        for &v in dead {
+            words.extend(self.map.siblings(v));
+        }
         let mut payload = payload;
         // The bridge between the two layouts is the flag in the payload
         // count: (slot, fields) pairs and their number end the word list.
@@ -2154,10 +2159,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             let mut k = c.prefix();
             let mut owned = vec![];
             for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
-                if let Some(owner) = pass.owner_lane()
-                    && !pin
-                {
-                    owned.push(incoming[k + owner]);
+                if !pin {
+                    owned.extend(pass.owner_lanes().into_iter().map(|i| incoming[k + i]));
                 }
                 k += pass.lanes().count();
             }
@@ -2395,13 +2398,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         None
     };
-    let map = match identity {
+    let mut map = match identity {
         Some(_) => SlotMap::identity(&facts),
         None => SlotMap::compressed(&facts).unwrap_or_else(|why| {
             identity = Some(why);
             SlotMap::identity(&facts)
         }),
     };
+    if !frameless && !tracking {
+        let shapes = body.rt.fields[n].iter();
+        map.reserve(&facts, shapes.map(|(&v, s)| (v, s.owners().count())));
+    }
     out.slot_frames.push(map.stats(
         &facts,
         &f.signature.item.name,
@@ -3727,12 +3734,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 if layout.is_some() {
                     let call = direct.as_ref().unwrap();
                     let t = &bp.exits[0];
-                    if let Some(lane) = call.result.owner_lane()
-                        && t.args.contains(&Action::Retain(*v))
-                        && !s.literals.contains(v)
-                    {
-                        let owner = s.lanes(*v, call.result)[lane];
-                        s.retain_owner(owner);
+                    if t.args.contains(&Action::Retain(*v)) && !s.literals.contains(v) {
+                        let owners = call.result.owner_lanes();
+                        if !owners.is_empty() {
+                            let lanes = s.lanes(*v, call.result);
+                            for i in owners {
+                                s.retain_owner(lanes[i]);
+                            }
+                        }
                     }
                     s.cleanup(&t.cleanup);
                 }
@@ -4085,7 +4094,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             });
             // The records of a general copy never had an owner in their Slots.
             if let Some(version::Version::General(r)) = active {
-                dead.retain(|v| !r.rows.contains_key(v));
+                dead.retain(|v| !r.rows.contains_key(v) && !r.children.contains_key(v));
             }
             if edge.src.is_empty() && transfer.acquire.is_empty() {
                 s.forget_literals(&mut dead);

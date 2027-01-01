@@ -1008,10 +1008,18 @@ RT_HOT U shiki_rt_edge(Frame *f, const Site *s) {
 // type: same reads, retain and release as operations 11 and 15 below, without
 // a Site or a failure. src may point into the payload that drop releases.
 void shiki_rt_project(Frame *f, Slot *out, const Slot *src, Slot *drop) {
+  // A record that nobody else can see gives its child away as it dies.
+  if (f && drop && src->owner && fixed_slots(drop) && sole(drop)) {
+    *out = vacate((Slot *)src);
+    release(f, drop);
+    return;
+  }
   // A null frame requests a read under a static parent pin.
   *out = f ? retain(f, *src) : borrow_slot(*src);
   if (drop) release(f, drop);
 }
+// Operation 259 for a record whose last field CLIF has moved out (#1245).
+void shiki_rt_detach(Frame *f, Slot *src, U n) { detach(f, src, n); }
 // CLIF checked the index against the view length, including for packed
 // arrays. The address is relative to that view, not the owner's first row.
 void shiki_rt_index(Frame *f, Slot *out, const Slot *src, size_t i) {
@@ -2379,7 +2387,7 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
     }
     if (token) {
       // Move the field out before its siblings and the owner go away.
-      *out = retain(f, project(*source, s->imm));
+      *out = take_field(f, source, (size_t)s->imm);
       detach(f, source, *token);
       return 0;
     }
@@ -2387,8 +2395,12 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
       *out = take_field(f, source, (size_t)s->imm);
       return 0;
     }
+    if (moves && moves[0]) {
+      *out = take_field(f, source, (size_t)s->imm);
+      release(f, source);
+      return 0;
+    }
     *out = retain(f, project(*source, s->imm));
-    if (moves && moves[0]) release(f, source);
     return 0;
   }
   if (op == 259) {

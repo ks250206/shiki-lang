@@ -87,6 +87,9 @@ pub(in crate::native_codegen) struct SlotMap {
     /// Scalars that may be written to a Slot, sorted, per region of
     /// [`Facts::spans`]. None in the identity layout: nothing is shared.
     written: Option<Vec<Vec<ValueId>>>,
+    /// Further Slots for the owners of virtual records (#1245), by the Slot
+    /// of the first owner. Records in one Slot never hold owners at a time.
+    extras: BTreeMap<SlotId, std::ops::Range<u32>>,
     /// Slots in the frame, without the extra result of a fused kernel.
     pub size: usize,
 }
@@ -806,6 +809,7 @@ impl SlotMap {
                 .collect(),
             held: None,
             written: None,
+            extras: BTreeMap::new(),
             size: values + usize::from(x.scratch.is_some()) + staging,
         }
     }
@@ -844,6 +848,7 @@ impl SlotMap {
             slots,
             held: Some(held),
             written: Some(written.collect()),
+            extras: BTreeMap::new(),
             size,
         };
         map.verify(x, &immediates, [owners, others, spilled])?;
@@ -865,6 +870,41 @@ impl SlotMap {
         self.written
             .as_ref()
             .is_none_or(|w| w[region].binary_search(&v).is_ok())
+    }
+
+    /// Keep `n` owners of each of these values, in front of the edge staging
+    /// area that the runtime finds from the end of the frame.
+    pub fn reserve(&mut self, x: &Facts<'_>, values: impl Iterator<Item = (ValueId, usize)>) {
+        let mut widths = BTreeMap::<SlotId, usize>::new();
+        for (v, n) in values.filter(|&(_, n)| n > 1) {
+            let width = widths.entry(self.slot(v)).or_default();
+            *width = (*width).max(n - 1);
+        }
+        let mut next = self.size - self.stage(x);
+        for (slot, n) in widths {
+            self.extras.insert(slot, next as u32..(next + n) as u32);
+            next += n;
+            self.size += n;
+        }
+    }
+
+    /// The Slot for the owner `n` of a virtual record.
+    pub fn extra(&self, v: ValueId, n: usize) -> SlotId {
+        SlotId(self.extras[&self.slot(v)].start + n as u32 - 1)
+    }
+
+    /// The further Slots to release with that of `v`. They are empty unless
+    /// it held a virtual record: [`Self::dead`] names only one of its values.
+    pub fn siblings(&self, v: ValueId) -> std::ops::Range<u32> {
+        self.extras.get(&self.slot(v)).cloned().unwrap_or_default()
+    }
+
+    fn stage(&self, x: &Facts<'_>) -> usize {
+        if self.is_compressed() {
+            x.staging()
+        } else {
+            x.f.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0)
+        }
     }
 
     pub fn get(&self, v: ValueId) -> Option<SlotId> {
@@ -1105,11 +1145,7 @@ impl SlotMap {
                 .len()
         };
         let scratch = usize::from(x.scratch.is_some());
-        let staging = if self.is_compressed() {
-            x.staging()
-        } else {
-            x.f.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0)
-        };
+        let staging = self.stage(x);
         let (mut edge_moves, mut kept_moves) = (0, 0);
         for (block, plan) in x.f.blocks.iter().zip(&x.plan.blocks) {
             let kind = &block.terminator.as_ref().unwrap().kind;

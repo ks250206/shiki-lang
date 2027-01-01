@@ -1,10 +1,10 @@
-//! Split records of scalars at the edges of their unboxed flows (#1244).
+//! Split records at the edges of their unboxed flows (#1244, #1245).
 //!
 //! [`fields::select`] needs every producer and consumer of a flow to agree, so
 //! a single escape boxes the whole flow. This pass finds the largest flows
 //! which can leave their boxes and rewrites the Core around them before the
-//! ownership plan is made. Every definition becomes one value per scalar, and
-//! a record is built again only where something needs one:
+//! ownership plan is made. Every definition becomes one value per scalar or
+//! array inside, and a record is built again only where something needs one:
 //!
 //! - in front of a direct call or a return of the flow. Such a record has no
 //!   other use, so it crosses the call in registers and stack words.
@@ -210,7 +210,7 @@ fn collect(
             }
             *shapes
                 .entry(d.ty.clone())
-                .or_insert_with(|| Fields::of(p, &d.ty, false).ok().filter(|s| s.scalar()))
+                .or_insert_with(|| Fields::of(p, &d.ty).ok())
         };
         // The leading parameters of a case hold its payload, and a handler
         // has no explicit edge.
@@ -226,7 +226,7 @@ fn collect(
         let caught = caught(f, &live[n]);
         let mut add = |d: &Definition, kind, at| {
             let shape = if d.id == RESULT {
-                Fields::of(p, &d.ty, false).ok().filter(|s| s.scalar())
+                Fields::of(p, &d.ty).ok()
             } else {
                 shape(d)
             };
@@ -267,7 +267,15 @@ fn collect(
                 let kind = if caught.contains(&d.id) {
                     Kind::Boxed
                 } else if bi == 0 {
-                    if direct(n) { Kind::Param } else { Kind::Boxed }
+                    // A box which the caller keeps costs one pointer. Without
+                    // it, every call would retain each owner inside.
+                    let lent = plan.accepts_pin(d.id)
+                        && Fields::of(p, &d.ty).is_ok_and(|shape| !shape.scalar());
+                    if direct(n) && !lent {
+                        Kind::Param
+                    } else {
+                        Kind::Boxed
+                    }
                 } else if k < implicit[bi] {
                     Kind::Boxed
                 } else {
@@ -739,7 +747,7 @@ impl Edit<'_> {
         if let Some(&(&Op::Field(x, k), _)) = self.defs.get(&v)
             && self.inside(x)
         {
-            let at = self.value(x).unwrap().shape.range(k.0).unwrap().start;
+            let at = self.value(x).unwrap().shape.leaf_range(k.0).unwrap().start;
             return self.lanes(x)[at];
         }
         v
@@ -771,10 +779,10 @@ impl Edit<'_> {
                 out
             }
             (Kind::Field, Some(&Op::Field(x, k))) => {
-                let range = self.value(x).unwrap().shape.range(k.0).unwrap();
+                let range = self.value(x).unwrap().shape.leaf_range(k.0).unwrap();
                 self.lanes(x)[range].to_vec()
             }
-            (Kind::Join, _) => self.ids(shape.len()),
+            (Kind::Join, _) => self.ids(shape.leaves()),
             _ => self.read((at.0, at.1, 0), v),
         };
         self.lanes.insert(v, lanes.clone());
@@ -784,7 +792,7 @@ impl Edit<'_> {
     /// The scalars of a record that exists at `at`.
     fn read(&mut self, at: (usize, usize, u8), v: ValueId) -> Vec<ValueId> {
         let value = self.value(v).unwrap();
-        let (n, ty) = (value.shape.len(), value.ty.clone());
+        let (n, ty) = (value.shape.leaves(), value.ty.clone());
         let ids = self.ids(n);
         self.unpack(at, &ty, v, &mut ids.as_slice());
         ids

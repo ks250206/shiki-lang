@@ -9,6 +9,10 @@
 use super::*;
 use cranelift_codegen::ir::condcodes::FloatCC;
 
+/// The type of a reference in a record that a loop copy keeps in registers.
+/// It stays in its array: the copy neither loads nor stores it.
+pub(super) const IN_ROW: Type = cranelift_codegen::ir::types::INVALID;
+
 // Slot kinds of `memory.c`.
 const CLOSURE: i64 = 8;
 const TAG: i64 = 10;
@@ -23,6 +27,8 @@ pub(super) enum Route {
     Closure,
     /// Copy a child Slot of a record or an environment.
     Project,
+    /// Move a child out of a record, or keep the storage of a dead one.
+    Take,
     /// Copy an element of an array which stores Slots.
     Index,
     /// Equality of two strings.
@@ -45,8 +51,15 @@ impl Route {
         step: &abi::Step,
     ) -> Option<Self> {
         use ir::intrinsic::Intrinsic::{CharFrom, ValueCmp, ValueEq};
+        if (step.take || step.acquire.is_some())
+            && plan.rc_elision
+            && matches!(i.op, Op::Field(x, _) if !complex.contains(&x))
+            && Self::child(p, plan, i).is_some()
+        {
+            return Some(Self::Take);
+        }
         // Only the generic operations keep or take a reuse token (#617), or
-        // move a child out of its container (#659).
+        // move a child out of its container (#659), where no type names both.
         if step.acquire.is_some() || step.consume.is_some() || step.take {
             return None;
         }
@@ -57,6 +70,15 @@ impl Route {
             && step.args.contains(&Action::Move(env))
         {
             return Some(Self::Closure);
+        }
+        // The same for the last field of a record which may be compact.
+        if step.last_projection
+            && matches!(i.op, Op::Field(_, k) if k.0 < 8)
+            && matches!(i.result.ty, IrTy::Adt(..))
+            && plan.values[&i.result.id] == Repr::BoxedAdt
+            && Self::child(p, plan, i).is_none()
+        {
+            return None;
         }
         // A consumed operand needs the ordinary commit after the operation.
         if step.args.iter().any(|a| matches!(a, Action::Move(_))) {
@@ -100,6 +122,22 @@ impl Route {
                 return built.then_some(Self::Variant);
             }
             _ => return None,
+        })
+    }
+
+    /// The layout of an owned field of a record which can be compact (#1245).
+    fn child(p: &Program<Function>, plan: &abi::Frame, i: &Instruction) -> Option<direct::Pass> {
+        let Op::Field(x, k) = i.op else { return None };
+        let owned = matches!(
+            i.result.ty,
+            IrTy::Array(_) | IrTy::String | IrTy::Octets | IrTy::Adt(..)
+        );
+        if !owned || k.0 >= 8 || plan.values[&x] != Repr::BoxedAdt {
+            return None;
+        }
+        heap::pass(p, &i.result.ty, plan.values[&i.result.id]).filter(|pass| {
+            use direct::Pass::{Boxed, RowVariant, View};
+            matches!(pass, View(_) | Boxed(_) | RowVariant)
         })
     }
 
@@ -185,11 +223,36 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.mark_loan(d, out);
                     return Ok(true);
                 }
+                // The box dies here, so its child need not become shared.
+                let join = if self.rc
+                    && step.last_projection
+                    && let Some(pass) = Route::child(p, plan, i)
+                    && !self.loans.contains(&d)
+                {
+                    Some(self.move_child(x, k.0, d, pass, step)?)
+                } else {
+                    None
+                };
                 let src = self.field_address(x, k.0);
                 // Same rule as operation 11: a dead aggregate must not keep
                 // the projected value shared.
                 let last = self.rc && step.last_projection;
                 self.project(d, src, last.then_some(x));
+                if let Some(join) = join {
+                    self.body.b.ins().jump(join, &[]);
+                    self.body.b.switch_to_block(join);
+                }
+            }
+            (Route::Take, &Op::Field(x, k)) => {
+                if self.loans.contains(&d) || self.loans.contains(&x) {
+                    return Ok(false);
+                }
+                let pass = Route::child(p, plan, i).unwrap();
+                let join = self.move_child(x, k.0, d, pass, step)?;
+                let repr = plan.values[&d];
+                let status = self.value(p, i, step, repr, vec![x])?;
+                self.body.b.ins().brif(status, failure, &[], join, &[]);
+                self.body.b.switch_to_block(join);
             }
             (Route::Index, &Op::Index(x, at)) => {
                 let index = self.read(at);
@@ -282,6 +345,54 @@ impl<M: Module> Slots<'_, '_, M> {
             _ => unreachable!("route of another operation"),
         }
         Ok(true)
+    }
+
+    /// Move field `k` out of a compact record that nobody else can see, as
+    /// `take_field` does, and continue in the returned block. Then a dead
+    /// record is a token, or free. Every other record continues here.
+    fn move_child(
+        &mut self,
+        x: ValueId,
+        k: usize,
+        d: ValueId,
+        pass: direct::Pass,
+        step: &abi::Step,
+    ) -> Result<Block, Error> {
+        use shiki_rt::layout::{H_DESC, STORAGE, TYPED};
+        let b = &mut self.body.b;
+        let (slow, join) = (b.create_block(), b.create_block());
+        b.set_cold_block(slow);
+        let owner = self.load(x, scalar::OWNER, I64);
+        let borrowed = self.load(x, scalar::BORROWED, I32);
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let desc = b.ins().load(I64, flags, owner, H_DESC);
+        let storage = b.ins().uload8(I32, flags, desc, STORAGE);
+        let typed = b.ins().icmp_imm_s(IntCC::Equal, storage, i64::from(TYPED));
+        let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
+        let valid = b.ins().band(typed, owned);
+        self.require(valid, slow);
+        let strong = self.strong(owner);
+        let unique = self.body.b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
+        self.require(unique, slow);
+        let lanes = self.heap_field(x, k, pass);
+        let fields = self.load(x, scalar::PTR, I64);
+        let b = &mut self.body.b;
+        let zero = b.ins().iconst(I64, 0);
+        b.ins().store(flags, zero, fields, 8 * k as i32);
+        let out = self.address(d);
+        self.materialize(out, pass, &lanes)?;
+        if let Some(t) = step.acquire {
+            let at = self.address(x);
+            let n = self.body.number(t.fields);
+            self.body.helper("shiki_rt_detach", &[self.frame, at, n]);
+        } else if step.last_projection {
+            self.body.helper("shiki_rt_release", &[self.counts, owner]);
+            self.forget(x);
+        }
+        self.body.b.ins().jump(join, &[]);
+        self.body.b.switch_to_block(slow);
+        Ok(join)
     }
 
     /// A word whose signed order is the order of `value_compare`. For F64 that
@@ -773,6 +884,9 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn load_row(&mut self, fields: &[(cranelift_frontend::Variable, Type)], ptr: Value) {
         let b = &mut self.body.b;
         for (k, &(var, ty)) in fields.iter().enumerate() {
+            if ty == IN_ROW {
+                continue;
+            }
             let value = b
                 .ins()
                 .load(ty, MemFlagsData::trusted(), ptr, (k * 8) as i32);
@@ -782,7 +896,10 @@ impl<M: Module> Slots<'_, '_, M> {
 
     pub(super) fn store_row(&mut self, id: ValueId, ptr: Value) {
         let b = &mut self.body.b;
-        for (k, &(var, _)) in self.promoted.rows[&id].iter().enumerate() {
+        for (k, &(var, ty)) in self.promoted.rows[&id].iter().enumerate() {
+            if ty == IN_ROW {
+                continue;
+            }
             let value = b.use_var(var);
             b.ins()
                 .store(MemFlagsData::trusted(), value, ptr, (k * 8) as i32);
@@ -825,11 +942,17 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             Op::Field(..) if self.promoted.buffers.contains_key(&d) => {}
             &Op::Field(x, k) if self.promoted.rows.contains_key(&x) => {
-                let value = self.body.b.use_var(self.promoted.rows[&x][k.0].0);
-                self.define(d, value);
+                let (var, ty) = self.promoted.rows[&x][k.0];
+                if ty != IN_ROW {
+                    let value = self.body.b.use_var(var);
+                    self.define(d, value);
+                }
             }
             Op::Record(fields) if self.promoted.rows.contains_key(&d) => {
                 for &(k, v) in fields {
+                    if self.promoted.rows[&d][k.0].1 == IN_ROW {
+                        continue;
+                    }
                     // A record is an observable boundary for arithmetic NaNs.
                     let value = self.read(v);
                     self.body.b.def_var(self.promoted.rows[&d][k.0].0, value);

@@ -2,6 +2,7 @@
 //! Analyze original IDs, then rewrite definitions, uses and edges together.
 pub(super) mod lanes;
 pub(super) mod native;
+pub(super) mod states;
 use super::refusal::{self, Pass, Reason};
 use super::{
     compact_function, dce, visit_exit_values, visit_exit_values_mut, visit_op_values,

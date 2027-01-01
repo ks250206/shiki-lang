@@ -38,6 +38,8 @@ pub(crate) enum Pass {
     Inline,
     /// Groups of connected aggregates (`sroa.rs`).
     Sroa,
+    /// Flows of records that own collections (`sroa/states.rs`).
+    States,
     /// Functions that keep a Slot frame (`slots/direct.rs`).
     DirectCall,
     /// Records at direct call boundaries (`slots/fields.rs`).
@@ -48,9 +50,10 @@ pub(crate) enum Pass {
     GeneralLoop,
 }
 
-const PASSES: [(Pass, &str); 6] = [
+const PASSES: [(Pass, &str); 7] = [
     (Pass::Inline, "inline"),
     (Pass::Sroa, "sroa"),
+    (Pass::States, "states"),
     (Pass::DirectCall, "direct-call"),
     (Pass::Fields, "fields"),
     (Pass::CountedLoop, "counted-loop"),
@@ -498,6 +501,58 @@ fn main() {
 }
 ";
 
+    /// As above, but an array comes from elsewhere, and a string is read.
+    const REPLACED: &str = "
+struct Row { id: Int, links: Array[Int] }
+struct Name { id: Int, text: String }
+fn relink(rows: Array[Row], links: Array[Int]) -> Array[Row] {
+    let mut out = rows
+    for i in 0..<out.len() { out[i] = Row { id: out[i].id, links: links } }
+    out
+}
+fn width(names: Array[Name], log: Array[Int]) -> Array[Int] {
+    let mut out = log
+    for i in 0..<names.len() {
+        if names[i].text.len() > 1 { out[0] = out[0] + names[i].id }
+    }
+    out
+}
+fn main() {
+    let rows = relink([Row { id: 1, links: [] }, Row { id: 1, links: [0] }], [7])
+    assert rows[1].links[0] == 7
+    assert width([Name { id: 1, text: \"ab\" }, Name { id: 2, text: \"c\" }], [0])[0] == 1
+}
+";
+
+    /// A loop carries a record with two arrays, also across a call.
+    const STATE: &str = "
+struct State { a: Array[Int], b: Array[Int], n: Int }
+fn write(s: State, i: Int) -> State {
+    let mut b = s.b
+    b[i % 2] = s.n
+    State { a: s.a, b: b, n: s.n + 1 }
+}
+fn turn(s: State, i: Int) -> State {
+    if i == 0 { return s }
+    let t = turn(s, i - 1)
+    write(State { a: t.b, b: t.a, n: t.n }, i)
+}
+fn run(s: State, rounds: Int) -> State {
+    let mut t = s
+    for i in 0..<rounds {
+        let mut a = t.a
+        a[0] = i
+        t = State { a: a, b: t.b, n: t.n + a[1] }
+    }
+    t
+}
+fn keep(s: State) -> State { State { a: s.b, b: s.a, n: 0 } }
+fn main() {
+    let s = run(turn(State { a: [1, 2], b: [3, 4], n: 0 }, 9), 5)
+    assert keep(s).n + s.n > 0
+}
+";
+
     /// The join after the `if` compares a parameter with a length, as the
     /// header of a counted loop does.
     const ACYCLIC: &str = "
@@ -674,11 +729,37 @@ fn main() { assert turn(Pair { a: 1, b: 2 }, 3).a == 2 }
 
     #[test]
     fn a_row_with_a_reference_is_mixed() {
-        let r = report(MIXED);
-        let written = count(&r, "counted-loop", "renumber", "mixed-row-write");
+        let r = report(REPLACED);
+        let written = count(&r, "counted-loop", "relink", "mixed-row-write");
         assert_eq!(written, 1, "{r}");
-        let read = count(&r, "counted-loop", "total", "mixed-row-read");
+        let read = count(&r, "general-loop", "width", "mixed-row-read");
         assert_eq!(read, 1, "{r}");
+        // Scalars beside a reference are no reason (#1245).
+        let r = report(MIXED);
+        assert_eq!(r["passes"]["counted-loop"]["accepted"], 1, "{r}");
+        for f in ["renumber", "total"] {
+            for reason in ["mixed-row-write", "mixed-row-read"] {
+                assert_eq!(count(&r, "counted-loop", f, reason), 0, "{r}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_with_two_arrays_is_split() {
+        let r = report(STATE);
+        let accepted = |pass: &str, name: &str| {
+            let all = r["functions"].as_array().unwrap().iter();
+            let all = all.filter(|f| f["pass"] == pass && f["function"] == name);
+            all.map(|f| f["accepted"].as_u64().unwrap()).sum::<u64>()
+        };
+        assert!(accepted("states", "run") > 0, "{r}");
+        assert!(accepted("fields", "turn") > 0, "{r}");
+        for reason in ["multiple-owners", "nested-owner"] {
+            assert_eq!(count(&r, "fields", "turn", reason), 0, "{r}");
+        }
+        // One call builds one record either way.
+        assert_eq!(accepted("states", "keep"), 0, "{r}");
+        assert_eq!(count(&r, "states", "keep", "no-saving"), 1, "{r}");
     }
 
     #[test]

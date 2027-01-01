@@ -285,17 +285,82 @@ fn main() effects { Console } {
 }
 "#;
 
+/// Issue #1245: a loop carries five arrays and two scalars of a state across
+/// calls, writes scalars beside the arrays and strings of its rows, and shares
+/// the state, a row and an array now and then. Handlers read all of them, in
+/// the end because of an index out of bounds.
+const STATES: &str = r#"struct Row { xs: Array[Int], name: String, k: Int, x: F64 }
+struct State { a: Array[Int], b: Array[Int], c: Array[F64], rows: Array[Row], log: Array[String], n: Int, x: F64 }
+fn set(xs: Array[Int], i: Int, v: Int) -> Array[Int] {
+  let mut ys = xs
+  ys[i] = v
+  ys
+}
+fn step(s: State, i: Int) -> State {
+  let k = i % 4
+  let a = set(s.a, k, s.a[k] + i)
+  let b = set(s.b, k, a[(k + 1) % 4] - s.b[k] % 7)
+  let mut c = s.c
+  c[k] = c[k] * 0.5 + i.to_f64()
+  State { a: a, b: b, c: c, rows: s.rows, log: s.log, n: s.n + 1, x: s.x + c[k] }
+}
+fn age(rows: Array[Row], d: F64) -> Array[Row] {
+  let mut rs = rows
+  for i in 0..<rs.len() { rs[i] = Row { xs: rs[i].xs, name: rs[i].name, k: rs[i].k + 1, x: rs[i].x + d } }
+  for i in 0..<rs.len() {
+    if rs[i].k % 3 == 0 { rs[i] = Row { xs: rs[i].xs, name: rs[i].name, k: rs[i].k, x: -rs[i].x } }
+    else { rs[i] = Row { xs: rs[i].xs, name: rs[i].name, k: rs[i].k + 2, x: rs[i].x } }
+  }
+  rs
+}
+fn run(start: State, rounds: Int, last: Int) -> State effects { Console } {
+  let mut s = start
+  for i in 0..<rounds {
+    let before = s
+    defer { if i % 5 == 4 { println((before.b, before.rows[1], before.n)) } }
+    s = step(s, i)
+    s = State { a: s.a, b: s.b, c: s.c, rows: age(s.rows, 0.5), log: s.log, n: s.n, x: s.x }
+    if i % 4 == 1 { s = State { a: s.b, b: s.b, c: s.c, rows: s.rows, log: s.log.push("r" + i.to_string()), n: s.n, x: s.x } }
+    if i % 4 == 3 {
+      let mut rows = s.rows
+      rows[0] = rows[2]
+      rows[1] = Row { xs: s.a, name: rows[0].name + "!", k: i, x: 0.25 }
+      s = State { a: s.a, b: s.b, c: s.c, rows: rows, log: s.log, n: s.n, x: s.x }
+    }
+    if s.a[i % last] > 400 { return s }
+  }
+  s
+}
+fn main() effects { Console } {
+  let xs = [1, 2, 3, 4]
+  let mut rows: Array[Row] = []
+  for i in 0..<3 { rows = rows.push(Row { xs: [i, i], name: "row" + i.to_string(), k: i, x: 0.0 }) }
+  let s = State { a: xs, b: xs, c: [0.0, 0.0, 0.0, 0.0], rows: rows, log: [], n: 0, x: 0.0 }
+  defer { println(s) }
+  println(run(s, 9, 4))
+  println(run(run(s, 30, 4), 12, 3))
+  println(xs)
+  println(run(s, 9, 7))
+}
+"#;
+
 fn aggregates(flags: &[&str]) {
-    let ast = shiki_syntax::parse(AGGREGATES).unwrap();
+    compare(AGGREGATES, "composite-calls", flags, true);
+}
+
+/// The object with every pass agrees with the evaluator, and with the object
+/// without `passes`, which allocates more unless `boxes` is off.
+fn compare(src: &str, passes: &str, flags: &[&str], boxes: bool) {
+    let ast = shiki_syntax::parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let mut expected = vec![];
     let error = checked.run(&mut expected).unwrap_err();
     let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
-    let sources = vec![("main.shiki", AGGREGATES); core.source_file_count];
+    let sources = vec![("main.shiki", src); core.source_file_count];
     let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
     let tmp = tempfile::tempdir().unwrap();
     let mut seen = vec![];
-    for (name, disable) in [("off", "composite-calls"), ("on", "")] {
+    for (name, disable) in [("off", passes), ("on", "")] {
         let dir = tmp.path().join(name);
         emit_without(&dir, &input, ("SHIKI_OPT_DISABLE", disable));
         let (status, stdout, stderr) = execute(&dir, flags);
@@ -305,7 +370,7 @@ fn aggregates(flags: &[&str]) {
         assert!(!stderr.contains("runtime error"), "{stderr}");
         seen.push(balanced(&stderr));
     }
-    assert!(seen[1] < seen[0], "{seen:?}");
+    assert!(!boxes || seen[1] < seen[0], "{seen:?}");
 }
 
 #[test]
@@ -321,6 +386,24 @@ fn split_aggregates_agree_under_sanitizers() {
         "-fsanitize=address,undefined",
         "-fno-sanitize-recover=undefined",
     ]);
+}
+
+#[test]
+fn split_states_agree_in_objects() {
+    compare(STATES, "rc-elision,composite-calls", &["-O2"], true);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn split_states_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    for passes in ["rc-elision,composite-calls", "reuse", "dce,inline"] {
+        compare(STATES, passes, &flags, false);
+    }
 }
 
 fn agree(flags: &[&str]) {

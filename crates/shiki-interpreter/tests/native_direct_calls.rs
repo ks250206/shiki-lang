@@ -18,6 +18,8 @@ use shiki_syntax::{Diagnostic, parse};
 
 #[path = "native_cases/aggregates.rs"]
 mod aggregates;
+#[path = "native_cases/states.rs"]
+mod states;
 
 struct Run {
     output: String,

@@ -92,10 +92,11 @@ impl Pass {
         })
     }
 
-    pub(super) fn owner_lane(self) -> Option<usize> {
+    /// The lanes with a reference.
+    pub(super) fn owner_lanes(self) -> Vec<usize> {
         match self {
-            Self::Fields(shape) => shape.owner_lane(),
-            _ => self.owner().then_some(0),
+            Self::Fields(shape) => shape.owner_lanes().collect(),
+            _ => self.owner().then_some(0).into_iter().collect(),
         }
     }
     /// Whether the original plan has an ownership action for this operand.
@@ -523,6 +524,8 @@ pub(in crate::native_codegen) fn direct_calls(
     // that fit the registers, then its callees do, and only then it gets a
     // frame: that would exclude its callers as well.
     let (mut narrow, mut callees) = (BTreeSet::new(), BTreeSet::new());
+    let indirect = LazyCell::new(|| indirect(funcs.iter().flat_map(|f| &f.blocks)));
+    let mut single = BTreeMap::new();
     loop {
         // Only the last round splits fields, and it can skip `fields::select`.
         // What an earlier round left in a box stays there.
@@ -571,7 +574,17 @@ pub(in crate::native_codegen) fn direct_calls(
                 && out[id].is_ok()
                 && let Ok(call) = &selected[id]
                 && let Some(layout) = &call.heap
-                && !layout.fits_stack(f, &plans[id], &call.params, &selected)
+                && !layout.fits_stack(f, &plans[id], &call.params, &selected, heap::BUDGET)
+                && !(*single
+                    .entry(id)
+                    .or_insert_with(|| !recurs(funcs, &indirect, id))
+                    && layout.fits_stack(
+                        f,
+                        &plans[id],
+                        &call.params,
+                        &selected,
+                        heap::SINGLE_BUDGET,
+                    ))
             {
                 changed = true;
                 if narrow.insert(id) {
@@ -817,7 +830,8 @@ impl<M: Module> Slots<'_, '_, M> {
         for ((&v, &pass), &pin) in args.iter().zip(&call.params).zip(&call.borrowed) {
             if pass.owner() || pass == Pass::Presence {
                 let moved = actions.next() == Some(&Action::Move(v));
-                let Some(owner) = pass.owner_lane() else {
+                let owners = pass.owner_lanes();
+                if owners.is_empty() {
                     // Scalar fields and Presence need no RC. A box at the caller
                     // still owns its reference until the call has completed.
                     if moved && !self.fields.contains_key(&v) {
@@ -825,7 +839,7 @@ impl<M: Module> Slots<'_, '_, M> {
                     }
                     at += pass.lanes().count();
                     continue;
-                };
+                }
                 if pin {
                     if moved {
                         deferred.push(v);
@@ -838,12 +852,16 @@ impl<M: Module> Slots<'_, '_, M> {
                 {
                     // A sibling argument still borrows the caller's reference.
                     // The callee can consume this copy before its final read.
-                    self.retain_owner(argv[at + owner]);
+                    for owner in owners {
+                        self.retain_owner(argv[at + owner]);
+                    }
                     deferred.push(v);
                 } else if moved {
                     self.forget(v);
                 } else if !self.literals.contains(&v) {
-                    self.retain_owner(argv[at + owner]);
+                    for owner in owners {
+                        self.retain_owner(argv[at + owner]);
+                    }
                 }
             }
             at += pass.lanes().count();
@@ -1131,7 +1149,7 @@ fn main() effects { Console } {
                 mixed.result.lanes().collect::<Vec<_>>(),
                 [I64, F64, I64, I64, I64, I64, I64]
             );
-            assert_eq!(mixed.result.owner_lane(), Some(4));
+            assert_eq!(mixed.result.owner_lanes(), [4]);
             assert!(!mixed.registers);
             assert!(matches!(get("escapes").result, Pass::Boxed(_)));
 
@@ -1148,7 +1166,7 @@ fn main() effects { Console } {
     }
 
     #[test]
-    fn field_selection_passes_live_words_and_stops_at_shared_owners() {
+    fn field_selection_passes_live_words_and_every_owner() {
         let p = core(
             r#"
 struct V { x: F64, y: F64, z: F64 }
@@ -1172,7 +1190,12 @@ fn main() effects { Console } {
                     assert_eq!(call.lanes().collect::<Vec<_>>(), [F64; 3]);
                     assert!(call.params.iter().all(|p| matches!(p, Pass::Fields(_))));
                 }
-                "share" => assert!(matches!(call.unwrap().result, Pass::Boxed(_))),
+                // One array in two fields is one owner for each of them.
+                "share" => {
+                    let result = call.unwrap().result;
+                    assert!(matches!(result, Pass::Fields(_)));
+                    assert_eq!(result.owner_lanes(), [0, 3]);
+                }
                 _ => {}
             }
         }

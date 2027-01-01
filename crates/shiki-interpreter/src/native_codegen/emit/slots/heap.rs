@@ -208,7 +208,7 @@ pub(super) fn convention(
     // final word once the others are known to be few.
     let boxed = f.blocks[0].params.iter().zip(&params);
     if boxed
-        .filter(|(d, _)| !fields::Fields::of(p, &d.ty, false).is_ok_and(|s| s.scalar()))
+        .filter(|(d, _)| !fields::Fields::of(p, &d.ty).is_ok_and(|s| s.scalar()))
         .map(|(_, pass)| pass.lanes().count())
         .sum::<usize>()
         > MAX_ARGUMENT_WORDS
@@ -257,7 +257,10 @@ pub(super) struct Bundles {
 
 /// ADR 0425: 10,000 activations on an 8 MiB native stack. Reserve 320 B for
 /// saves, alignment, helper temporaries and outgoing arguments.
-const BUDGET: usize = 768;
+pub(super) const BUDGET: usize = 768;
+/// The same for a function of which only one activation exists at a time. Its
+/// frame does not multiply with the depth of a recursion (#1245).
+pub(super) const SINGLE_BUDGET: usize = 2048;
 const OVERHEAD: usize = 320;
 
 /// The native stack that one activation of a framed function may need. Its
@@ -348,7 +351,7 @@ impl Layout {
             }
         }
         self.scratch <= MAX_OPERANDS + 1
-            && (!self.needs_fields || matches!(result,Pass::Fields(s) if s.owner.is_some()))
+            && (!self.needs_fields || matches!(result,Pass::Fields(s) if !s.scalar()))
             && plan.blocks.iter().all(|b| {
                 b.exits
                     .iter()
@@ -376,6 +379,7 @@ impl Layout {
         plan: &abi::Frame,
         params: &[Pass],
         calls: &[Result<DirectCall, Exclusion>],
+        budget: usize,
     ) -> bool {
         let mut area = 0;
         let mut outgoing = 0;
@@ -412,7 +416,7 @@ impl Layout {
                     .map_or(MAX_ARGUMENT_WORDS + 1, |p| p.lanes().count())
             })
         };
-        if fixed + 8 * self.values.keys().map(width).sum::<usize>() <= BUDGET {
+        if fixed + 8 * self.values.keys().map(width).sum::<usize>() <= budget {
             return true;
         }
         let split = self.values.values().any(|p| matches!(p, Pass::Fields(_)));
@@ -423,21 +427,22 @@ impl Layout {
                 .flat_map(|id| live_in[id.0].iter().copied())
                 .collect();
             live.extend(ir::seq::exit_uses(&block.terminator.as_ref().unwrap().kind));
-            // Cleanup reads only the owner, not the pointer, length or
-            // scalar siblings of a dead bundle. Reserve that word even on
+            // Cleanup reads only the owners, not the pointer, length or
+            // scalar siblings of a dead bundle. Reserve those words even on
             // failure. Charge the remaining lanes for their SSA lifetimes.
+            let owned = |v: &ValueId| self.values.get(v).map_or(0, |p| p.owner_lanes().len());
             let owners: BTreeSet<_> = bp
                 .inputs
                 .iter()
                 .copied()
                 .chain(bp.steps.iter().map(|s| s.result))
-                .filter(|v| self.values.get(v).is_some_and(|p| p.owner_lane().is_some()))
+                .filter(|v| owned(v) > 0)
                 .collect();
             let reserved = |v: &ValueId| {
                 if !owners.contains(v) {
                     0
                 } else if split {
-                    1
+                    owned(v)
                 } else {
                     width(v)
                 }
@@ -446,7 +451,7 @@ impl Layout {
             let mut bytes = fixed
                 + 8 * (owners.iter().map(reserved).sum::<usize>()
                     + live.iter().map(extra).sum::<usize>());
-            if bytes > BUDGET {
+            if bytes > budget {
                 return false;
             }
             for inst in block.instructions.iter().rev() {
@@ -461,7 +466,7 @@ impl Layout {
                 if live.remove(&d) {
                     bytes -= size;
                 }
-                if bytes + size > BUDGET {
+                if bytes + size > budget {
                     return false;
                 }
                 bytes -= 8 * reserved(&d);
@@ -495,11 +500,13 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn forget(&mut self, id: ValueId) {
         let zero = self.body.b.ins().iconst(I64, 0);
         if let Some(h) = &self.heap {
-            if !h.pins.contains(&id)
-                && let Some(var) = self.owner_var(id)
-            {
-                self.body.b.def_var(var, zero);
+            if !h.pins.contains(&id) {
+                for var in self.owner_vars(id) {
+                    self.body.b.def_var(var, zero);
+                }
             }
+        } else if let Some((shape, _)) = self.fields.get(&id) {
+            self.forget_fields(id, 0..shape.len());
         } else {
             let at = self.address(id);
             self.body
@@ -508,23 +515,26 @@ impl<M: Module> Slots<'_, '_, M> {
                 .store(MemFlagsData::new(), zero, at, OWNER);
         }
     }
-    fn owner_var(&self, id: ValueId) -> Option<Variable> {
+    fn owner_vars(&self, id: ValueId) -> Vec<Variable> {
         if let Some((shape, vars)) = self.fields.get(&id) {
-            return vars.get(usize::from(shape.owner?)).copied();
+            return shape.owners().map(|k| vars[k]).collect();
         }
-        self.heap.as_ref()?.vars.get(&id)?.1.first().copied()
+        let bundle = self.heap.as_ref().and_then(|h| h.vars.get(&id));
+        bundle.into_iter().map(|(_, vars)| vars[0]).collect()
     }
     pub(super) fn drop_owner(&mut self, id: ValueId) {
         let h = self.heap.as_ref().unwrap();
         if h.pins.contains(&id) || self.literals.contains(&id) {
             return;
         }
-        let Some(var) = self.owner_var(id) else {
-            return;
-        };
-        let owner = self.body.b.use_var(var);
-        self.body.helper("shiki_rt_release", &[self.counts, owner]);
-        self.forget(id);
+        let vars = self.owner_vars(id);
+        for &var in &vars {
+            let owner = self.body.b.use_var(var);
+            self.body.helper("shiki_rt_release", &[self.counts, owner]);
+        }
+        if !vars.is_empty() {
+            self.forget(id);
+        }
     }
     /// Only after a successful read, with the child already retained or
     /// copied. The ownership plan includes unwind inputs in last-use
@@ -984,12 +994,10 @@ impl<M: Module> Slots<'_, '_, M> {
                     self.lanes(src, pass)
                 }
             };
-            if let Some(owner) = pass.owner_lane()
-                && retain
-                && !literal
-                && !self.heap.as_ref().unwrap().pins.contains(&d.id)
-            {
-                self.retain_owner(values[owner]);
+            if retain && !literal && !self.heap.as_ref().unwrap().pins.contains(&d.id) {
+                for owner in pass.owner_lanes() {
+                    self.retain_owner(values[owner]);
+                }
             }
             copies.push((d.id, pass, values));
         }

@@ -1014,11 +1014,12 @@ impl<M: Module> Slots<'_, '_, M> {
     ) -> BTreeMap<ValueId, Vec<(Variable, Type)>> {
         let b = &mut self.body.b;
         let mut fields = |row: &version::Row| {
-            let kinds = row.kinds[..row.count].iter();
+            let kinds = row.kinds[..row.count].iter().enumerate();
             kinds
-                .map(|kind| {
-                    let ty = if matches!(kind, 79 | 122) { F64 } else { I64 };
-                    (b.declare_var(ty), ty)
+                .map(|(k, kind)| match kind {
+                    _ if row.owns(k) => (b.declare_var(I64), project::IN_ROW),
+                    79 | 122 => (b.declare_var(F64), F64),
+                    _ => (b.declare_var(I64), I64),
                 })
                 .collect()
         };
@@ -1071,7 +1072,18 @@ impl<M: Module> Slots<'_, '_, M> {
         let owned = b.ins().icmp_imm_s(IntCC::Equal, borrowed, 0);
         let base = b.ins().load(I64, flags, owner, FIELDS);
         let full = b.ins().icmp(IntCC::Equal, data, base);
-        let strong = if let Some(flag) = self.body.rt.worker_flag {
+        let strong = self.strong(owner);
+        let b = &mut self.body.b;
+        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
+        let ok = b.ins().band(owned, full);
+        b.ins().band(ok, unique)
+    }
+
+    /// The reference count of an owner.
+    pub(super) fn strong(&mut self, owner: Value) -> Value {
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::trusted();
+        if let Some(flag) = self.body.rt.worker_flag {
             // The workers of memory.c: not zero while another thread may use
             // the owner. No import at all for programs without workers (#767).
             let global = self.body.m.declare_data_in_func(flag, b.func);
@@ -1092,10 +1104,7 @@ impl<M: Module> Slots<'_, '_, M> {
             count
         } else {
             b.ins().load(I64, flags, owner, 0)
-        };
-        let unique = b.ins().icmp_imm_s(IntCC::Equal, strong, 1);
-        let ok = b.ins().band(owned, full);
-        b.ins().band(ok, unique)
+        }
     }
 
     /// Write an element of a buffer that the guards of this copy found to be

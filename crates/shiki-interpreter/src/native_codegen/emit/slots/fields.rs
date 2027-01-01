@@ -10,16 +10,24 @@ pub(super) const REGISTER_WORDS: usize = 8;
 /// the registers use the shared area, arguments the outgoing stack area.
 pub(super) const MAX_WORDS: usize = 32;
 
+/// The deepest record inside a record. Also bounds a type that holds itself.
+const MAX_DEPTH: usize = 8;
+
 /// Each field occupies a contiguous range, in declaration order. A view
-/// contributes its owner, data pointer and length. Restrict this to a single
-/// view so the original ownership plan (one reference per record) still
-/// applies, including to Slot callers that unwind through the runtime.
+/// contributes its owner, data pointer and length.
+///
+/// The ownership plan counts one reference per record. Here it stands for one
+/// reference to every owner inside (#1245): to retain the record retains each
+/// of them, and to move or to release it does the same with all of them. A
+/// *take* moves just the owners of its field, and leaves zeros for the release
+/// of the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::native_codegen) struct Fields {
     ends: [u8; MAX_WORDS],
     floats: u32,
     nested: bool,
-    pub(super) owner: Option<u8>,
+    /// The words with the owner of a view.
+    owners: u32,
     words: u8,
     /// The words which cross a call. All of them, except in a parameter of
     /// which the callee never reads some fields ([`project`]).
@@ -27,7 +35,13 @@ pub(in crate::native_codegen) struct Fields {
 }
 
 impl Fields {
-    pub(super) fn of(p: &Program<Function>, ty: &IrTy, nested: bool) -> Result<Self, Reason> {
+    pub(super) fn of(p: &Program<Function>, ty: &IrTy) -> Result<Self, Reason> {
+        Self::at(p, ty, 0)
+    }
+    fn at(p: &Program<Function>, ty: &IrTy, depth: usize) -> Result<Self, Reason> {
+        if depth > MAX_DEPTH {
+            return Err("nesting-depth");
+        }
         let IrTy::Adt(id, args) = ty else {
             return Err("not-a-record");
         };
@@ -48,7 +62,7 @@ impl Fields {
             ends: [0; MAX_WORDS],
             floats: 0,
             nested: false,
-            owner: None,
+            owners: 0,
             words: 0,
             live: 0,
         };
@@ -63,22 +77,17 @@ impl Fields {
                     shape.floats |= 1 << shape.words;
                     1
                 }
-                IrTy::Array(_) | IrTy::String | IrTy::Octets
-                    if !nested && shape.owner.is_none() =>
-                {
-                    shape.owner = Some(shape.words);
+                IrTy::Array(_) | IrTy::String | IrTy::Octets => {
+                    shape.owners |= 1 << shape.words;
                     3
                 }
                 ty @ IrTy::Adt(..) => {
-                    let child = Self::of(p, &ty, true)?;
+                    let child = Self::at(p, &ty, depth + 1)?;
                     shape.nested = true;
                     shape.floats |= child.floats << shape.words;
+                    shape.owners |= child.owners << shape.words;
                     child.words
                 }
-                IrTy::Array(_) | IrTy::String | IrTy::Octets if !nested => {
-                    return Err("multiple-owners");
-                }
-                IrTy::Array(_) | IrTy::String | IrTy::Octets => return Err("nested-owner"),
                 _ => return Err("field-type"),
             };
             shape.words += width;
@@ -92,12 +101,12 @@ impl Fields {
     }
 
     pub(super) fn flat(self) -> bool {
-        self.owner.is_none() && !self.nested
+        self.scalar() && !self.nested
     }
 
     /// A record of scalars only, possibly of such records.
     pub(super) fn scalar(self) -> bool {
-        self.owner.is_none()
+        self.owners == 0
     }
 
     pub(super) fn len(self) -> usize {
@@ -107,10 +116,14 @@ impl Fields {
     pub(super) fn live(self) -> impl Iterator<Item = usize> {
         (0..self.len()).filter(move |i| self.live & (1 << i) != 0)
     }
-    /// The position of the owner among the words which cross a call.
-    pub(super) fn owner_lane(self) -> Option<usize> {
-        let owner = self.owner?;
-        Some((self.live & ((1 << owner) - 1)).count_ones() as usize)
+    /// The words with an owner, in order.
+    pub(super) fn owners(self) -> impl Iterator<Item = usize> {
+        (0..self.len()).filter(move |i| self.owners & (1 << i) != 0)
+    }
+    /// The positions of the owners among the words which cross a call.
+    pub(super) fn owner_lanes(self) -> impl Iterator<Item = usize> {
+        self.owners()
+            .map(move |i| (self.live & ((1 << i) - 1)).count_ones() as usize)
     }
     pub(super) fn lane(self, i: usize) -> Type {
         if self.floats & (1 << i) != 0 {
@@ -123,6 +136,22 @@ impl Fields {
         let end = *self.ends.get(field)?;
         let start = field.checked_sub(1).map_or(0, |i| self.ends[i]);
         (end > start).then_some(usize::from(start)..usize::from(end))
+    }
+}
+
+impl Fields {
+    /// Fields that hold no record, over all levels. A view is one of them.
+    pub(super) fn leaves(self) -> usize {
+        self.leaf(self.len())
+    }
+    /// The leaves of a field.
+    pub(super) fn leaf_range(self, field: usize) -> Option<std::ops::Range<usize>> {
+        let range = self.range(field)?;
+        Some(self.leaf(range.start)..self.leaf(range.end))
+    }
+    /// How many leaves start in front of a word at which one does.
+    fn leaf(self, word: usize) -> usize {
+        word - 2 * self.owners().filter(|&k| k < word).count()
     }
 }
 
@@ -198,7 +227,7 @@ pub(super) fn select(
         for (bi, b) in f.blocks.iter().enumerate() {
             let mut candidate = |id, ty: &IrTy| {
                 if plan.values.get(&id) == Some(&Repr::BoxedAdt) {
-                    match Fields::of(p, ty, false) {
+                    match Fields::of(p, ty) {
                         // Its function has no stack for a wide record.
                         Ok(shape) if narrow(n) && shape.len() > REGISTER_WORDS => {
                             if report {
@@ -288,7 +317,7 @@ pub(super) fn select(
                 if graph
                     .shapes
                     .get(&(n, token.slot))
-                    .is_some_and(|s| s.owner.is_some())
+                    .is_some_and(|s| !s.scalar())
                 {
                     graph.reject.push(((n, token.slot), "reuse-token"));
                 }
@@ -543,8 +572,8 @@ fn project(p: &Program<Function>, selected: &[Shapes]) -> BTreeMap<Node, u32> {
     // A borrowed or moved reference crosses the call even if nobody reads it.
     for (n, shapes) in selected.iter().enumerate() {
         for (&v, shape) in shapes {
-            if let Some(owner) = shape.owner {
-                *live.entry((n, v)).or_default() |= 1 << owner;
+            if shape.owners != 0 {
+                *live.entry((n, v)).or_default() |= shape.owners;
             }
         }
     }
@@ -624,21 +653,54 @@ impl<M: Module> Slots<'_, '_, M> {
                 self.body.b.def_var(v, x);
             }
         }
-        // Keep the reference in the original Slot for the runtime's ordinary
-        // edge, exception and frame cleanup. No helper observes a virtual box.
-        if self.heap.is_none()
-            && let Some(k) = shape.owner
+        // Keep the references in the original Slot and its extra ones for the
+        // runtime's ordinary edge, exception and frame cleanup. No helper
+        // observes a virtual box. Its parent owns what a loan shows.
+        if self.heap.is_none() && !self.loans.contains(&id) {
+            for (n, k) in shape.owners().enumerate() {
+                let at = self.owner_slot(id, n);
+                let b = &mut self.body.b;
+                let zero = b.ins().iconst(I64, 0);
+                let flags = MemFlagsData::new();
+                b.ins().store(flags, zero, at, scalar::KIND);
+                b.ins().store(flags, lanes[k], at, scalar::OWNER);
+            }
+        }
+    }
+
+    /// The Slot in a frame that keeps the owner `n` of a virtual record.
+    fn owner_slot(&mut self, id: ValueId, n: usize) -> Value {
+        if n == 0 {
+            return self.address(id);
+        }
+        let slot = i64::from(self.map.extra(id, n).0);
+        let b = &mut self.body.b;
+        b.ins().iadd_imm_s(
+            self.frame,
+            i64::from(shiki_rt::layout::SLOTS) + i64::from(shiki_rt::layout::STRIDE) * slot,
+        )
+    }
+
+    /// The owners in `words` of a virtual record now belong to somebody else.
+    pub(super) fn forget_fields(&mut self, id: ValueId, words: std::ops::Range<usize>) {
+        let shape = self.fields[&id].0;
+        if self.heap.as_ref().is_some_and(|h| h.pins.contains(&id)) {
+            return;
+        }
+        let zero = self.body.b.ins().iconst(I64, 0);
+        for (n, k) in shape
+            .owners()
+            .enumerate()
+            .filter(|(_, k)| words.contains(k))
         {
-            let at = self.address(id);
-            let zero = self.body.b.ins().iconst(I64, 0);
-            let b = &mut self.body.b;
-            b.ins().store(MemFlagsData::new(), zero, at, scalar::KIND);
-            b.ins().store(
-                MemFlagsData::new(),
-                lanes[usize::from(k)],
-                at,
-                scalar::OWNER,
-            );
+            if self.heap.is_some() {
+                let var = self.fields[&id].1[k];
+                self.body.b.def_var(var, zero);
+            } else {
+                let at = self.owner_slot(id, n);
+                let b = &mut self.body.b;
+                b.ins().store(MemFlagsData::new(), zero, at, scalar::OWNER);
+            }
         }
     }
 
@@ -664,23 +726,41 @@ impl<M: Module> Slots<'_, '_, M> {
                 }
                 // Physical order can differ from source evaluation order.
                 let mut lanes = vec![self.body.b.ins().iconst(I64, 0); shape.len()];
+                // One value can fill several fields, each with a reference.
+                let mut owned = BTreeMap::<ValueId, usize>::new();
                 for &(k, v) in fields {
                     let range = shape
                         .range(k.0)
                         .ok_or_else(|| reject(d.span, "record lane"))?;
                     if let Some(&(child, _)) = self.fields.get(&v) {
                         lanes[range].copy_from_slice(&self.field_lanes(v, child));
-                    } else if shape.owner.map(usize::from) == Some(range.start) {
-                        // All views share the owner, pointer and length layout.
-                        let view = self.bundle(v, Pass::View(4));
-                        if step.args.contains(&Action::Move(v)) && !self.loans.contains(&v) {
-                            self.forget(v);
-                        } else {
-                            self.retain_owner(view[0]);
+                        if child.scalar() {
+                            continue;
                         }
-                        lanes[range].copy_from_slice(&view);
+                    } else if shape.owners().any(|k| k == range.start) {
+                        // All views share the owner, pointer and length layout.
+                        lanes[range].copy_from_slice(&self.bundle(v, Pass::View(4)));
                     } else {
                         lanes[range.start] = self.read(v);
+                        continue;
+                    }
+                    *owned.entry(v).or_default() += 1;
+                }
+                for &(k, v) in fields {
+                    let Some(rest) = owned.get_mut(&v) else {
+                        continue;
+                    };
+                    *rest -= 1;
+                    if *rest == 0
+                        && step.args.contains(&Action::Move(v))
+                        && !self.loans.contains(&v)
+                    {
+                        self.forget(v);
+                        continue;
+                    }
+                    let range = shape.range(k.0).unwrap();
+                    for k in shape.owners().filter(|k| range.contains(k)) {
+                        self.retain_owner(lanes[k]);
                     }
                 }
                 self.bind_fields(d.id, shape, &lanes);
@@ -694,9 +774,18 @@ impl<M: Module> Slots<'_, '_, M> {
                     .ok_or_else(|| reject(d.span, "projection lane"))?;
                 let lanes = self.field_lanes(*v, shape);
                 let values = &lanes[range.clone()];
+                if !self.loans.contains(&d.id) {
+                    if step.take && !self.loans.contains(v) {
+                        self.forget_fields(*v, range.clone());
+                    } else {
+                        for k in shape.owners().filter(|k| range.contains(k)) {
+                            self.retain_owner(lanes[k]);
+                        }
+                    }
+                }
                 if let Some(&(child, _)) = self.fields.get(&d.id) {
                     self.bind_fields(d.id, child, values);
-                } else if shape.owner.map(usize::from) == Some(range.start) {
+                } else if shape.owners().any(|k| k == range.start) {
                     let repr = if matches!(d.ty, IrTy::Array(_)) {
                         Repr::Array
                     } else {
@@ -704,13 +793,6 @@ impl<M: Module> Slots<'_, '_, M> {
                     };
                     let pass =
                         heap::pass(p, &d.ty, repr).ok_or_else(|| reject(d.span, "view field"))?;
-                    if !self.loans.contains(&d.id) {
-                        if step.take && !self.loans.contains(v) {
-                            self.forget(*v);
-                        } else {
-                            self.retain_owner(values[0]);
-                        }
-                    }
                     if self.heap.is_some() {
                         self.bind(d.id, pass, values);
                     } else {
@@ -723,7 +805,7 @@ impl<M: Module> Slots<'_, '_, M> {
                 } else {
                     self.define(d.id, values[0]);
                 }
-                if self.heap.is_none() && step.last_projection && shape.owner.is_some() {
+                if self.heap.is_none() && step.last_projection && !shape.scalar() {
                     self.transfer(&[], &[], 0, &[*v], &[], &[])?;
                 }
             }

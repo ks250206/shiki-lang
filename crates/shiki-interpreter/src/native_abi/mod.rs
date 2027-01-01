@@ -705,6 +705,11 @@ pub const SYMBOLS: &[Symbol] = &[
         result: None,
     },
     Symbol {
+        name: "shiki_rt_detach",
+        args: &[Ptr, Ptr, U32],
+        result: None,
+    },
+    Symbol {
         name: "shiki_rt_text_eq",
         args: &[Ptr, Ptr],
         result: Some(Scalar::I64),

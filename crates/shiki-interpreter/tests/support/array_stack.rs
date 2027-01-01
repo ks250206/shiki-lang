@@ -145,9 +145,10 @@ fn consuming_pops_and_pushes_only_touch_the_buffer() {
         let [fused, generic] = stacks(&main);
         let (f, g) = (&fused.counts, &generic.counts);
         let what = format!("{name}: {f:?}\n{g:?}");
-        // Appending a row with owners retains its two children for the
-        // buffer and then drops the temporary record. No pop retains.
-        let appended = if name == "named" { 2 * n } else { 0 };
+        // Appending a row with owners retains a child for the buffer and then
+        // drops the temporary record. No pop retains, and the last field that
+        // is read moves out of a dead row (#1245).
+        let appended = if name == "named" { n } else { 0 };
         assert_eq!(f.retain_count, appended, "{what}");
         assert!(f.alloc_count <= n * allocs + 16, "{what}");
         assert!(f.opcode_count <= n * operations + 100, "{what}");

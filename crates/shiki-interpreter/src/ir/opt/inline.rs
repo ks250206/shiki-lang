@@ -936,13 +936,13 @@ pub(super) fn cyclic_blocks(f: &Function) -> Vec<bool> {
 }
 
 /// The number of loops around each block, see `nesting`.
-fn loop_depths(f: &Function) -> Vec<usize> {
+pub(super) fn loop_depths(f: &Function) -> Vec<usize> {
     nesting(successors(f), bounds::predecessors(f))
 }
 
 /// Intervals of a preorder over the dominator tree, so that each query takes
 /// constant time.
-struct Dominance {
+pub(super) struct Dominance {
     /// The reachable nodes, every dominator before the nodes below it.
     order: Vec<usize>,
     /// The first and last position in `order` of the subtree of each node.
@@ -950,7 +950,7 @@ struct Dominance {
 }
 
 impl Dominance {
-    fn new(edges: &[Vec<usize>]) -> Self {
+    pub(super) fn new(edges: &[Vec<usize>]) -> Self {
         let up = crate::ir::verify::dominators_of(edges);
         let mut below = vec![Vec::new(); up.len()];
         let mut work = Vec::new();
@@ -978,7 +978,7 @@ impl Dominance {
         Self { order, spans }
     }
 
-    fn dominates(&self, above: usize, node: usize) -> bool {
+    pub(super) fn dominates(&self, above: usize, node: usize) -> bool {
         matches!(
             (self.spans[above], self.spans[node]),
             (Some((first, last)), Some((at, _))) if (first..=last).contains(&at)
