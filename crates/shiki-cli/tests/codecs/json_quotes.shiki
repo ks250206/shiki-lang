@@ -1,0 +1,21 @@
+import std.serde
+
+struct Row { name: String, tags: Array[String], initial: Char, more: Map[String, String] }
+
+fn main() effects { Console } {
+  let mut texts = ["", "plain", "12345678", "123456789012345\"", "\"", "\\", "\n\r\t", "\u{0}\u{1}\u{8}\u{b}\u{c}\u{1f}", "\u{7f}\u{80}", "雪é𝄞", "1234567\u{1f}", "12345678\\"]
+  for n in [15, 16, 17, 24, 25, 63, 64, 65, 300] {
+    texts = texts.push("a".repeat(n)).push("a".repeat(n) + "\n").push("\"" + "é".repeat(n)).push("\\".repeat(n)).push("\u{2}".repeat(n))
+  }
+  for a in texts {
+    for b in [a, "x", "\"y\n"] {
+      let row = Row { name: a, tags: [a, b, a], initial: '"', more: Map.from([(a, b)]) }
+      let text = Json.encode(row).unwrap()
+      println(text)
+      println(Json.encode_declared(row))
+      let back: Result[Row, String] = Json.decode(text)
+      println(back.unwrap() == row)
+      println(serde.Value.Object([(a, serde.Value.Text(b))]).to_json())
+    }
+  }
+}

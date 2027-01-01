@@ -102,7 +102,7 @@ impl<M: Module> Slots<'_, '_, M> {
 
     /// The owner, data and length of an array which is not borrowed and has no
     /// other reference.
-    fn exclusive(&mut self, source: ValueId, fallback: Block) -> [Value; 3] {
+    pub(super) fn exclusive(&mut self, source: ValueId, fallback: Block) -> [Value; 3] {
         let owner = self.load(source, OWNER, I64);
         // An empty literal has no Header.
         self.require(owner, fallback);
@@ -118,7 +118,12 @@ impl<M: Module> Slots<'_, '_, M> {
     }
 
     /// Move the reference of `source` into `result`, with a new length.
-    fn resized(&mut self, source: ValueId, result: ValueId, [owner, data, len]: [Value; 3]) {
+    pub(super) fn resized(
+        &mut self,
+        source: ValueId,
+        result: ValueId,
+        [owner, data, len]: [Value; 3],
+    ) {
         self.forget(source);
         if let Some(heap) = &self.heap {
             let pass = heap.values[&result];

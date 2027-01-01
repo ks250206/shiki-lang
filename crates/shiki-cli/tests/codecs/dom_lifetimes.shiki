@@ -1,0 +1,51 @@
+import std.serde
+
+// Parts of a document outlive it, are edited, and go back into documents.
+fn pick(text: String) -> Option[serde.Value] { serde.parse_json(text).ok()?.get("keep") }
+
+fn grow(v: serde.Value, n: Int) -> serde.Value {
+  match v {
+    serde.Value.List(xs) => {
+      let mut xs = xs
+      for i in 0..<n { xs = xs.push(if i % 2 == 0 { serde.Value.Int(i) } else { serde.Value.Null }) }
+      if xs.len() > 0 { xs[0] = serde.Value.Text("first") }
+      serde.Value.List(xs)
+    },
+    serde.Value.Object(fields) => {
+      let mut fields = fields
+      for i in 0..<n { fields = fields.push(("n" + i.to_string(), serde.Value.List([serde.Value.Int(i)]))) }
+      serde.Value.Object(fields)
+    },
+    _ => v,
+  }
+}
+
+fn kind(v: serde.Value) -> String {
+  match v {
+    serde.Value.Null => "null",
+    serde.Value.Bool(b) => if b { "yes" } else { "no" },
+    serde.Value.Int(i) => (i + 1).to_string(),
+    serde.Value.Float(x) => (x * 2.0).to_string(),
+    serde.Value.Text(s) => s.to_upper(),
+    serde.Value.List(xs) => "[" + xs.iter().map(kind).collect().join(" ") + "]",
+    serde.Value.Object(fields) => fields.iter().map(fn(kv: (String, serde.Value)) { kv.0 + "=" + kind(kv.1) }).collect().join("&"),
+  }
+}
+
+fn main() effects { Console } {
+  let pad = "x".repeat(6000)
+  for body in ["null", "true", "-5", "2.5", "\"ab\\ncd\"", "\"short\"", "[]", "{}", "[1,[2,[3,null]],\"s\"]", "{\"a\":{\"b\":[false]},\"c\":\"d\"}"] {
+    let v = pick("{\"pad\":\"" + pad + "\",\"keep\":" + body + "}").unwrap()
+    let w = grow(v, 5)
+    println((kind(v), kind(w), v == w, v == serde.parse_json(body).unwrap(), v != serde.Value.Null))
+    println((v, w))
+    println(serde.parse_json(v.to_json()))
+  }
+  let whole = serde.parse_json("{\"b\":[1,2],\"a\":{\"z\":null}}").unwrap()
+  let same = serde.Value.Object([("b", serde.Value.List([serde.Value.Int(1), serde.Value.Int(2)])), ("a", serde.Value.Object([("z", serde.Value.Null)]))])
+  println((whole == same, same == whole, whole.to_json(), [whole, same].len()))
+  let mut seen: Map[String, serde.Value] = Map.new()
+  for i in 0..<20 { seen = seen.insert((i % 7).to_string(), serde.parse_json("[" + i.to_string() + "]").unwrap()) }
+  println(seen)
+  println(serde.parse_json("{\"keep\":[1,2,{\"a\":\"b\\u0041\"}],\"bad\":[1,2,\"" + pad + "\\x\"]}"))
+}

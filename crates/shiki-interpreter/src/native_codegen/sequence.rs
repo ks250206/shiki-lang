@@ -6,6 +6,7 @@ use ir::Program;
 use ir::core::Function;
 
 mod checked_array;
+mod formats;
 
 /// Only this kernel can select |direction| >= 3. Such heaps require the
 /// Native push, sink and sorted kernels: the portable bodies cannot see the
@@ -39,6 +40,9 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
         ("DISTINCT", 0x1129..=0x112b),
         ("HEAP", 0x112c..=0x1131),
         ("CHECKED_ARRAY", 0x1132..=0x1132),
+        ("JSON_DOM", 0x1133..=0x1133),
+        ("JSON_QUOTE", 0x1134..=0x1134),
+        ("REGEX_GROUPS", 0x1135..=0x1135),
     ] {
         if used.range(codes).next().is_none() {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
@@ -58,6 +62,9 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
     let s = &f.signature;
     if option_repr && s.item.name == "std.octets::checked_array" && checked_array::matches(p, f) {
         return Some(0x1132);
+    }
+    if option_repr && let Some(op) = formats::kernel(p, f) {
+        return Some(op);
     }
     if option_repr && let Some(op) = fft_kernel(p, f) {
         return Some(0x1100 + op);

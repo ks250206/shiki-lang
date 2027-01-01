@@ -2192,3 +2192,140 @@ fn main() effects { Console } {
     // Copying the growing prefix on every record would exceed 200 MiB.
     assert!(count("copy_bytes=") < 8 * 1024 * 1024, "{counts}");
 }
+
+/// The exit status, output and remaining diagnostics of a counted run, after
+/// a check that every reference and allocation was given back.
+fn balanced(exe: &Path, name: &str) -> Vec<u8> {
+    let out = success(
+        Command::new(exe)
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .env("ASAN_OPTIONS", "detect_leaks=1")
+            .output()
+            .unwrap(),
+    );
+    let counts = String::from_utf8(out.stderr).unwrap();
+    assert!(!counts.contains("Sanitizer"), "{name}: {counts}");
+    assert!(!counts.contains("runtime error"), "{name}: {counts}");
+    let count = |key: &str| -> usize {
+        counts
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in {counts}"))
+            .parse()
+            .unwrap()
+    };
+    let alloc = count("alloc_count=");
+    assert_eq!(alloc, count("free_count="), "{name}");
+    assert_eq!(
+        alloc + count("retain_count="),
+        count("release_count="),
+        "{name}"
+    );
+    out.stdout
+}
+
+/// Build `name` with ASan and UBSan, or return None if this host has neither.
+#[cfg(target_os = "linux")]
+fn sanitized(dir: &Path, stage: Option<&Path>, name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let flags = "-fsanitize=address,undefined -fno-sanitize-recover=undefined";
+    let cc = dir.join(format!("{name}-san.cc"));
+    fs::write(&cc, format!("#!/bin/sh\nexec cc {flags} \"$@\"\n")).unwrap();
+    fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+    let probe = dir.join(format!("{name}-san.c"));
+    fs::write(&probe, "int main(void) { return 0; }\n").unwrap();
+    let exe = dir.join(format!("{name}-san.exe"));
+    let run = |cmd: &mut Command| cmd.output().is_ok_and(|o| o.status.success());
+    if !run(Command::new(&cc).arg(&probe).arg("-o").arg(&exe)) || !run(&mut Command::new(&exe)) {
+        return None;
+    }
+    let mut cmd = Command::new(RUST);
+    cmd.current_dir(dir)
+        .env_remove("SHIKI_FRONTEND")
+        .env_remove("SHIKI_STAGE2_BIN")
+        .env("SHIKI_CACHE_DIR", dir.join("cache"))
+        .env("SHIKI_NATIVE_INSTRUMENT", "1")
+        .env("CC", &cc)
+        .args(["build", &format!("{name}.shiki")])
+        .args(["--target=native", "--pipeline=core", "-o"])
+        .arg(&exe);
+    if let Some(stage) = stage {
+        cmd.env("SHIKI_STAGE2_BIN", stage);
+    }
+    success(cmd.output().unwrap());
+    Some(exe)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sanitized(_: &Path, _: Option<&Path>, _: &str) -> Option<PathBuf> {
+    None
+}
+
+/// #1256. The kernels of sequence.c accept what the facades accept, build the
+/// same values, and leave every diagnostic to the portable bodies.
+#[test]
+fn format_kernels_match_the_interpreter_and_balance_references() {
+    if !has_providers_archive() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = resolve_stage2(dir);
+    // TSan needs providers and a std with instrumentation (-Zbuild-std): it
+    // cannot see the locks of the ordinary archives around `format_tasks`.
+    let cases = [
+        ("dom_parity", include_str!("codecs/dom_parity.shiki")),
+        ("dom_lifetimes", include_str!("codecs/dom_lifetimes.shiki")),
+        ("json_quotes", include_str!("codecs/json_quotes.shiki")),
+        ("regex_groups", include_str!("codecs/regex_groups.shiki")),
+        ("format_tasks", include_str!("codecs/format_tasks.shiki")),
+    ];
+    std::thread::scope(|scope| {
+        for (name, source) in cases {
+            let stage = stage.as_deref();
+            scope.spawn(move || {
+                let exe = verify_source_parity(dir, stage, name, source);
+                let expected = balanced(&exe, name);
+                if let Some(exe) = sanitized(dir, stage, name) {
+                    assert!(balanced(&exe, name) == expected, "{name}");
+                }
+            });
+        }
+    });
+}
+
+/// A document that parses takes two blocks per container, one per tuple, scalar
+/// and short string, and does not run the loops of the portable parser.
+#[test]
+fn json_documents_need_no_frames_or_temporary_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = resolve_stage2(dir);
+    let exe = verify_source_parity(
+        dir,
+        stage.as_deref(),
+        "dom_work",
+        r#"
+import std.serde
+fn main() effects { Console } {
+  let row = "{\"id\": 12, \"name\": \"plain text\", \"ok\": [true, null, 2.5]}"
+  let text = "[" + (row + ",").repeat(999) + row + "]"
+  println(serde.parse_json(text).unwrap().as_array().unwrap().len())
+}
+"#,
+    );
+    let out = Command::new(exe)
+        .env("SHIKI_NATIVE_COUNTS", "full")
+        .output()
+        .unwrap();
+    let counts = String::from_utf8(success(out).stderr).unwrap();
+    let count = |key: &str| -> usize {
+        let value = counts.split_whitespace().find_map(|s| s.strip_prefix(key));
+        value.unwrap().parse().unwrap()
+    };
+    // Per row: an object and a list (4), three tuples, four scalars and four
+    // strings. The repeated source text costs one operation per row.
+    assert!(count("alloc_count=") < 15 * 1000 + 64, "{counts}");
+    assert!(count("frame_count=") < 64, "{counts}");
+    assert!(count("opcode_count=") < 1000 + 64, "{counts}");
+}

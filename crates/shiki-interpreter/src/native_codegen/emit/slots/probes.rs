@@ -91,8 +91,10 @@ impl Probes {
                         | "tree_get"
                         | "map_get_or"
                         | "map_contains_key"
+                        | "set_contains"
                         | "map_insert"
                         | "map_put"
+                        | "set_insert"
                         | "string_substring"
                         | "string_trim"
                         | "string_trim_start"
@@ -189,10 +191,14 @@ impl Probes {
                     Some(("tree_get", &[root, k])) if scratch_free && kernels.contains_key(&id) => {
                         read = roots.get(&resolve(root)).map(|&m| (m, resolve(k), id));
                     }
-                    Some(("map_get", &[m, k])) if scratch_free && kernels.contains_key(&id) => {
+                    Some(("map_get" | "map_contains_key" | "set_contains", &[m, k]))
+                        if scratch_free && kernels.contains_key(&id) =>
+                    {
                         read = Some((resolve(m), resolve(k), id));
                     }
-                    Some(("map_insert" | "map_put", &[m, k, _])) if scratch_free => {
+                    Some(("map_insert" | "map_put", &[m, k, _]) | ("set_insert", &[m, k]))
+                        if scratch_free =>
+                    {
                         if let Some((map, key, get)) = read
                             && map == resolve(m)
                             && kernels.contains_key(&id)

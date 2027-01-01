@@ -2019,12 +2019,16 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
     }
     if matches!(root, IrTy::Adt(id, _) if matches!(p.adts[id.0].item.name.as_str(),
         "<prelude>::WgSet" | "std::wasmgc_prelude::WgSet"))
-        && *root == sig.result
         && args.len() == 2
     {
+        let same = *root == sig.result;
         return match name {
-            "set_insert" if primitive(callee, "tree_put") => Some(9),
-            "set_remove" if primitive(callee, "tree_remove") => Some(8),
+            // A Set is the record of its tree, like a Map.
+            "set_contains" if sig.result == IrTy::Bool && primitive(callee, "tree_get") => {
+                Some(MAP_CONTAINS)
+            }
+            "set_insert" if same && primitive(callee, "tree_put") => Some(9),
+            "set_remove" if same && primitive(callee, "tree_remove") => Some(8),
             _ => None,
         };
     }
@@ -2990,8 +2994,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         project::Reads::default()
     };
-    let stores = if !frameless && !tracking && s.rc && config.value_ops {
-        stores::analyze(p, f, plan, &s.regs, &row_reads, &early)
+    let stores = if (!frameless || layout.is_some()) && !tracking && s.rc && config.value_ops {
+        stores::analyze(p, f, plan, &s.regs, &row_reads, &early, layout.is_some())
     } else {
         BTreeMap::new()
     };
@@ -3249,6 +3253,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             s.join_heap(&heaps, bi, at);
             if active.is_none()
                 && let Some(store) = stores.get(&d.id)
+                && !s.pinned(store.source)
             {
                 debug_assert!(store_join.is_none());
                 store_join = Some(s.direct_store(store)?);
@@ -3544,7 +3549,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             if layout.is_some() && !matches!(inst.op, Op::Call { .. }) {
                 s.heap_value(p, inst, step, plan.values[&d.id], failure)?;
                 s.release_last(inst, step);
-                if matches!(inst.op, Op::Own(_))
+                if matches!(inst.op, Op::Own(_) | Op::Update { .. } | Op::Push(..))
                     && let Some(join) = store_join.take()
                 {
                     s.body.b.ins().jump(join, &[]);

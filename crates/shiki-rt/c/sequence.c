@@ -11,7 +11,8 @@ enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_TREE_RANGE, SEQ_SPLITN, SEQ_REPLACEN, SEQ_TEXT_REVERSE,
        SEQ_UNIQUE, SEQ_UNIQUE_KEYED, SEQ_PERMUTATION,
        SEQ_HEAP_DIRECTION, SEQ_HEAP_RISE, SEQ_HEAP_SINK, SEQ_HEAP_SORTED,
-       SEQ_HEAP_KEY_DIRECTION, SEQ_HEAP_PUSH_KEYED, SEQ_CHECKED_ARRAY };
+       SEQ_HEAP_KEY_DIRECTION, SEQ_HEAP_PUSH_KEYED, SEQ_CHECKED_ARRAY,
+       SEQ_JSON_DOM, SEQ_JSON_QUOTE, SEQ_REGEX_GROUPS };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -1977,7 +1978,15 @@ done:
 }
 #endif
 
-#ifndef SHIKI_NO_CHECKED_ARRAY
+// #1256. Whole-function forms of the JSON and regex facades in Shiki.
+//
+// A kernel accepts only input for which the portable body returns a plain
+// value. For everything else (a syntax error, a duplicate key, a limit, an
+// active tape, too little call depth, cancellation, no memory) it releases
+// what it built and answers SIMD_FALLBACK. The body in serde.shiki or
+// regex.shiki then runs from the start and alone words every diagnostic.
+#if !defined(SHIKI_NO_CHECKED_ARRAY) || !defined(SHIKI_NO_JSON_DOM) || \
+    !defined(SHIKI_NO_JSON_QUOTE) || !defined(SHIKI_NO_REGEX_GROUPS)
 #ifdef SHIKI_TASKS
 static int seq_can_pack(const Context *ctx);
 #else
@@ -1985,7 +1994,523 @@ static int seq_can_pack(const Context *ctx) {
   return ctx->depth < ctx->limit;
 }
 #endif
+#endif
 
+#if !defined(SHIKI_NO_JSON_DOM) || !defined(SHIKI_NO_JSON_QUOTE) || !defined(SHIKI_NO_REGEX_GROUPS)
+// Whether the calls of the portable body, `frames` deep, could not trap.
+static int format_headroom(const Context *ctx, const Frame *f, U frames) {
+  // A task context has no fast entry limit, but the same call depth.
+  U limit = ctx->limit ? ctx->limit : DEPTH;
+  return !f->chunk->tape && seq_can_pack(ctx) && ctx->depth + frames < limit;
+}
+#endif
+
+#if !defined(SHIKI_NO_JSON_DOM) || !defined(SHIKI_NO_JSON_QUOTE)
+// The first quote, backslash or control character at or after `i`. In the
+// word test a borrow can only flag bytes above a true hit, so a word without
+// a flag has none, on either byte order.
+static size_t json_plain(const unsigned char *p, size_t i, size_t n) {
+  const uint64_t high = TEXT_ONES << 7;
+  for (; n - i >= 8; i += 8) {
+    uint64_t w = text_word(p + i), q = w ^ (TEXT_ONES * 34), b = w ^ (TEXT_ONES * 92);
+    uint64_t hit = ((w - TEXT_ONES * 32) & ~w) | ((q - TEXT_ONES) & ~q) | ((b - TEXT_ONES) & ~b);
+    if (hit & high) break;
+  }
+  while (i < n && p[i] >= 32 && p[i] != 34 && p[i] != 92) ++i;
+  return i;
+}
+#endif
+
+#if !defined(SHIKI_NO_JSON_DOM) && !defined(SHIKI_COMPILER_NUMBERS)
+// The limits of std.serde::read.
+enum { DOM_BYTES = 16777216, DOM_VALUES = 1048576, DOM_DEPTH = 64, DOM_FRAMES = 96 };
+enum { DOM_NULL, DOM_BOOL, DOM_INT, DOM_FLOAT, DOM_TEXT, DOM_LIST, DOM_OBJECT };
+typedef struct { Desc d; char name[8]; } StaticShape;
+#define DOM_SCALAR(k, text) {{.storage = TYPED, .stride = 8, .arity = 1, .static_depth = 1, \
+                              .alignment = 8, .kinds = {k}}, text}
+#define DOM_VIEW(k, levels, text) {{.storage = TYPED, .stride = sizeof(View), .arity = 1, .refs = 1, \
+                                    .static_depth = levels, .alignment = 8, .kinds = {k}}, text}
+// The same descriptors as those of a generated constructor.
+static const StaticShape dom_shapes[] = {
+  {{0}, ""}, DOM_SCALAR(BOOLEAN, "Bool"), DOM_SCALAR(INTEGER, "Int"), DOM_SCALAR(FLOAT64, "Float"),
+  DOM_VIEW(TEXT, 1, "Text"), DOM_VIEW(ARRAY, 0, "List"), DOM_VIEW(ARRAY, 0, "Object")
+};
+static const struct { Buffer b; char name[8]; } dom_null = {
+  {.h = {.strong = SIZE_MAX, .depth = 1, .layout = PAYLOAD_IMMORTAL},
+   .desc = {.stride = sizeof(Slot)}}, "Null"
+};
+
+// Every finished value waits in `stack`, which owns its references, until its
+// container takes it. A failure therefore has one place to release.
+typedef struct {
+  const Context *ctx;
+  Frame *f;
+  Slot text, *stack;
+  const unsigned char *p;
+  size_t n, at, top, cap, values, bytes_cap;
+  unsigned char *bytes; // the decoded form of a string with escapes
+} Dom;
+
+static Slot *dom_push(Dom *d) {
+  if (d->top == d->cap) {
+    size_t cap = d->cap ? 2 * d->cap : 64;
+    Slot *next = rt_realloc(d->f->counts, d->stack, cap * sizeof(Slot));
+    if (!next) return NULL;
+    d->stack = next;
+    d->cap = cap;
+  }
+  return &d->stack[d->top++];
+}
+static void dom_space(Dom *d) {
+  const unsigned char *p = d->p;
+  size_t i = d->at;
+  while (i < d->n && (p[i] == 32 || p[i] == 10 || p[i] == 13 || p[i] == 9)) ++i;
+  d->at = i;
+}
+static int dom_hex(const unsigned char *p, U *out) {
+  U x = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    U c = p[i], v = c - '0';
+    if (v > 9) {
+      v = (c | 32) - 'a';
+      if (v > 5) return 0;
+      v += 10;
+    }
+    x = x << 4 | v;
+  }
+  *out = x;
+  return 1;
+}
+// The string that starts after the quote at `at`. Its slot is pushed.
+static int dom_string(Dom *d) {
+  const unsigned char *p = d->p;
+  size_t start = d->at + 1, i = json_plain(p, start, d->n);
+  if (i == d->n) return 0;
+  if (p[i] == 34) {
+    Slot *out = dom_push(d);
+    if (!out) return 0;
+    if (!text_part(d->f, d->text, start, i, out)) { --d->top; return 0; }
+    d->at = i + 1;
+    return 1;
+  }
+  size_t used = 0, from = start;
+  for (;;) {
+    // An escape never decodes to more bytes than it takes in the source.
+    size_t run = i - from;
+    if (d->bytes_cap - used < run + 4) {
+      size_t cap = 2 * d->bytes_cap + run + 64;
+      unsigned char *next = rt_realloc(d->f->counts, d->bytes, cap);
+      if (!next) return 0;
+      d->bytes = next;
+      d->bytes_cap = cap;
+    }
+    memcpy(d->bytes + used, p + from, run);
+    used += run;
+    if (p[i] == 34) break;
+    if (p[i] != 92 || ++i == d->n) return 0;
+    U c = p[i++];
+    switch (c) {
+    case 34: case 92: case 47: break;
+    case 'n': c = 10; break;
+    case 'r': c = 13; break;
+    case 't': c = 9; break;
+    case 'b': c = 8; break;
+    case 'f': c = 12; break;
+    case 'u': {
+      if (d->n - i < 4 || !dom_hex(p + i, &c)) return 0;
+      i += 4;
+      if (c >= 0xd800 && c <= 0xdfff) {
+        U low;
+        if (c > 0xdbff || d->n - i < 6 || p[i] != 92 || p[i+1] != 'u' ||
+            !dom_hex(p + i + 2, &low) || low < 0xdc00 || low > 0xdfff) return 0;
+        c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+        i += 6;
+      }
+      break;
+    }
+    default: return 0;
+    }
+    used += encode_char(c, d->bytes + used);
+    from = i;
+    i = json_plain(p, i, d->n);
+    if (i == d->n) return 0;
+  }
+  Slot *out = dom_push(d);
+  if (!out) return 0;
+  if (!copy_text_part(d->f, (Slot){.kind = TEXT, .ptr = d->bytes, .u.len = used}, out)) {
+    --d->top;
+    return 0;
+  }
+  d->at = i + 1;
+  return 1;
+}
+static size_t dom_digits(const Dom *d, size_t i) {
+  while (i < d->n && (unsigned)(d->p[i] - '0') < 10) ++i;
+  return i;
+}
+// A JSON number, as an Int when it is written as one and fits.
+static int dom_number(Dom *d, int *tag, int64_t *word) {
+  const unsigned char *p = d->p;
+  size_t start = d->at, first = start + (p[start] == '-'), end = dom_digits(d, first);
+  if (end == first || (end > first + 1 && p[first] == '0')) return 0;
+  int real = 0;
+  size_t whole = end;
+  if (end < d->n && p[end] == '.') {
+    real = 1;
+    size_t fraction = ++end;
+    end = dom_digits(d, end);
+    if (end == fraction) return 0;
+  }
+  if (end < d->n && (p[end] | 32) == 'e') {
+    real = 1;
+    if (++end < d->n && (p[end] == '+' || p[end] == '-')) ++end;
+    size_t exponent = end;
+    end = dom_digits(d, end);
+    if (end == exponent) return 0;
+  }
+  if (!real && whole - first <= 19) {
+    uint64_t x = 0; // 19 digits fit in 64 bits
+    for (size_t i = first; i < whole; ++i) x = 10 * x + (uint64_t)(p[i] - '0');
+    if (x <= (uint64_t)INT64_MAX + (first != start)) {
+      *tag = DOM_INT;
+      *word = (int64_t)(first != start ? 0 - x : x);
+      d->at = end;
+      return 1;
+    }
+  }
+  double v;
+  if (!parse_f64(d->f->counts, p + start, end - start, &v) || !isfinite(v)) return 0;
+  *tag = DOM_FLOAT;
+  *word = (int64_t)fmBits(v);
+  d->at = end;
+  return 1;
+}
+static Slot dom_node(int tag, Header *h) {
+  return (Slot){.kind = VARIANT, .word = tag, .owner = h, .ptr = h->fields, .u.len = 1};
+}
+static Header *dom_variant(Dom *d, int tag, U levels) {
+  Header *h = allocate_shape(d->f, &dom_shapes[tag].d, NULL);
+  if (!h) return NULL;
+  h->tag = (U)tag;
+  h->len = 1;
+  h->depth = levels & 0xffffff;
+  return h;
+}
+// Move the values above `base` into an array and replace them by its variant.
+static int dom_close(Dom *d, int tag, size_t base) {
+  size_t n = d->top - base;
+  Header *h = allocate_lanes(d->f, n, sizeof(Slot));
+  if (!h) return 0;
+  U levels = 0;
+  for (size_t i = base; i < d->top; ++i) {
+    U k = d->stack[i].owner->depth;
+    if (k > levels) levels = k;
+  }
+  Header *v = dom_variant(d, tag, levels + 2);
+  Slot items = {.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+  if (!v) { release(d->f, &items); return 0; }
+  if (n) rt_copy(d->f->counts, h->fields, d->stack + base, n * sizeof(Slot));
+  h->len = n;
+  h->depth = (levels + 1) & 0xffffff;
+  d->top = base;
+  *(View *)v->fields = (View){h, h->fields, n};
+  Slot *out = dom_push(d);
+  if (!out) { // Only an empty container at the capacity of the stack.
+    Slot node = dom_node(tag, v);
+    release(d->f, &node);
+    return 0;
+  }
+  *out = dom_node(tag, v);
+  return 1;
+}
+// Replace a key and its value by their tuple.
+static int dom_pair(Dom *d) {
+  Header *h = allocate_fixed(d->f, 2);
+  if (!h) return 0;
+  Slot *pair = &d->stack[d->top - 2];
+  h->desc->name = "";
+  h->fields[0] = pair[0];
+  h->fields[1] = pair[1];
+  h->len = 2;
+  h->depth = pair[1].owner->depth + 1;
+  --d->top;
+  *pair = (Slot){.kind = VARIANT, .owner = h, .ptr = h->fields, .u.len = 2};
+  return 1;
+}
+// Whether the tuples above `base` have distinct keys. A long probe, which only
+// chosen keys cause, is left to the Set of the portable body.
+static int dom_distinct(Dom *d, size_t base) {
+  size_t n = d->top - base;
+  const Slot *items = d->stack + base;
+  if (n <= 8) {
+    for (size_t i = 1; i < n; ++i) {
+      const Slot *a = &items[i].owner->fields[0];
+      for (size_t j = 0; j < i; ++j) {
+        const Slot *b = &items[j].owner->fields[0];
+        if (a->u.len == b->u.len && equal_text(a->ptr, b->ptr, a->u.len)) return 0;
+      }
+    }
+    return 1;
+  }
+  size_t cap = 32;
+  while (cap < 2 * n) cap *= 2;
+  U *table = rt_calloc(d->f->counts, cap, sizeof *table);
+  if (!table) return 0;
+  int distinct = 1;
+  for (size_t i = 0; distinct && i < n; ++i) {
+    const Slot *a = &items[i].owner->fields[0];
+    size_t at = (size_t)text_hash(a->ptr, a->u.len) & (cap - 1), steps = 0;
+    for (; table[at]; at = (at + 1) & (cap - 1)) {
+      const Slot *b = &items[table[at] - 1].owner->fields[0];
+      if (++steps > 64 || (a->u.len == b->u.len && equal_text(a->ptr, b->ptr, a->u.len))) {
+        distinct = 0;
+        break;
+      }
+    }
+    if (distinct) table[at] = (U)(i + 1);
+  }
+  free(table);
+  return distinct;
+}
+static int dom_word(Dom *d, const char *word, size_t n) {
+  if (d->n - d->at < n || memcmp(d->p + d->at, word, n)) return 0;
+  d->at += n;
+  return 1;
+}
+// Push the value at `at`. The nesting limit bounds the recursion.
+static int dom_value(Dom *d, U level) {
+  if (level > DOM_DEPTH) return 0;
+  dom_space(d);
+  if (d->at == d->n || !d->values) return 0;
+  // Stop early for a request that the portable loop would also see.
+  if (!(--d->values & 1023) && !seq_can_pack(d->ctx)) return 0;
+  const unsigned char *p = d->p;
+  U c = p[d->at];
+  int tag = DOM_BOOL;
+  int64_t word = 0;
+  if (c == 34) {
+    if (!dom_string(d)) return 0;
+    Header *h = dom_variant(d, DOM_TEXT, 1);
+    if (!h) return 0;
+    Slot *v = &d->stack[d->top - 1];
+    *(View *)h->fields = (View){v->owner, v->ptr, v->u.len};
+    *v = dom_node(DOM_TEXT, h);
+    return 1;
+  }
+  if (c == '[' || c == '{') {
+    int object = c == '{';
+    U close = c + 2; // both pairs are two code points apart
+    size_t base = d->top;
+    ++d->at;
+    dom_space(d);
+    if (d->at == d->n) return 0;
+    if (p[d->at] == close) {
+      ++d->at;
+      return dom_close(d, object ? DOM_OBJECT : DOM_LIST, base);
+    }
+    for (;;) {
+      if (object) {
+        dom_space(d);
+        if (d->at == d->n || p[d->at] != 34 || !dom_string(d)) return 0;
+        dom_space(d);
+        if (d->at == d->n || p[d->at] != ':') return 0;
+        ++d->at;
+      }
+      if (!dom_value(d, level + 1) || (object && !dom_pair(d))) return 0;
+      dom_space(d);
+      if (d->at == d->n) return 0;
+      c = p[d->at++];
+      if (c == close) break;
+      if (c != ',') return 0;
+    }
+    return (!object || dom_distinct(d, base)) && dom_close(d, object ? DOM_OBJECT : DOM_LIST, base);
+  }
+  if (c == 'n') {
+    if (!dom_word(d, "null", 4)) return 0;
+    Slot *out = dom_push(d);
+    if (!out) return 0;
+    *out = (Slot){.kind = VARIANT, .owner = (Header *)(void *)&dom_null, .ptr = dom_null.name};
+    return 1;
+  }
+  if (c == 't') {
+    if (!dom_word(d, "true", 4)) return 0;
+    word = 1;
+  } else if (c == 'f') {
+    if (!dom_word(d, "false", 5)) return 0;
+  } else if (c != '-' && c - '0' > 9) {
+    return 0;
+  } else if (!dom_number(d, &tag, &word)) {
+    return 0;
+  }
+  Slot *out = dom_push(d);
+  if (!out) return 0;
+  Header *h = dom_variant(d, tag, 1);
+  if (!h) { --d->top; return 0; }
+  memcpy(h->fields, &word, sizeof word);
+  *out = dom_node(tag, h);
+  return 1;
+}
+// std.serde::native_parse
+static U json_dom(Context *ctx, Frame *f, const Site *s, Slot text) {
+  if (s->n != 1 || text.kind != TEXT || text.u.len > DOM_BYTES ||
+      !format_headroom(ctx, f, DOM_FRAMES)) return SIMD_FALLBACK;
+  Dom d = {.ctx = ctx, .f = f, .text = text, .p = text.ptr, .n = text.u.len, .values = DOM_VALUES};
+  int ok = dom_value(&d, 0);
+  if (ok) {
+    dom_space(&d);
+    ok = d.at == d.n;
+  }
+  if (ok) {
+    Slot v = d.stack[--d.top];
+    assert(!d.top);
+    v.inner = VARIANT; // The tag of the payload is also in its header.
+    v.kind = NICHE_OK;
+    v.word = 0;
+    f->slots[s->dst] = v;
+  }
+  while (d.top) release(f, &d.stack[--d.top]);
+  free(d.stack);
+  free(d.bytes);
+  return ok ? 0 : SIMD_FALLBACK;
+}
+#endif
+
+#ifndef SHIKI_NO_JSON_QUOTE
+// std.serde::j_append_quote. Write the quoted text at the end of the
+// accumulator, in place when this call owns it alone.
+static U json_quote(Context *ctx, Frame *f, const Site *s) {
+  if (s->n != 2 || !format_headroom(ctx, f, 16)) return SIMD_FALLBACK;
+  Slot *out = &f->slots[s->ids[0]], text = f->slots[s->ids[1]];
+  if (out->kind != TEXT || text.kind != TEXT) return SIMD_FALLBACK;
+  const unsigned char *p = text.ptr;
+  size_t n = text.u.len, left = out->u.len, plain = json_plain(p, 0, n), extra = 2;
+  for (size_t i = plain; i < n; ++i) {
+    unsigned char c = p[i];
+    extra += c < 32 ? (c == 9 || c == 10 || c == 13 ? 1 : 5) : c == 34 || c == 92;
+  }
+  if (n > INT32_MAX || left > INT32_MAX) return SIMD_FALLBACK;
+  size_t total = left + n + extra;
+  Header *h = out->owner;
+  if (!out->borrowed && h && unique(h) && out->ptr == h->fields &&
+      left == buffer(h)->text_len && text.owner != h) {
+    if (!grow_text(f, h, left, total)) return SIMD_FALLBACK;
+    buffer(h)->text_len = total;
+    (void)take(out);
+  } else {
+    h = allocate_built(f, total);
+    if (!h) return SIMD_FALLBACK;
+    if (left) rt_copy(f->counts, h->fields, out->ptr, left);
+    if (f->counts && out->owner && !unique(out->owner)) cow(f->counts, left);
+  }
+  unsigned char *to = (unsigned char *)h->fields + left;
+  *to++ = 34;
+  for (size_t i = 0;;) {
+    size_t run = plain - i;
+    if (run > 16 || f->counts) rt_copy(f->counts, to, p + i, run);
+    else copy_short((char *)to, (const char *)p + i, run);
+    to += run;
+    if (plain == n) break;
+    unsigned char c = p[plain];
+    i = plain + 1;
+    *to++ = 92;
+    if (c == 34 || c == 92) *to++ = c;
+    else if (c == 9) *to++ = 't';
+    else if (c == 10) *to++ = 'n';
+    else if (c == 13) *to++ = 'r';
+    else {
+      memcpy(to, "u00", 3);
+      to[3] = (unsigned char)('0' + c / 16);
+      to[4] = (unsigned char)"0123456789abcdef"[c % 16];
+      to += 5;
+    }
+    plain = json_plain(p, i, n);
+  }
+  *to++ = 34;
+  assert(to == (unsigned char *)h->fields + total);
+  f->slots[s->dst] = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
+  return 0;
+}
+#endif
+
+#ifndef SHIKI_NO_REGEX_GROUPS
+// One decimal offset of a span, followed by `stop`.
+static int span_offset(const unsigned char *p, size_t n, size_t *at, unsigned char stop, size_t *out) {
+  size_t i = *at, x = 0;
+  for (; i < n && (unsigned)(p[i] - '0') < 10; ++i) {
+    if (x > INT32_MAX) return 0;
+    x = 10 * x + (size_t)(p[i] - '0');
+  }
+  if (i == *at || i == n || p[i] != stop) return 0;
+  *at = i + 1;
+  *out = x;
+  return 1;
+}
+// std.regex::groups. The groups of one match from its compact JSON row
+// `[[start,end],null,...]`, and the position after the row.
+static U regex_groups(Context *ctx, Frame *f, const Site *s) {
+  static const struct { Desc d; char name[8]; } pair = {
+    {.storage = TYPED, .stride = 32, .arity = 2, .refs = 1, .alignment = 8,
+     .kinds = {ARRAY, INTEGER}}, ""
+  };
+  if (s->n != 3 || !format_headroom(ctx, f, 16)) return SIMD_FALLBACK;
+  Slot data = f->slots[s->ids[0]], input = f->slots[s->ids[2]];
+  int64_t pos = f->slots[s->ids[1]].word;
+  if (data.kind != RECORD || data.u.len != 1 || input.kind != RECORD || input.u.len != 1) return SIMD_FALLBACK;
+  data = project(data, 0);
+  input = project(input, 0);
+  if (data.kind != OCTETS || input.kind != OCTETS || pos < 0 || (uint64_t)pos >= data.u.len) return SIMD_FALLBACK;
+  const unsigned char *p = data.ptr;
+  size_t n = data.u.len, at = (size_t)pos + 1, count = 0;
+  // Each group but the last ends in a comma outside the spans.
+  for (size_t i = at; i < n && p[i] != ']'; ++count) {
+    if (p[i] == '[') while (i < n && p[i] != ']') ++i;
+    else i += 3;
+    if (++i < n && p[i] == ',') ++i;
+  }
+  if (!count) return SIMD_FALLBACK;
+  Desc d = {.storage = OPTIONS, .stride = sizeof(OptionalView), .alignment = 8, .refs = 1};
+  Header *h = new_elements(f, d, count);
+  if (!h) return SIMD_FALLBACK;
+  h->depth = 2;
+  OptionalView *out = (OptionalView *)h->fields;
+  input.kind = TEXT;
+  while (at < n && p[at] != ']') {
+    OptionalView v = {0};
+    if (h->len == count) goto fallback;
+    if (p[at] == 'n') {
+      at += 4;
+    } else {
+      size_t start, end;
+      Slot part;
+      if (p[at++] != '[' || !span_offset(p, n, &at, ',', &start) ||
+          !span_offset(p, n, &at, ']', &end) || start > end || end > input.u.len ||
+          !text_part(f, input, start, end, &part)) goto fallback;
+      v.view = (View){part.owner, part.ptr, part.u.len};
+      v.inner = TEXT;
+    }
+    out[h->len++] = v;
+    if (at < n && p[at] == ',') ++at;
+  }
+  if (at >= n) goto fallback;
+  Header *row = allocate_shape(f, &pair.d, NULL);
+  if (!row) goto fallback;
+  row->len = 2;
+  row->depth = 3;
+  struct { Header *owner; int64_t next; const void *ptr; size_t len; } fields = {
+    h, (int64_t)at + 1, h->fields, h->len
+  };
+  memcpy(row->fields, &fields, sizeof fields);
+  f->slots[s->dst] = (Slot){.kind = NICHE_OK, .inner = VARIANT, .owner = row,
+                            .ptr = row->fields, .u.len = 2};
+  return 0;
+fallback:;
+  Slot partial = array_view(h);
+  release(f, &partial);
+  return SIMD_FALLBACK;
+}
+#endif
+
+#ifndef SHIKI_NO_CHECKED_ARRAY
 // The public codecs check their own 16 MiB limit before this conversion.
 // Preserve the loop (including valid's call frame) whenever it can trap
 // or observe cancellation. No partial buffer escapes on a late bad byte.
@@ -2041,6 +2566,15 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
   Slot a = f->slots[s->ids[0]];
 #ifndef SHIKI_NO_CHECKED_ARRAY
   if (op == SEQ_CHECKED_ARRAY) return seq_checked_array(ctx, f, s, a);
+#endif
+#if !defined(SHIKI_NO_JSON_DOM) && !defined(SHIKI_COMPILER_NUMBERS)
+  if (op == SEQ_JSON_DOM) return json_dom(ctx, f, s, a);
+#endif
+#ifndef SHIKI_NO_JSON_QUOTE
+  if (op == SEQ_JSON_QUOTE) return json_quote(ctx, f, s);
+#endif
+#ifndef SHIKI_NO_REGEX_GROUPS
+  if (op == SEQ_REGEX_GROUPS) return regex_groups(ctx, f, s);
 #endif
   size_t n;
   int ok = 0;

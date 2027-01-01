@@ -1,0 +1,58 @@
+// #1256: a membership test and the insertion of the same key share one probe.
+fn add(s: Set[Int], x: Int) -> Set[Int] { if s.contains(x) { s } else { s.insert(x) } }
+
+fn words() effects { Console } {
+  let source = "the quick brown fox jumps over the lazy dog the end 雪 雪 " + "pad ".repeat(2000)
+  let mut seen: Set[String] = Set.new()
+  let mut count: Map[String, Int] = Map.new()
+  let mut kept: Array[Set[String]] = []
+  for w in source.split(" ") {
+    if !seen.contains(w) { seen = seen.insert(w) }
+    if count.contains_key(w) { count = count.insert(w, count.get(w).unwrap() + 1) } else { count = count.insert(w, 1) }
+    if kept.len() < 12 { kept = kept.push(seen) }
+  }
+  println((seen, count))
+  for k in kept { println(k) }
+}
+
+fn cleanup(mut s: Set[String], d: Int) -> Set[String] effects { Console } {
+  defer { println(s) }
+  let key = "k" + (10 / d).to_string()
+  if !s.contains(key) { s = s.insert(key) }
+  s
+}
+
+fn main() effects { Console } {
+  words()
+  let mut ints: Set[Int] = Set.new()
+  let mut old: Array[Set[Int]] = []
+  for i in 0..<300 {
+    let x = (i * 37) % 101 - 50
+    ints = add(ints, x)
+    if i % 60 == 0 { old = old.push(ints) }
+    if i % 7 == 0 { ints = ints.remove(x) }
+    // Not the same key, or not the same set: the earlier lookup says nothing.
+    if !ints.contains(x) { ints = ints.insert(x + 1) }
+    let before = ints
+    if !before.contains(i) {
+      ints = ints.remove(x + 1)
+      ints = before.insert(i)
+    }
+  }
+  println((ints, old))
+  let mut pairs: Set[(Int, String)] = Set.new()
+  let mut chars: Set[Char] = Set.new()
+  let mut names: Map[(Int, Bool), String] = Map.new()
+  for i in 0..<40 {
+    let p = (i % 7, "p" + (i % 3).to_string())
+    if !pairs.contains(p) { pairs = pairs.insert(p) }
+    for c in "雪zaé𝄞a".chars() { if !chars.contains(c) { chars = chars.insert(c) } }
+    let k = (i % 5, i % 2 == 0)
+    if !names.contains_key(k) { names = names.insert(k, i.to_string()) }
+  }
+  println((pairs, chars, names))
+  println((pairs.contains((6, "p2")), pairs.contains((6, "p3")), chars.contains('b'), names.contains_key((4, true))))
+  let keys = cleanup(cleanup(Set.new(), 2), 5)
+  println(keys)
+  println(cleanup(keys, 0))
+}

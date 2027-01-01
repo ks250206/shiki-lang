@@ -1,0 +1,52 @@
+import std.serde
+
+fn show(text: String) effects { Console } { println(serde.parse_json(text)) }
+
+fn nested(open: String, close: String, n: Int) -> String { open.repeat(n) + "1" + close.repeat(n) }
+
+fn main() effects { Console } {
+  let doc = " { \"a\" : [ 1 , -2.5e+3 , null , true , false , \"\\u00e9\\uD834\\udd1e\\n雪\" ] ,\r\n\t\"b\\\"\" : { } , \"\" : [ ] } "
+  show(doc)
+  // Every prefix, and every character replaced by each of a few others.
+  for i in 0..<doc.len() {
+    show(doc[0..<i])
+    for c in ["\"", "\\", "]", "}", ",", ":", "0", "e", "\u{1}", "é", ""] {
+      show(doc[0..<i] + c + doc[i + 1..<doc.len()])
+    }
+  }
+  for number in ["0", "-0", "-0.0", "0.0", "00", "01", "-01", "-", "+1", ".5", "5.", "1e", "1e+", "1E5", "1e-7",
+    "9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+    "18446744073709551616", "99999999999999999999", "9007199254740993", "9007199254740993.0", "0.1", "0.30000000000000004",
+    "123456789012345678", "1e22", "1e23", "8.5e22", "1.7976931348623157e308", "1e309", "-1e309", "5e-324", "2e-324",
+    "1e400", "1e-400", "0e999", "0.000000000000000000000000000001", "4503599627370497.5", "9007199254740991e22",
+    "1.0000000000000002220446049250313080847263336181640625", "NaN", "Infinity", "-Infinity", "0x10", "1_000", "1 2", "1,"] {
+    show(number)
+    show("[" + number + "]")
+  }
+  for text in ["\\b\\f\\/\\\"\\\\\\t\\r\\n", "\\u0000", "\\u001f\\u007F", "\\uD800", "\\uDC00", "\\uD800\\uD800", "\\uD800x",
+    "\\uD800\\n", "\\uD800\\u12", "\\uDBFF\\uDFFF", "\\u12", "\\u12G4", "\\x41", "\\", "\\\\", "\\\\\\", "\t", "\u{0}", "\u{7f}",
+    "\u{80}", "𝄞\\u0061雪", "12345678\\n12345678\\n", "1234567\u{1f}", "12345678\u{1f}", "abcdefg\"h"] {
+    show("\"" + text + "\"")
+    show("\"" + text)
+    show("{\"" + text + "\":\"" + text + "\"}")
+  }
+  for depth in [1, 62, 63, 64, 65, 66, 80] {
+    println(serde.parse_json(nested("[", "]", depth)).is_ok())
+    println(serde.parse_json(nested("{\"k\":", "}", depth)).map_err(fn(e: String) { e }).is_ok())
+    println(serde.parse_json(nested("[", "", depth)))
+    println(serde.parse_json("[".repeat(depth) + "]".repeat(depth)).is_ok())
+  }
+  // Duplicate keys count once they are decoded, and only after the brace.
+  show("{\"a\":1,\"b\":2,\"\\u0061\":3}")
+  show("{\"a\":1,\"a\":2")
+  show("{\"a\":1,\"a\":2]")
+  show("[{\"a\":{\"x\":1,\"x\":2}}, tru]")
+  for n in [7, 8, 9, 10, 31, 32, 33, 400] {
+    let fields = (0..<n).map(fn(i: Int) { "\"key" + i.to_string() + "\":" + i.to_string() }).collect().join(",")
+    println(serde.parse_json("{" + fields + "}").map(fn(v: serde.Value) { v.get("key" + (n - 1).to_string()) }))
+    println(serde.parse_json("{" + fields + ",\"key0\":0}"))
+    println(serde.parse_json("{" + fields + ",\"key" + (n - 1).to_string() + "\":0,\"z\":[1,}"))
+  }
+  for text in ["", " ", "null", " null ", "nul", "nulll", "truefalse", "[1]]", "{}{}", "{,}", "[,]", "[1,]", "{\"a\"}", "{\"a\":}",
+    "{\"a\":1,}", "{1:2}", "'a'", "\u{feff}1", "1\u{a0}", "[1 2]", "{\"a\" 1}", "//", "[\n\n1\t,\r2 ]"] { show(text) }
+}

@@ -1,3 +1,4 @@
+#include <float.h>
 #include <math.h>
 #ifdef SHIKI_BOOTSTRAP_NUMBERS
 #define SHIKI_COMPILER_NUMBERS
@@ -1165,6 +1166,54 @@ static double canonical_nan(double v) {
   return v;
 }
 
+/* A decimal number whose digits and power of ten are both exact in binary64.
+   One multiplication or division then rounds once, as strtod does. Any other
+   spelling or magnitude answers 0. */
+static int exact_f64(const unsigned char *p, size_t n, double *value) {
+#if defined(FLT_EVAL_METHOD) && FLT_EVAL_METHOD == 0
+  static const double tens[] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13,
+    1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+  };
+  const uint64_t room = ((UINT64_C(1) << 53) - 9) / 10;
+  size_t i = n && p[0] == '-', first = i;
+  uint64_t m = 0;
+  int power = 0;
+  for (; i < n && (unsigned)(p[i] - '0') < 10; ++i) {
+    if (m > room) return 0;
+    m = 10 * m + (uint64_t)(p[i] - '0');
+  }
+  if (i == first) return 0;
+  if (i < n && p[i] == '.') {
+    size_t fraction = ++i;
+    for (; i < n && (unsigned)(p[i] - '0') < 10; ++i, --power) {
+      if (m > room || power < -40) return 0;
+      m = 10 * m + (uint64_t)(p[i] - '0');
+    }
+    if (i == fraction) return 0;
+  }
+  if (i < n && (p[i] | 32) == 'e') {
+    int negative = ++i < n && p[i] == '-', x = 0;
+    if (i < n && (p[i] == '+' || p[i] == '-')) ++i;
+    size_t exponent = i;
+    for (; i < n && (unsigned)(p[i] - '0') < 10; ++i) {
+      if (x > 99) return 0;
+      x = 10 * x + (p[i] - '0');
+    }
+    if (i == exponent) return 0;
+    power += negative ? -x : x;
+  }
+  if (i != n || power < -22 || power > 22) return 0;
+  double v = (double)m;
+  v = power < 0 ? v / tens[-power] : v * tens[power];
+  *value = first ? -v : v;
+  return 1;
+#else
+  (void)p; (void)n; (void)value;
+  return 0;
+#endif
+}
+
 /* Views need a terminator even when their owner has more bytes.
    Keep op 74's historical zero for absent input or allocation failure.
    Callers parsing an Option must use the separate success flag. */
@@ -1172,6 +1221,7 @@ static int parse_f64(Counts *counts, const void *ptr, size_t len, double *value)
   char local[128], *end;
   *value = 0;
   if (!len || !ptr || len == SIZE_MAX) return 0;
+  if (exact_f64(ptr, len, value)) return 1;
   char *s = len < sizeof local ? local : rt_malloc(counts, len + 1);
   if (!s) return 0;
   rt_copy(counts, s, ptr, len);

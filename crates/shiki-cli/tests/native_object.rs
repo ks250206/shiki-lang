@@ -2658,3 +2658,104 @@ fn mixed_state_keeps_its_references_under_sanitizers() {
         }
     });
 }
+
+/// The opcode count of each build of a fixture that ends in a trap, which has
+/// to release what the program still holds.
+fn trapping_fixture(src: &str, stage: Option<&Path>, modes: &[(&str, &str)]) -> Vec<usize> {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let san = sanitizer(root);
+    fs::write(root.join("式.shiki"), src).unwrap();
+    let run = |target: &str| {
+        let mut cmd = Command::new(CLI);
+        cmd.current_dir(root)
+            .args(["run", "式.shiki", "--target", target])
+            .env("SHIKI_NATIVE_COUNTS", "full");
+        cmd
+    };
+    let expected = run("interpreter").output().unwrap();
+    assert!(!expected.status.success(), "{expected:?}");
+    let count = |out: Output, mode: &str| {
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), expected.status.code(), "{mode}");
+        assert_eq!(out.stdout, expected.stdout, "{mode}: {stderr}");
+        assert!(stderr.contains("SHK-R002"), "{mode}: {stderr}");
+        assert!(!stderr.contains("Sanitizer"), "{mode}: {stderr}");
+        assert!(!stderr.contains("runtime error"), "{mode}: {stderr}");
+        field_counts(&stderr);
+        let (_, n) = stderr.split_once("opcode_count=").unwrap();
+        let n = n.split_whitespace().next().unwrap();
+        n.parse::<usize>().unwrap()
+    };
+    if stage.is_none() {
+        let mut jit = run("jit");
+        jit.args(["--pipeline", "core"]);
+        count(jit.output().unwrap(), "jit");
+    }
+    let object = |n: usize, (core, native): (&str, &str)| {
+        let exe = format!("app{n}.exe");
+        let mut cmd = build(root, &exe);
+        if let Some(cc) = &san {
+            cmd.env("CC", cc);
+        }
+        if let Some(stage) = stage.filter(|s| !s.as_os_str().is_empty()) {
+            cmd.env("SHIKI_STAGE2_BIN", stage);
+        }
+        cmd.env("SHIKI_OPT_DISABLE", core)
+            .env("SHIKI_NATIVE_OPT_DISABLE", native)
+            .env("SHIKI_NATIVE_INSTRUMENT", "1");
+        success(cmd.output().unwrap());
+        let out = Command::new(root.join(&exe))
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .env("ASAN_OPTIONS", "detect_leaks=1")
+            .output()
+            .unwrap();
+        count(out, &format!("{core}/{native}"))
+    };
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = modes
+            .iter()
+            .enumerate()
+            .map(|(n, &mode)| {
+                let object = &object;
+                scope.spawn(move || object(n, mode))
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap()).collect()
+    })
+}
+
+/// #1256: appends and replacements of rows of scalars without a frame.
+#[test]
+fn row_stores_without_a_frame_keep_values_and_ownership() {
+    let src = include_str!("fixtures/sequences/row_arena.shiki");
+    let modes = [
+        ("none", "none"),
+        ("none", "value-ops"),
+        ("inline", "none"),
+        ("inline,heap-calls", "none"),
+        ("rc-elision", "none"),
+    ];
+    let calls = trapping_fixture(src, None, &modes);
+    // Nearly every append and every replacement in `grow`, a record and a
+    // write each, stays out of the runtime.
+    assert!(calls[0] + 2 * 1023 < calls[1], "{calls:?}");
+}
+
+/// #1256: a membership test that shares its probe with an insertion.
+#[test]
+fn set_probes_keep_values_and_ownership() {
+    let stage = env::var_os("SHIKI_TEST_STAGE2").map(|p| fs::canonicalize(p).unwrap());
+    if stage.is_none() && !cfg!(shiki_embedded_stage2) {
+        return;
+    }
+    let src = include_str!("fixtures/sequences/set_probes.shiki");
+    let modes = [
+        ("none", "none"),
+        ("inline", "none"),
+        ("rc-elision", "none"),
+        ("none", "value-ops"),
+    ];
+    let stage = stage.unwrap_or_default();
+    trapping_fixture(src, Some(&stage), &modes);
+}
