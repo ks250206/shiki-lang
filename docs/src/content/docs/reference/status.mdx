@@ -5,7 +5,7 @@ description: 利用できる範囲と検査コード、仕様書の計画を同�
 
 import Support from '../../../Support.astro'
 
-現在のマイルストーンは `0.14.3` です。ADR 0317 で SemVer 0.x に移行し、`0.11.0`（配布・LSP・VS Code・キャッシュ）、`0.12.0`（Native/Wasm 最適化・Runtime ABI v4）、`0.13.0`（WasmGC/WASI 高速化・BigInt 連携・Native 静的借用 RC 除去・`Array[Struct]` ループ特殊化・Stage 2 Core 運用ゲート）、`0.14.0`（全ターゲット標準ライブラリの信頼性・実用性完成、Wasm マトリクス必須 57/57 件・`Soa[T]` 共通 Core・WASI 0.2 TCP/HTTPS/ストリーミング・Native/Wasm 性能予算ゲート）まで完了しています。
+現在のマイルストーンは `0.15.0` です。ADR 0317 で SemVer 0.x に移行し、`0.11.0`（配布・LSP・VS Code・キャッシュ）、`0.12.0`（Native/Wasm 最適化・Runtime ABI v4）、`0.13.0`（WasmGC/WASI 高速化・BigInt 連携・Native 静的借用 RC 除去・`Array[Struct]` ループ特殊化・Stage 2 Core 運用ゲート）、`0.14.0`（全ターゲット標準ライブラリの信頼性・実用性完成、Wasm マトリクス必須 57/57 件・`Soa[T]` 共通 Core・WASI 0.2 TCP/HTTPS/ストリーミング・Native/Wasm 性能予算ゲート）、`0.15.0`（JavaScript の Core IR 一本化・Native と JSON 出力の高速化）まで完了しています。
 
 0.14.1 では 108 件の課題に対応し、標準ライブラリ・コンパイラ・ランタイムの性能を改善してターゲット間の動作の差を縮小しました。また、`std.xml.ParseOptions` を追加し、脆弱性対策として `wasmi` を 0.47.2 に更新しました。Native では、ループ内で構築する `EnumSet` をビットマスクのまま扱い、ループ外に持ち出す時点で木構造に変換することで高速化しました。
 
@@ -28,6 +28,17 @@ import Support from '../../../Support.astro'
 - **標準ライブラリ**　密行列の計算をブロック化し、`std.linalg` と `std.sparse` のピボット判定を改善しました。NaN と無限大の扱いをそろえました（[ADR 0473](https://github.com/ks250206/shiki-lang/blob/main/specification/0473-blocked-dense-kernels-and-accuracy.md)、[ADR 0475](https://github.com/ks250206/shiki-lang/blob/main/specification/0475-non-finite-arrays-and-float-order.md)）。`std.bytes` に符号付き 16 ビット・符号なし 64 ビットの変換を、`std.geometry` に `spatial_grid_3d` を追加しました。診断に `std.plot.export` などのモジュール名を表示し、JavaScript で `std.image.decode_bytes` が動作することも確認しました（#1132）。`std.time` では全ターゲットで `format_with("%-m/%-d", ...)` による桁埋めなしの日付表示ができます（#1177）。
 - **パッケージとポリシー**　最上位の `[patch]` で依存先を Git またはローカルパスに差し替え、`shiki.lock` で整合性を検証します。GitHub が `GITHUB_TOKEN` を拒否した場合は認証なしで一度だけ再試行します（#1173、#1174、[ADR 0484](https://github.com/ks250206/shiki-lang/blob/main/specification/0484-package-patches-and-token-fallback.md)）。インタプリタと Native でホスト名による HTTPS の許可（[ADR 0472](https://github.com/ks250206/shiki-lang/blob/main/specification/0472-hostname-https-on-interpreter-and-native.md)）、ライブラリの SQL の名前による許可（[ADR 0474](https://github.com/ks250206/shiki-lang/blob/main/specification/0474-library-sql-policy.md)）に対応しました。
 - **診断とツール**　Stage 2 で到達不能な `match` の分岐や標準トレイトの実装を Stage 0 と同様に検査します。`shiki show` で調べられる組み込み型を増やし、`format` での無限大と NaN の表示を統一しました（#1129、#1130、#1137、#1150）。`0..5` には `0..<5` か `0..=5` を、`import x.Model` には `import x.{Model}` を提案します。`shiki doc --format json` は `schemaVersion: 2` で `module` と `qualifiedName` を追加しました（#1177）。Native と Wasm で型引数を持つ `async` メソッドに対応し、CI では Windows と Linux の検査の並列度を上げました（#1126）。
+
+0.15.0 では 18 件の課題を解決しました（[PR #1198](https://github.com/ks250206/shiki-lang/pull/1198)、[PR #1199](https://github.com/ks250206/shiki-lang/pull/1199)、[PR #1208](https://github.com/ks250206/shiki-lang/pull/1208)、[PR #1236](https://github.com/ks250206/shiki-lang/pull/1236)）。
+
+- **JavaScript の Core IR 一本化**　コマンド・ES Modules・TypeScript パッケージ・WebGPU・ベンチマークを、すべて検証済みの Core IR から生成します。`EnumSet`・コーデック・ホスト機能・自動微分・`async` タスク・ジェネレーター・スコープ付きハンドラー・型付き CLI にも対応しました。旧 AST 変換器（`lower.rs`）は削除したため、`--target js --pipeline legacy` は `SHK-B001` で停止します（#1194〜#1197、[ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md)）。
+- **コンパイラの規模**　Stage 2 コンパイラの Core 関数インスタンスを 7,126 から 6,218 に減らしました。コレクションや `Option`・`Result` の単純な補助関数を、特殊化の前に変換します（#1183、#1194）。
+- **Native のループとコレクション**　小さな補助関数を呼ぶループでも、値をレジスタに置けるようになりました。バイト列の検査と格納は 1 回の走査で済ませます。`(Int, Int)` のキーは安定な基数ソートで並べ、タプルの等値比較は語単位で行い、`Char` からの文字列の組み立てでは中間の文字列を作りません。`BinaryHeap.min_by_key` と `max_by_key` は、キーがプリミティブ型なら平坦な配列を使います（#1184〜#1188）。
+- **Native のレコードと列挙型**　配列内のレコードのスカラーフィールドを更新するとき、配列を共有していなければそのフィールドだけを書き込みます。`match` は使うペイロードだけを読み込み、再帰的な列挙型を読み取るだけの走査ではノードを借用します。直接呼び出しでは、`F64` を含む小さなレコードを確保せずに受け渡します（#1189〜#1191）。
+- **数値と JSON**　Native の `F64` の表示に Schubfach 法を採用しました。読み戻すと同じ値になる最短の表記は変わりません。型付き JSON の出力は、Native・Wasm・JavaScript で 1 つのバッファーに直接書き込みます（#1192）。
+- **ターゲット間の一貫性**　`BigInt` を含む `Map`・`Set` のキーを、インタプリタ・Native・WASI・WasmGC・JavaScript のすべてで数値順に並べます（#1179、[ADR 0440](https://github.com/ks250206/shiki-lang/blob/main/specification/0440-wasmgc-exact-bigint.md)）。インタプリタの Core 経路では、`Map`・`Set` の `==` が挿入順に左右されなくなりました（#1180）。タプルの `<`・`<=`・`>`・`>=` は、全ターゲットで `-0.0` と `0.0` を等しいものとして扱います。
+- **パッケージと診断**　パッケージ独自の `std/*` モジュールを定義しても、依存先が使う同梱の標準ライブラリに影響しません。JavaScript はコレクション内の `F16`・`BF16` を本来の精度で表示します。Stage 2 は JavaScript の不正なポリシーを、`--format=json` で Stage 0 と同じ形式で報告します。
+- **CI**　セルフホストの固定点検証では Stage 2 と Stage 3 を同じランナーでビルドし、ランナー環境の違いによる失敗をなくしました（#1193）。ビルドをブートストラップと並行して進め、テストの分割数も増やしました（[ADR 0461](https://github.com/ks250206/shiki-lang/blob/main/specification/0461-ci-scheduling.md)）。対象となる純粋な Shiki の `std/*` モジュールだけを変更した場合は、短時間の `stdlib-fast` で検査します（#1200）。
 
 `shiki doctor` と日英の README で使っている対応表です。機能名から検査コードや仕様書を開けます。
 
