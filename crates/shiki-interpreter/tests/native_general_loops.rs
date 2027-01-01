@@ -24,6 +24,15 @@ use shiki_interpreter::{
 use shiki_syntax::{Diagnostic, parse};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// 10,000 native activations can take more than the 2 MiB of a test thread, and
+/// so can the compiler itself in a build without optimization.
+fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(32 << 20);
+        thread.spawn_scoped(scope, f).unwrap().join().unwrap()
+    })
+}
+
 /// Run `main` everywhere and return the CLIF with promotion. The `bce` switch
 /// turns every loop specialization off, so that build has the original loops.
 fn compare(src: &str, error: Option<(&str, &str)>) -> String {
@@ -32,6 +41,10 @@ fn compare(src: &str, error: Option<(&str, &str)>) -> String {
 
 /// Like `compare`, with further passes turned off in both builds.
 fn compare_without(src: &str, error: Option<(&str, &str)>, passes: &str) -> String {
+    on_big_stack(|| compare_here(src, error, passes))
+}
+
+fn compare_here(src: &str, error: Option<(&str, &str)>, passes: &str) -> String {
     let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let expected = checked.run(&mut vec![]).err();
@@ -76,11 +89,13 @@ fn compare_without(src: &str, error: Option<(&str, &str)>, passes: &str) -> Stri
     clif
 }
 
-/// The code of the whole pipeline, which reports what it did.
-fn compile(src: &str) -> jit::Jit {
-    let ast = parse(src).unwrap();
-    let checked = check(&ast).unwrap();
-    jit::compile(&checked).unwrap()
+/// `read` what the code of the whole pipeline reports that it did.
+fn compile<T: Send>(src: &str, read: impl FnOnce(&jit::Jit) -> T + Send) -> T {
+    on_big_stack(|| {
+        let ast = parse(src).unwrap();
+        let checked = check(&ast).unwrap();
+        read(&jit::compile(&checked).unwrap())
+    })
 }
 
 fn parity(src: &str) -> String {

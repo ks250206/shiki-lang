@@ -8,7 +8,7 @@ use super::{compare, compile, parity};
 /// cycle with the original loop, so the CLIF does not tell.
 fn copies(src: &str) -> usize {
     parity(src);
-    compile(src).general_copies()
+    compile(src, |jit| jit.general_copies())
 }
 
 /// `names` arrays of which the first `written` take a value in each iteration.
@@ -342,7 +342,7 @@ fn an_escaping_record_keeps_its_box() {
             }}"
         );
         compare(&src, Some(("SHK-R003", "n == -1")));
-        let found = compile(&src).general_copies();
+        let found = compile(&src, |jit| jit.general_copies());
         assert_eq!(found, usize::from(text == "a return"), "{text}");
     }
 }

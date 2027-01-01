@@ -46,9 +46,10 @@ fn run(test: &str, src: &str, error: Option<&str>) -> [Counts; 2] {
     measure(test, src, error, false, "")
 }
 
-// Keep the record materialized when testing its reuse token specifically.
+// Keep the record materialized when testing its reuse token specifically:
+// without `composite-calls`, it also crosses private boundaries in its box.
 fn boxed(test: &str, src: &str, error: Option<&str>) -> [Counts; 2] {
-    measure(test, src, error, false, ",escape-analysis")
+    measure(test, src, error, false, ",escape-analysis,composite-calls")
 }
 
 fn measure(

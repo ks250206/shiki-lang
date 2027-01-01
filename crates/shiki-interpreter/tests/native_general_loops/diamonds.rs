@@ -5,7 +5,7 @@ use shiki_interpreter::check;
 use shiki_syntax::parse;
 
 fn selected(src: &str) -> usize {
-    compile(src).selected_branches()
+    compile(src, |jit| jit.selected_branches())
 }
 
 const CRC: &str = "
@@ -268,9 +268,10 @@ fn random_regions_agree_with_the_evaluator() {
             let text = src[error.span.start..error.span.end].to_owned();
             compare(&src, Some((error.code, &text)));
             traps += usize::from(text != "r == -1");
-            let jit = compile(&src);
-            selections += usize::from(jit.selected_branches() > 0);
-            copies += usize::from(jit.general_copies() > 0);
+            let (selected, copied) =
+                compile(&src, |jit| (jit.selected_branches(), jit.general_copies()));
+            selections += usize::from(selected > 0);
+            copies += usize::from(copied > 0);
         }
         (traps, selections, copies)
     };
@@ -373,7 +374,7 @@ fn random_frameless_loops_agree_with_the_evaluator() {
             let text = src[error.span.start..error.span.end].to_owned();
             compare(&src, Some((error.code, &text)));
             traps += usize::from(text != "s == -1");
-            copies += usize::from(compile(&src).general_copies() > 0);
+            copies += usize::from(compile(&src, |jit| jit.general_copies()) > 0);
         }
         (traps, copies)
     };
