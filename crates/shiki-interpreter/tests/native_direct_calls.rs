@@ -1653,6 +1653,40 @@ fn mixed_state_keeps_snapshots_early_returns_and_traps() {
     assert!(new.counts.frame_count < old.counts.frame_count);
 }
 
+/// #1248: a framed join takes a record with one reference out of its box
+/// (#1246), next to records with more (#1245) which cross it in theirs.
+/// Without escape analysis no loop state is split before.
+#[test]
+fn joins_keep_every_owner_of_their_records() {
+    let src = include_str!("fixtures/joined_owners.shiki");
+    let (new, _) = mixed(src);
+    assert_eq!(new.result.as_ref().unwrap_err().code, "SHK-R002");
+    on_big_stack(|| {
+        let ast = parse(src).unwrap();
+        let checked = check(&ast).unwrap();
+        for disable in [
+            "escape-analysis",
+            "inline,escape-analysis",
+            "inline,escape-analysis,slot-compression",
+            "inline,escape-analysis,reuse",
+        ] {
+            let run = native(&checked, disable, NativeOptConfig::all(), true, None);
+            let off = format!("{disable},composite-calls");
+            let boxed = native(&checked, &off, NativeOptConfig::all(), true, None);
+            let c = &run.counts;
+            assert!(c.alloc_count < boxed.counts.alloc_count, "{disable}: {c:?}");
+            assert_eq!(run.output, new.output, "{disable}");
+            assert_eq!(failure(&run.result), failure(&new.result), "{disable}");
+            assert_eq!(c.alloc_count, c.free_count, "{disable}: {c:?}");
+            assert_eq!(
+                c.alloc_count + c.retain_count,
+                c.release_count,
+                "{disable}: {c:?}"
+            );
+        }
+    });
+}
+
 #[test]
 fn mixed_state_needs_no_box_in_a_loop_or_a_call() {
     // Each element takes one call with a mixed argument and a mixed result.

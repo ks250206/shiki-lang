@@ -340,7 +340,7 @@ impl Pass<'_> {
                         {
                             let n = arrived.entry(s.0).or_default();
                             *n += 1;
-                            if *n == self.sizes.preds[s.0].len() {
+                            if *n == self.sizes.preds[s.0].len() && s.0 != start {
                                 work.push((s.0, 0));
                             }
                         }

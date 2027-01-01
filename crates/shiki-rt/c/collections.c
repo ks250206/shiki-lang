@@ -1867,7 +1867,8 @@ static RT_INLINE int append_char(Frame *f, const Site *s, Slot *out) {
   Header *h = a->owner;
   size_t n = a->u.len;
   if (c->kind != CHARACTER || a->kind != TEXT || a->borrowed || !h || !unique(h) ||
-      a->ptr != h->fields || n != buffer(h)->text_len || buffer(h)->capacity - n < 4) return 0;
+      a->ptr != h->fields || n != buffer(h)->text_len ||
+      buffer(h)->capacity < n || buffer(h)->capacity - n < 4) return 0;
   unsigned char *to = (unsigned char *)h->fields + n;
   U x = (U)c->word;
   if (x < 128) { *to = (unsigned char)x; ++n; }
@@ -2262,7 +2263,7 @@ static int trim_text(Frame *f, Slot *a, int kernel, int moved, int loan, Slot *o
   trim_range(*a, side != 2, side != 1, &lo, &hi);
   if (loan || key || (!lo && hi == a->u.len)) {
     *out = loan ? borrow_slot(*a) : moved && !a->borrowed ? take(a) : retain(f, *a);
-    out->ptr = (const char *)out->ptr + lo;
+    if (lo) out->ptr = (const char *)out->ptr + lo;
     out->u.len = hi - lo;
     return 1;
   }

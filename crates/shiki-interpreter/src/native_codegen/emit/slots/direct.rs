@@ -1004,6 +1004,7 @@ impl<M: Module> Slots<'_, '_, M> {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn direct_calls(
         p: &Program<Function>,
         heap_calls: bool,
@@ -1293,7 +1294,7 @@ fn other(x: F64, k: Int) -> W {{ W {{ {values} }} }}",
                     one.as_ref().unwrap(),
                     all.as_ref().unwrap(),
                 );
-                let of = |i: usize| if i % 2 == 0 { F64 } else { I64 };
+                let of = |i: usize| if i.is_multiple_of(2) { F64 } else { I64 };
                 let words: Vec<_> = (0..n).map(of).collect();
                 assert_eq!(make.result.lanes().collect::<Vec<_>>(), words);
                 assert!(!make.registers);
