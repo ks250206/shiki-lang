@@ -147,14 +147,23 @@ pub(super) fn run(p: &mut Program<Function>, physical: bool) -> bool {
 // cumulative debit and the maximum depth apply even to previously cloned code.
 const SITE: usize = 160;
 const CALLER: usize = 320;
-const MODULE: usize = 8192;
 const DEPTH: usize = 6;
+// All copies in a small program may cost this much. A larger one may add SHARE
+// percent of its own cost, so that its modules expand like they do alone
+// (#1253), but never more than HARD_CAP. The loops of the 50 LangArena tasks in
+// one binary need 20 to 30 percent, and 50 is no faster than 40.
+const MODULE: usize = 8192;
+const SHARE: usize = 40;
+const HARD_CAP: usize = 131_072;
 // If the calls of one loop depth exceed the module budget, they expand in this
 // order of price, so that many small copies win over a few large ones.
 const PRICES: [usize; 4] = [SITE / 8, SITE / 4, SITE / 2, usize::MAX];
-// Leave part of the program budget for total leaves in later callers. A single
-// remaining call can block a loop.
-const RESERVE: usize = MODULE / 8;
+// Calls that run once leave this part of the module budget, 1 / RESERVE, for
+// tiny leaves in later callers. Calls in loops may spend it: a single remaining
+// call can block a loop.
+const RESERVE: usize = 8;
+// The work of a tiny leaf, without the literals and fields that it reads.
+const TINY: usize = 8;
 // A specialized leaf debits its caller only for the work that it leaves, so
 // CALLER alone does not bound the copies. One caller adds at most this much.
 const GROWTH: usize = 4 * CALLER;
@@ -250,10 +259,20 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
     if unsuitable(f, config).is_some() {
         return usize::MAX;
     }
+    weigh(f, if expanded_budget(f) { usize::MAX } else { SITE })
+}
+
+/// The size of a function in the units of every budget here: its blocks,
+/// instructions and operands. Above `limit` the exact size does not matter.
+fn weigh(f: &Function, limit: usize) -> usize {
+    weigh_blocks(&f.blocks, limit)
+}
+
+fn weigh_blocks<'a>(blocks: impl IntoIterator<Item = &'a BasicBlock>, limit: usize) -> usize {
     let mut size = 2;
-    for b in &f.blocks {
+    for b in blocks {
         size += 2 + b.params.len() + b.instructions.len();
-        if size > SITE && !expanded_budget(f) {
+        if size > limit {
             break;
         }
         for i in &b.instructions {
@@ -273,6 +292,59 @@ fn cost(f: &Function, config: &OptConfig) -> usize {
         }
     }
     size
+}
+
+/// What all copies in functions of this total cost may cost together. The result
+/// depends on nothing but the program.
+fn module_budget(size: usize) -> usize {
+    (size.saturating_mul(SHARE) / 100).clamp(MODULE, HARD_CAP)
+}
+
+/// The cost of the program and of the standard library. Each budget follows the
+/// code that spends it, except for the prelude: it is part of every program.
+/// Only blocks that can run count, so dead code does not pay for copies.
+fn sizes(p: &Program<Function>) -> [usize; 2] {
+    let mut sizes = [0; 2];
+    for f in p.functions.iter().filter(|f| f.prelude_item().is_none()) {
+        let live = dce::reachable_blocks(f);
+        let blocks = f.blocks.iter().zip(live).filter(|(_, live)| *live);
+        sizes[usize::from(library(f))] += weigh_blocks(blocks.map(|(b, _)| b), usize::MAX);
+    }
+    sizes
+}
+
+/// Whether `f` is one short block that calls nothing. Its copy takes about as
+/// much code as the call and the frame that it replaces.
+fn tiny(f: &Function) -> bool {
+    let [b] = f.blocks.as_slice() else {
+        return false;
+    };
+    let free = |op: &Op| matches!(op, Op::Literal(_) | Op::Field(..));
+    b.unwind.is_none()
+        && matches!(b.terminator.as_ref().unwrap().kind, Exit::Return(_))
+        && weigh(f, SITE / 4) <= SITE / 4
+        && b.instructions.iter().filter(|i| !free(&i.op)).count() <= TINY
+        && b.instructions.iter().all(|i| {
+            !matches!(
+                i.op,
+                Op::Call { .. }
+                    | Op::Handle(..)
+                    | Op::HandleGroup(..)
+                    | Op::Perform(..)
+                    | Op::Closure(..)
+                    | Op::Environment(..)
+                    | Op::MakeDyn { .. }
+            )
+        })
+}
+
+/// What a copy of a tiny leaf adds to its caller. The entry, the return and the
+/// parameters are in `price`, but not in the copy, and the call with its
+/// arguments goes away. Even a free copy costs 1, so that the budget ends.
+fn net(body: &Function, price: usize) -> usize {
+    price
+        .saturating_sub(6 + 2 * body.blocks[0].params.len())
+        .max(1)
 }
 
 // Iterative Kosaraju. Include address-taken targets conservatively, even
@@ -1047,7 +1119,7 @@ struct Visit {
 struct Room {
     /// Work left in the caller.
     budget: usize,
-    /// Copied code, in units of MODULE.
+    /// Copied code, in the units of `cost`.
     growth: usize,
     attempts: usize,
 }
@@ -1063,6 +1135,7 @@ struct Expansion<'a> {
     /// The standard library and the prelude come first in the order. Their
     /// own budget leaves that of the program alone.
     budgets: [usize; 2],
+    limits: [usize; 2],
     /// Whether a call fits its caller, but not the budget of the module.
     pressed: bool,
 }
@@ -1111,13 +1184,15 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
             }
         })
         .collect();
+    let limits = sizes(p).map(module_budget);
     let mut expansion = Expansion {
         config,
         recursive: &recursive,
         costs,
         rooms,
         loops: vec![None; p.functions.len()],
-        budgets: [MODULE; 2],
+        budgets: limits,
+        limits,
         pressed: false,
     };
     if refusal::enabled() {
@@ -1127,17 +1202,18 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
     }
     let visits = expansion.visits(p, &post, &closed);
     let changed = expansion.spend(p, visits);
-    for (name, left) in ["inline-program", "inline-library"]
-        .into_iter()
-        .zip(expansion.budgets)
-    {
-        refusal::budget(name, MODULE - left, MODULE);
+    for (name, k) in [("inline-program", 0), ("inline-library", 1)] {
+        let limit = limits[k];
+        refusal::budget(name, limit - expansion.budgets[k], limit);
     }
     changed
 }
 
+/// Whether `f` is of the standard library, in the spelling of the bridge or of
+/// the Rust frontend. The prelude is apart, also as `std::wasmgc_prelude`.
 fn library(f: &Function) -> bool {
-    f.signature.item.name.starts_with("std.")
+    let name = &f.signature.item.name;
+    (name.starts_with("std.") || name.starts_with("std::")) && f.prelude_item().is_none()
 }
 
 fn shared(f: &Function) -> bool {
@@ -1310,17 +1386,17 @@ impl Expansion<'_> {
         }
         let shared = shared(original);
         let remaining = &mut self.budgets[usize::from(shared)];
+        let reserve = self.limits[usize::from(shared)] / RESERVE;
         let room = &mut self.rooms[caller];
         let mut known = Known::default();
         known.record(p, &original.blocks);
         let mut f = clone_function(original);
         let mut live = dce::reachable_blocks(&f);
-        // Which blocks run in a loop of this caller, for the report only.
-        let mut looped = vec![];
+        // Which blocks run in a loop, either of this caller or of a copy.
+        let mut looped: Vec<_> = loops.iter().map(|&depth| depth > 0).collect();
         if report {
             // This walk sees again what earlier ones of this caller refused.
             refusal::revisit(Pass::Inline, caller);
-            looped.extend(loops.iter().map(|&depth| depth > 0));
             let outside = live.iter().zip(loops.iter());
             let outside: Vec<_> = outside.map(|(live, own)| *live && *own < depth).collect();
             refuse_calls(p, &f, &outside, &looped, unvisited(original));
@@ -1371,17 +1447,18 @@ impl Expansion<'_> {
                         specialize(body, i, &known, &mut room.attempts)
                     };
                     let word_leaf = specialized.is_some() && body.blocks.len() == 1;
-                    let available = if shared || word_leaf {
+                    let tiny = tiny(body);
+                    let available = if shared || word_leaf || tiny || looped[bi] {
                         *remaining
                     } else {
-                        remaining.saturating_sub(RESERVE)
+                        remaining.saturating_sub(reserve)
                     };
                     let frame = specialized.is_none().then_some(id);
-                    let (body, debit, module_debit) = match &specialized {
+                    let (body, debit, copied) = match &specialized {
                         Some((copy, work)) => (copy, *work, cost(copy, self.config).max(*work)),
                         None => (body, price, price),
                     };
-                    if debit > room.budget || module_debit > room.growth {
+                    if debit > room.budget || copied > room.growth {
                         refuse(if debit > room.budget {
                             "caller-budget"
                         } else {
@@ -1389,6 +1466,7 @@ impl Expansion<'_> {
                         });
                         continue;
                     }
+                    let module_debit = if tiny { net(body, copied) } else { copied };
                     if module_debit > available {
                         refuse(if module_debit <= *remaining {
                             "module-reserve"
@@ -1404,14 +1482,17 @@ impl Expansion<'_> {
                     known.record(p, &f.blocks[base..base + body.blocks.len()]);
                     live.extend(dce::reachable_blocks(body));
                     live.push(true);
-                    if report {
-                        // A copy runs as often as its call, or more often.
-                        let outer = looped[bi];
-                        looped.extend(cyclic_blocks(body).into_iter().map(|b| b || outer));
-                        looped.push(outer);
+                    // A copy runs as often as its call, or more often.
+                    let outer = looped[bi];
+                    if outer || body.blocks.len() == 1 {
+                        looped.resize(base + body.blocks.len(), outer);
+                    } else {
+                        let own = self.loops[id.0].get_or_insert_with(|| loop_depths(body).into());
+                        looped.extend(own.iter().map(|&depth| depth > 0));
                     }
+                    looped.push(outer);
                     room.budget -= debit;
-                    room.growth -= module_debit;
+                    room.growth -= copied;
                     *remaining -= module_debit;
                     break;
                 }
@@ -1521,6 +1602,221 @@ fn refuse_calls(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn lowered(src: &str) -> Program<Function> {
+    let ast = shiki_syntax::parse(src).unwrap();
+    let checked = crate::check(&ast).unwrap();
+    crate::ir::lower_checked_to_core(&checked).unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn module_budgets_follow_the_program_up_to_a_cap() {
+    let small = MODULE * 100 / SHARE;
+    assert_eq!(module_budget(0), MODULE);
+    assert_eq!(module_budget(small), MODULE);
+    assert_eq!(module_budget(4 * small), 4 * MODULE);
+    assert_eq!(module_budget(HARD_CAP * 100 / SHARE), HARD_CAP);
+    assert_eq!(module_budget(usize::MAX), HARD_CAP);
+}
+
+#[cfg(test)]
+#[test]
+fn tiny_leaves_are_short_and_call_nothing() {
+    let p = lowered(
+        "struct V { x: Int, y: Int, z: Int }
+         fn inc(x: Int) -> Int { x + 1 }
+         fn same(x: Int) -> Int { x }
+         fn dot(a: V, b: V) -> Int { a.x * b.x + a.y * b.y + a.z * b.z }
+         fn eight(x: Int) -> Int { x + x + x + x + x + x + x + x + x }
+         fn nine(x: Int) -> Int { x + x + x + x + x + x + x + x + x + x }
+         fn wide(x: Int) -> Array[Int] {
+           [x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x]
+         }
+         fn calls(x: Int) -> Int { inc(x) }
+         fn branches(x: Int) -> Int { if x > 1 { x } else { 1 } }
+         fn repeats(x: Int) -> Int { repeats(x) }",
+    );
+    for (name, added) in [
+        ("inc", Some(2)),
+        ("same", Some(1)), // Less than the call, but not free.
+        ("dot", Some(24)),
+        ("eight", Some(22)),
+        ("nine", None),
+        ("wide", None),
+        ("calls", None),
+        ("branches", None),
+        ("repeats", None),
+    ] {
+        let mut all = p.functions.iter();
+        let f = all.find(|f| f.signature.item.name == name).unwrap();
+        assert_eq!(tiny(f).then(|| net(f, weigh(f, SITE))), added, "{name}");
+    }
+}
+
+/// Append a block that no edge enters, with a constant of cost `1 << 16`.
+#[cfg(test)]
+fn push_dead_block(f: &mut Function) -> BlockId {
+    let values = f
+        .blocks
+        .iter()
+        .map(|b| b.params.len() + b.instructions.len());
+    let id = ValueId(values.sum());
+    let span = f.blocks[0].span;
+    f.blocks.push(BasicBlock {
+        span,
+        params: vec![],
+        instructions: vec![Instruction {
+            result: Definition {
+                id,
+                ty: IrTy::String,
+                span,
+            },
+            op: Op::Text("x".repeat(16 << 16)),
+        }],
+        terminator: Some(Terminator {
+            kind: Exit::Unreachable,
+            span,
+        }),
+        unwind: None,
+    });
+    BlockId(f.blocks.len() - 1)
+}
+
+#[cfg(test)]
+#[test]
+fn unreachable_blocks_do_not_raise_the_budget() {
+    let calls = "    s = pick(s)\n".repeat(30);
+    let src = format!(
+        "fn pick(x: Int) -> Int {{ if x > 9 {{ x - 9 }} else {{ x + 1 }} }}
+fn task(x: Int) -> Int {{
+  let mut s = x
+  for _ in 0..<9 {{
+{calls}  }}
+  s
+}}
+"
+    );
+    let build = || {
+        let mut p = lowered(&src);
+        for _ in 1..60 {
+            let copy = clone_function(&p.functions[1]);
+            p.functions.push(copy);
+        }
+        p
+    };
+    let expanded = |mut p: Program<Function>| {
+        let (_, text) = refusal::capture(|| {
+            let scope = refusal::scope(None);
+            assert!(expand(&mut p, &OptConfig::all()));
+            scope.finish();
+        });
+        let r: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let ops = p.functions.iter().flat_map(|f| &f.blocks);
+        let ops = ops.flat_map(|b| &b.instructions);
+        let left = ops.filter(|i| matches!(i.op, Op::Call { .. })).count();
+        (r["budgets"]["inline-program"].clone(), left)
+    };
+    let plain = build();
+    let size = sizes(&plain);
+    let mut dead = build();
+    push_dead_block(&mut dead.functions[1]);
+    verify(&dead).unwrap();
+    assert!(weigh(&dead.functions[1], usize::MAX) > 1 << 16);
+    assert_eq!(sizes(&dead), size);
+    let (budget, left) = expanded(plain);
+    assert_eq!(budget["limit"], MODULE);
+    // The budget decides how many calls expand.
+    assert!(left > 0);
+    assert_eq!(expanded(dead), (budget, left));
+
+    // A copy still pays for the whole body.
+    let mut dead = build();
+    push_dead_block(&mut dead.functions[0]);
+    assert!(cost(&dead.functions[0], &OptConfig::all()) > SITE);
+
+    // A handler can run, although only an unwind edge enters it.
+    let mut handled = build();
+    let f = &mut handled.functions[1];
+    let handler = push_dead_block(f);
+    f.blocks[0].unwind = Some(handler);
+    assert!(sizes(&handled)[0] > size[0] + (1 << 16));
+}
+
+#[cfg(test)]
+#[test]
+fn both_spellings_of_the_standard_library_have_its_budget() {
+    let mut p = lowered("fn large(x: Int) -> Int { x + 1 }");
+    let f = &mut p.functions[0];
+    let block = push_dead_block(f);
+    f.blocks[0].unwind = Some(block);
+    let size = weigh(f, usize::MAX);
+    assert!(module_budget(size) > MODULE);
+    for (name, expected, is_shared) in [
+        ("large", [size, 0], false),
+        ("stdlib::large", [size, 0], false),
+        ("std.numpy::large", [0, size], true),
+        ("std::numpy::large", [0, size], true),
+        ("<prelude>::large", [0, 0], true),
+        ("std::wasmgc_prelude::large", [0, 0], true),
+    ] {
+        p.functions[0].signature.item.name = name.into();
+        let f = &p.functions[0];
+        assert_eq!(sizes(&p), expected, "{name}");
+        assert_eq!(library(f), expected[1] > 0, "{name}");
+        assert_eq!(shared(f), is_shared, "{name}");
+    }
+}
+
+/// However large a program is, its copies stop at the cap, and the work of the
+/// pass grows like the program.
+#[cfg(test)]
+#[test]
+fn giant_programs_stop_at_the_cap() {
+    let steps = "  s = s * 3 + x\n".repeat(60);
+    let calls = "    s = pick(s)\n".repeat(30);
+    let src = format!(
+        "fn pick(x: Int) -> Int {{ if x > 9 {{ x - 9 }} else {{ x + 1 }} }}
+fn task(x: Int) -> Int {{
+  let mut s = x
+  for _ in 0..<9 {{
+{calls}  }}
+{steps}  s
+}}
+"
+    );
+    let mut per_function = vec![];
+    for count in [350, 700, 1400] {
+        let mut p = lowered(&src);
+        for _ in 1..count {
+            let copy = clone_function(&p.functions[1]);
+            p.functions.push(copy);
+        }
+        let size = p.functions.iter().map(|f| weigh(f, usize::MAX)).sum();
+        let blocks =
+            |p: &Program<Function>| p.functions.iter().map(|f| f.blocks.len()).sum::<usize>();
+        let before = blocks(&p);
+        let start = std::time::Instant::now();
+        let (_, text) = refusal::capture(|| {
+            let scope = refusal::scope(None);
+            assert!(expand(&mut p, &OptConfig::all()));
+            scope.finish();
+        });
+        let time = start.elapsed();
+        per_function.push(time.as_secs_f64() / count as f64);
+        println!("{count} functions of cost {size}: {time:?}");
+        let r: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let budget = &r["budgets"]["inline-program"];
+        let [spent, limit] = ["spent", "limit"].map(|k| budget[k].as_u64().unwrap() as usize);
+        assert_eq!(limit, module_budget(size));
+        assert!(limit * 7 / 8 < spent && spent <= limit, "{budget}");
+        assert_eq!(limit == HARD_CAP, count > 350, "{budget}");
+        assert!(blocks(&p) - before < HARD_CAP);
+    }
+    // Quadratic work would take four times as long per function.
+    assert!(per_function[2] < 3.0 * per_function[0], "{per_function:?}");
 }
 
 #[cfg(test)]

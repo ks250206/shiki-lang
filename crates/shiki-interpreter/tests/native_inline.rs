@@ -1,11 +1,12 @@
 //! ADR 0422. Execute precisely the verified AOT graph in the native JIT.
 #![cfg(not(target_family = "wasm"))]
+use serde_json::Value;
 use shiki_interpreter::{
     CALL_DEPTH_LIMIT, check,
     ir::{
         self,
         core::{Function, Op},
-        opt::{OptConfig, OptPass, verify_aot, verify_aot_counted},
+        opt::{OptConfig, OptPass, refusal, verify_aot, verify_aot_counted},
     },
     native_abi,
     native_codegen::{self, jit},
@@ -720,7 +721,7 @@ fn main() effects { Console } {
     );
 }
 
-fn renamed(src: &str, rename: impl Fn(&str) -> Option<String>) -> ir::Program<Function> {
+fn lowered(src: &str, rename: impl Fn(&str) -> Option<String>) -> ir::Program<Function> {
     let ast = parse(src).unwrap();
     let checked = check(&ast).unwrap();
     let mut p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
@@ -729,6 +730,11 @@ fn renamed(src: &str, rename: impl Fn(&str) -> Option<String>) -> ir::Program<Fu
             f.signature.item.name = name;
         }
     }
+    p
+}
+
+fn renamed(src: &str, rename: impl Fn(&str) -> Option<String>) -> ir::Program<Function> {
+    let mut p = lowered(src, rename);
     verify_aot(&mut p, &OptConfig::all()).unwrap();
     p
 }
@@ -783,7 +789,7 @@ fn often(mut x: Int) -> Int {
 
 #[test]
 fn the_standard_library_leaves_the_budget_of_the_program_alone() {
-    let mut src = "fn inc(x: Int) -> Int { x + 1 }\n".to_owned();
+    let mut src = cold_callers(0);
     for n in 0..60 {
         let body = "    x = inc(x)\n".repeat(40);
         src.push_str(&format!(
@@ -791,22 +797,10 @@ fn the_standard_library_leaves_the_budget_of_the_program_alone() {
         ));
     }
     src.push_str("fn later(mut x: Int) -> Int {\n  x = inc(x)\n  inc(x)\n}\n");
-    src.push_str("fn mask(x: Int) -> Int { x & 255 }\nfn last(x: Int) -> Int { mask(mask(x)) }\n");
     let later = |library: bool| {
         let p = renamed(&src, |f| {
             (library && f.starts_with("mix")).then(|| format!("std.numpy::{f}"))
         });
-        // Even after ordinary expansion stops, both total leaves still fit.
-        let last = named(&p, "last");
-        assert_eq!(calls(last), 0);
-        assert_eq!(
-            last.blocks
-                .iter()
-                .flat_map(|b| &b.instructions)
-                .filter(|i| matches!(i.op, Op::NativeCallCheck(_)))
-                .count(),
-            2
-        );
         calls(named(&p, "later"))
     };
     assert_eq!((later(false), later(true)), (2, 0));
@@ -1069,4 +1063,193 @@ fn main() effects {{ Console }} {{
         native_codegen::verified_object(&verified, |_, _| Ok(vec![0])).unwrap()
     };
     assert!(object() == object());
+}
+
+/// The report of a build, and the optimized program.
+fn reported(src: &str, rename: impl Fn(&str) -> Option<String>) -> (Value, ir::Program<Function>) {
+    let mut p = lowered(&format!("{src}fn main() {{}}\n"), rename);
+    let (_, text) = refusal::capture(|| {
+        let verified = verify_aot(&mut p, &OptConfig::all()).unwrap();
+        native_codegen::verified_object(&verified, |_, _| Ok(vec![0])).unwrap()
+    });
+    (serde_json::from_str(&text).unwrap(), p)
+}
+
+/// The calls of `caller`, or of every function, that were refused for `reason`.
+fn refused(r: &Value, caller: Option<&str>, reason: &str, looped: bool) -> u64 {
+    let functions = r["functions"].as_array().unwrap().iter();
+    functions
+        .filter(|f| f["pass"] == "inline" && caller.is_none_or(|name| f["function"] == name))
+        .flat_map(|f| f["refusals"].as_array().unwrap())
+        .filter(|x| x["reason"] == reason && x["loop"] == looped)
+        .map(|x| x["count"].as_u64().unwrap())
+        .sum()
+}
+
+fn program_budget(r: &Value) -> [u64; 2] {
+    ["spent", "limit"].map(|k| r["budgets"]["inline-program"][k].as_u64().unwrap())
+}
+
+/// Like many benchmarks in one binary: each module has a loop over small
+/// helpers, a helper with a loop of its own, and code that runs once.
+fn modules(count: usize) -> String {
+    let mut src = cold_callers(0);
+    src.push_str(
+        "struct Vector { x: F64, y: F64, z: F64 }
+fn dot(a: Vector, b: Vector) -> F64 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn sub(a: Vector, b: Vector) -> Vector { Vector { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+fn array_pop(n: Int) -> Option[Int] { if n > 0 { Some(n - 1) } else { None } }
+",
+    );
+    let once = "  x = inc(x)\n".repeat(8);
+    let steps = "  y = (y * 31 + x) % 1009\n".repeat(40);
+    for n in 0..count {
+        src.push_str(&format!(
+            "fn large{n}(x: Int) -> Int {{
+  let mut y = x
+{steps}  y
+}}
+fn nested{n}(x: Int) -> Int {{
+  let mut s = x
+  for j in 0..<4 {{ s += inc(j) }}
+  s
+}}
+fn hot{n}(n: Int, a: Vector) -> F64 {{
+  let mut s = 0
+  let mut r = 0.0
+  for i in 0..<n {{
+    if let Some(x) = array_pop(i) {{ s += x }}
+    s += nested{n}(i)
+    r += dot(sub(a, Vector {{ x: r, y: 1.0, z: 2.0 }}), a)
+  }}
+  if s > 3 {{ r }} else {{ 0.0 }}
+}}
+fn setup{n}(mut x: Int) -> Int {{
+{once}  large{n}(x)
+}}
+"
+        ));
+    }
+    src
+}
+
+/// Issue #1253: the budget of a module follows the size of the program. With a
+/// fixed one, a program of many modules lost the calls in its loops that each
+/// of its modules expands alone.
+#[test]
+fn many_modules_expand_their_loops_like_one() {
+    let rename = |f: &str| (f == "array_pop").then(|| "<prelude>::array_pop".into());
+    let (one, _) = reported(&modules(1), rename);
+    let (r, p) = reported(&modules(120), rename);
+    assert!(p.functions.len() > 400);
+    assert_eq!(program_budget(&one)[1], 8192);
+    let [spent, limit] = program_budget(&r);
+    // The loops alone need more than the budget of a small program.
+    assert!(
+        8192 < spent && spent <= limit && limit < 131_072,
+        "{spent} of {limit}"
+    );
+    for reason in ["module-reserve", "module-budget"] {
+        assert_eq!(refused(&r, None, reason, true), 0, "{reason}");
+    }
+    for n in [0, 60, 119] {
+        assert_eq!(calls(named(&p, &format!("hot{n}"))), 0);
+        assert_eq!(calls(named(&p, &format!("nested{n}"))), 0);
+    }
+}
+
+/// Code that runs once cannot take the reserve, except for leaves whose copies
+/// are about as small as their calls.
+#[test]
+fn only_tiny_leaves_take_the_reserve_outside_of_loops() {
+    let long = "  y = (y * 31 + x) % 1009\n".repeat(4);
+    let src = format!(
+        "{}struct Vector {{ x: Int, y: Int, z: Int }}
+fn dot(a: Vector, b: Vector) -> Int {{ a.x * b.x + a.y * b.y + a.z * b.z }}
+fn next(x: Int) -> Int {{ x + 1 }}
+fn mask(x: Int) -> Int {{ x & 255 }}
+fn long(x: Int) -> Int {{
+  let mut y = x
+{long}  y
+}}
+fn branch(x: Int) -> Int {{ if x > 2 {{ x }} else {{ 2 }} }}
+fn down(x: Int) -> Int {{ if x > 2 {{ down(x - 1) }} else {{ 2 }} }}
+fn tiny(x: Int, a: Vector) -> Int {{ dot(a, a) + next(mask(x)) }}
+fn longer(x: Int) -> Int {{ long(x) }}
+fn branching(x: Int) -> Int {{ branch(x) }}
+fn recursive(x: Int) -> Int {{ down(x) }}
+",
+        cold_callers(60)
+    );
+    let (r, p) = reported(&src, |_| None);
+    assert_eq!(calls(named(&p, "tiny")), 0);
+    for (caller, reason) in [
+        ("longer", "module-reserve"),
+        ("branching", "module-reserve"),
+        ("recursive", "recursive"),
+    ] {
+        assert_eq!(calls(named(&p, caller)), 1, "{caller}");
+        assert_eq!(refused(&r, Some(caller), reason, false), 1, "{caller}");
+    }
+    // The mask still checks its own depth in the frame of its caller.
+    let tiny = named(&p, "tiny")
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions);
+    let checks = tiny.filter(|i| matches!(i.op, Op::NativeCallCheck(_)));
+    assert_eq!(checks.count(), 1);
+    let [spent, limit] = program_budget(&r);
+    assert!(spent <= limit * 7 / 8 + 40, "{spent} of {limit}");
+}
+
+/// The copies of a tiny leaf cost little, but not nothing.
+#[test]
+fn tiny_leaves_cannot_grow_without_bound() {
+    let body = "  x = next(x)\n".repeat(100);
+    let mut src = "fn next(x: Int) -> Int { x + 1 }\n".to_owned();
+    for n in 0..40 {
+        src.push_str(&format!("fn f{n}(mut x: Int) -> Int {{\n{body}  x\n}}\n"));
+    }
+    let (r, p) = reported(&src, |_| None);
+    // No caller takes more than its own budget.
+    for n in 0..40 {
+        let left = calls(named(&p, &format!("f{n}")));
+        assert!((50..100).contains(&left), "{left}");
+    }
+    let [spent, limit] = program_budget(&r);
+    assert!(0 < spent && spent <= limit, "{spent} of {limit}");
+}
+
+/// Calls in loops spend the whole budget, and those outside of them leave the
+/// reserve.
+#[test]
+fn only_calls_in_loops_take_the_reserve() {
+    let (r, _) = reported(&cold_callers(60), |_| None);
+    let [spent, limit] = program_budget(&r);
+    assert!(
+        (limit * 3 / 4..=limit * 7 / 8).contains(&spent),
+        "{spent} of {limit}"
+    );
+    assert!(refused(&r, None, "module-reserve", false) > 0);
+    assert_eq!(refused(&r, None, "module-budget", false), 0);
+
+    let mut src = cold_callers(0);
+    let body = "    x = inc(x)\n".repeat(30);
+    for n in 0..60 {
+        src.push_str(&format!(
+            "fn hot{n}(mut x: Int) -> Int {{\n  for _ in 0..<2 {{\n{body}  }}\n  inc(x)\n}}\n"
+        ));
+    }
+    let (r, _) = reported(&src, |_| None);
+    let [spent, limit] = program_budget(&r);
+    assert!(
+        spent > limit * 7 / 8 && spent <= limit,
+        "{spent} of {limit}"
+    );
+    // What is left does not pay for one more copy, and no reserve is involved.
+    assert_eq!(refused(&r, None, "module-reserve", true), 0);
+    assert!(refused(&r, None, "module-budget", true) > 0);
+    // The calls behind the loops yield.
+    let cold = ["module-reserve", "module-budget"].map(|reason| refused(&r, None, reason, false));
+    assert!(cold.iter().sum::<u64>() > 0, "{cold:?}");
 }
