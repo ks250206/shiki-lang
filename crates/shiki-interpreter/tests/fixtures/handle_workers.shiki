@@ -1,0 +1,31 @@
+// #1254: threads read and extend one record of containers at the same time.
+enum Tree { Leaf, Node(Tree, Int, Tree) }
+struct Desk { index: Map[Int, String], seen: Set[Int], tree: Tree, names: Array[String], n: Int }
+fn sum(t: Tree) -> Int { match t { Leaf => 0, Node(l, v, r) => sum(l) + v + sum(r) } }
+impl Desk {
+  fn note(self: Self, i: Int) -> Self {
+    Desk { index: self.index.insert(i % 7, self.names[i % 2]), seen: self.seen.insert(i % 11), tree: Tree.Node(self.tree, i % 3, self.tree), names: self.names, n: self.n + sum(self.tree) % 5 }
+  }
+  fn all(self: Self, xs: Array[Int]) -> Self {
+    let mut s = self
+    for x in xs { s = Desk { index: s.index, seen: s.seen.insert(x), tree: s.tree, names: s.names.push("x" + x.to_string()), n: s.n + x } }
+    s
+  }
+}
+fn work(d: Desk, i: Int, xs: Array[Int]) -> (Int, Desk) {
+  let mut s = d
+  for k in 0..<4 { s = s.note(i + k).all(xs) }
+  (s.n + s.index.len() * 10 + s.seen.len() + s.names.len(), if i % 2 == 0 { s } else { d })
+}
+fn main() effects { Console } {
+  let m: Map[Int, String] = Map.new()
+  let s: Set[Int] = Set.new()
+  let d = Desk { index: m.insert(1, "one"), seen: s.insert(2), tree: Tree.Node(Tree.Leaf, 1, Tree.Leaf), names: ["a" + "b", "c"], n: 0 }
+  let mut src: Array[Int] = []
+  for i in 0..<512 { src = src.push(i) }
+  let out = src.par_map(fn(i) { work(d, i, [i % 3, 4]) })
+  let mut t = 0
+  for (n, e) in out { t = (t * 31 + n + e.seen.len() + e.index.len()) % 1000003 }
+  println((t, d.index, d.seen, d.tree, d.names))
+  println(1 / (d.n * t))
+}

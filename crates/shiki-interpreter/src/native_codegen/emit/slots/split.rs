@@ -3,8 +3,9 @@
 //! [`fields::select`] needs every producer and consumer of a flow to agree, so
 //! a single escape boxes the whole flow. This pass finds the largest flows
 //! which can leave their boxes and rewrites the Core around them before the
-//! ownership plan is made. Every definition becomes one value per scalar or
-//! array inside, and a record is built again only where something needs one:
+//! ownership plan is made. Every definition becomes one value per scalar, array
+//! or opaque handle inside ([`fields::leaf`]), and a record is built again only
+//! where something needs one:
 //!
 //! - in front of a direct call or a return of the flow. Such a record has no
 //!   other use, so it crosses the call in registers and stack words.
@@ -17,6 +18,10 @@
 //! ([`Value::fresh`]). Such a saving follows the value through joins, calls and
 //! storage reuse, and no path may spend it twice ([`torn`]). The rewritten
 //! program therefore trades allocations one for one or saves them.
+//!
+//! A constructor can also fail, if its value nests too deep. Where the types
+//! and the code around it do not rule that out, a record which nobody reads
+//! stays in its place ([`depth`]). It costs neither a box nor a reference.
 use super::*;
 use crate::ir::{
     FieldId,
@@ -26,7 +31,7 @@ use crate::ir::{
         visit_op_values_mut,
     },
 };
-use fields::Fields;
+use fields::{Fields, children};
 use std::cell::LazyCell;
 
 type Node = (usize, ValueId);
@@ -88,6 +93,9 @@ struct Value {
     /// Some path would build two boxes for one definition. The values behind
     /// this one cannot rely on its saving.
     torn: bool,
+    /// A lent parameter, which some caller has to hold without a box already,
+    /// or a new result, which some caller has to use without one. See [`solve`].
+    strict: bool,
     /// Connected to the parameter or the result of a direct call.
     useful: bool,
 }
@@ -95,16 +103,6 @@ struct Value {
 type Values = BTreeMap<Node, Value>;
 /// Each attempt excludes the functions that the last one relied on in vain.
 const ATTEMPTS: usize = 6;
-
-fn child_types(p: &Program<Function>, ty: &IrTy) -> Vec<IrTy> {
-    let IrTy::Adt(id, args) = ty else {
-        return vec![];
-    };
-    let Shape::Record(fields) = &p.adts[id.0].shape else {
-        return vec![];
-    };
-    fields.iter().map(|f| ir::subst(&f.ty, args)).collect()
-}
 
 /// The blocks of every function that its entry reaches, in their order. The
 /// verifier accepts others, whose uses must not decide about a flow.
@@ -173,6 +171,7 @@ fn collect(
     plans: &[abi::Frame],
     live: &[Vec<usize>],
     direct: &dyn Fn(usize) -> bool,
+    framed: &dyn Fn(usize) -> bool,
     closed: &BTreeSet<usize>,
 ) -> Values {
     let mut shapes = BTreeMap::<IrTy, Option<Fields>>::new();
@@ -224,7 +223,13 @@ fn collect(
             implicit[h.0] = f.blocks[h.0].params.len();
         }
         let caught = caught(f, &live[n]);
-        let mut add = |d: &Definition, kind, at| {
+        // `self -> Self` hands the state back to a caller that gave it up.
+        let state = f.blocks.first().is_some_and(|b| {
+            let owned =
+                |d: &Definition| !plan.accepts_pin(d.id) && holds(p, &f.signature.result, &d.ty);
+            b.params.iter().any(owned)
+        });
+        let mut add = |d: &Definition, kind, at, strict| {
             let shape = if d.id == RESULT {
                 Fields::of(p, &d.ty).ok()
             } else {
@@ -256,6 +261,7 @@ fn collect(
                     lends: false,
                     gives: kind == Kind::Param && !boxes.contains(&n),
                     torn: false,
+                    strict: strict && !shape.scalar(),
                     useful: false,
                 };
                 values.insert((n, d.id), value);
@@ -264,14 +270,13 @@ fn collect(
         for &bi in &live[n] {
             let b = &f.blocks[bi];
             for (k, d) in b.params.iter().enumerate() {
+                // A box which the caller keeps costs one pointer. Without it,
+                // every call would retain each owner inside.
+                let lent = bi == 0 && plan.accepts_pin(d.id);
                 let kind = if caught.contains(&d.id) {
                     Kind::Boxed
                 } else if bi == 0 {
-                    // A box which the caller keeps costs one pointer. Without
-                    // it, every call would retain each owner inside.
-                    let lent = plan.accepts_pin(d.id)
-                        && Fields::of(p, &d.ty).is_ok_and(|shape| !shape.scalar());
-                    if direct(n) && !lent {
+                    if direct(n) && !(lent && boxes.contains(&n)) {
                         Kind::Param
                     } else {
                         Kind::Boxed
@@ -281,7 +286,7 @@ fn collect(
                 } else {
                     Kind::Join
                 };
-                add(d, kind, (bi, 0));
+                add(d, kind, (bi, 0), lent);
             }
             for (at, i) in b.instructions.iter().enumerate() {
                 let kind = match i.op {
@@ -294,7 +299,7 @@ fn collect(
                     } if direct(id.0) && open(id.0) => Kind::Call,
                     _ => Kind::Boxed,
                 };
-                add(&i.result, kind, (bi, at + 1));
+                add(&i.result, kind, (bi, at + 1), false);
             }
             if let Exit::Return(v) = b.terminator.as_ref().unwrap().kind
                 && direct(n)
@@ -305,7 +310,7 @@ fn collect(
                     span: f.signature.item.span,
                 };
                 if plan.values.get(&v) == Some(&Repr::BoxedAdt) {
-                    add(&d, Kind::Result, (bi, 0));
+                    add(&d, Kind::Result, (bi, 0), framed(n) && !state);
                 }
             }
         }
@@ -317,6 +322,10 @@ fn collect(
 /// Connect every use to the value that it flows into.
 fn link(p: &Program<Function>, plans: &[abi::Frame], live: &[Vec<usize>], values: &mut Values) {
     let mut links: Vec<(Node, Site, Option<Node>)> = vec![];
+    // An opaque field holds the box of a record. To store one is to box it, and
+    // to read one leaves the parent alone, like the read of a scalar.
+    let opaque =
+        |values: &Values, v: Node, k: FieldId| values.get(&v).is_some_and(|v| !v.shape.nests(k.0));
     for (n, f) in p.functions.iter().enumerate() {
         if values.range((n, ValueId(0))..=(n, RESULT)).next().is_none() {
             continue;
@@ -339,10 +348,17 @@ fn link(p: &Program<Function>, plans: &[abi::Frame], live: &[Vec<usize>], values
                 let dst = (n, i.result.id);
                 match &i.op {
                     Op::Record(fields) => {
-                        links.extend(fields.iter().map(|&(_, v)| ((n, v), site, Some(dst))));
+                        links.extend(fields.iter().map(|&(k, v)| {
+                            let parent = (!opaque(values, dst, k)).then_some(dst);
+                            ((n, v), site, parent)
+                        }));
                     }
                     Op::Field(v, k) => {
-                        if let Some(d) = values.get_mut(&dst) {
+                        if opaque(values, (n, *v), *k) {
+                            if let Some(d) = values.get_mut(&dst) {
+                                (d.kind, d.member, d.fresh) = (Kind::Boxed, false, false);
+                            }
+                        } else if let Some(d) = values.get_mut(&dst) {
                             d.child = Some(k.0);
                             links.push(((n, *v), site, Some(dst)));
                         }
@@ -565,6 +581,20 @@ fn solve(p: &Program<Function>, values: &mut Values) {
         };
         let source = match v.kind {
             Kind::Call | Kind::Field => v.producers.iter().all(member) && !v.producers.is_empty(),
+            // To take a box with owners apart costs more than to pass it, so
+            // some caller has to keep the record unboxed already. Recursive
+            // calls cannot tell, they would only vouch for themselves.
+            Kind::Param if v.strict => v.producers.iter().any(|k| k.0 != key.0 && member(k)),
+            // The frame of the callee can as well build the box which all of
+            // its callers need right away.
+            Kind::Result if v.strict => v.uses.iter().any(|(_, d)| {
+                let Some(d) = d.map(|d| &values[&d]) else {
+                    return false;
+                };
+                let inside = |u: &Option<Node>| u.is_some_and(|u| member(&u));
+                let here = |site: &Site| site.0 == d.at.0;
+                !d.uses.iter().any(|(site, u)| here(site) && !inside(u))
+            }),
             _ => true,
         };
         let next = v.member && source && (!needs || fresh);
@@ -679,6 +709,10 @@ struct Edit<'a> {
     defs: BTreeMap<ValueId, (&'a Op, shiki_syntax::Span)>,
     lanes: BTreeMap<ValueId, Vec<ValueId>>,
     boxes: BTreeMap<(ValueId, usize), ValueId>,
+    /// The constructors that have to check the depth of their value.
+    deep: depth::Checks,
+    /// The members whose boxes are known.
+    placed: BTreeSet<ValueId>,
     next: usize,
     code: Code,
 }
@@ -711,9 +745,9 @@ impl Edit<'_> {
 
     /// Read every scalar below `src`.
     fn unpack(&mut self, at: (usize, usize, u8), ty: &IrTy, src: ValueId, out: &mut &[ValueId]) {
-        for (k, ty) in child_types(self.p, ty).into_iter().enumerate() {
+        for (k, (ty, nested)) in children(self.p, ty).into_iter().enumerate() {
             let op = Op::Field(src, FieldId(k));
-            if matches!(ty, IrTy::Adt(..)) {
+            if nested {
                 let child = self.id();
                 self.emit(at, child, ty.clone(), op);
                 self.unpack(at, &ty, child, out);
@@ -726,9 +760,16 @@ impl Edit<'_> {
     }
 
     fn pack(&mut self, at: (usize, usize, u8), ty: &IrTy, lanes: &mut &[ValueId]) -> ValueId {
+        let op = self.record(at, ty, lanes);
+        let id = self.id();
+        self.emit(at, id, ty.clone(), op);
+        id
+    }
+
+    fn record(&mut self, at: (usize, usize, u8), ty: &IrTy, lanes: &mut &[ValueId]) -> Op {
         let mut fields = vec![];
-        for (k, ty) in child_types(self.p, ty).into_iter().enumerate() {
-            let v = if matches!(ty, IrTy::Adt(..)) {
+        for (k, (ty, nested)) in children(self.p, ty).into_iter().enumerate() {
+            let v = if nested {
                 self.pack(at, &ty, lanes)
             } else {
                 let (&v, rest) = lanes.split_first().unwrap();
@@ -737,15 +778,15 @@ impl Edit<'_> {
             };
             fields.push((FieldId(k), v));
         }
-        let id = self.id();
-        self.emit(at, id, ty.clone(), Op::Record(fields));
-        id
+        Op::Record(fields)
     }
 
-    /// A scalar operand, which may have been a field of a member.
+    /// An operand with a place of its own, which may have been a leaf of a
+    /// member.
     fn scalar(&mut self, v: ValueId) -> ValueId {
         if let Some(&(&Op::Field(x, k), _)) = self.defs.get(&v)
             && self.inside(x)
+            && !self.value(x).unwrap().shape.nests(k.0)
         {
             let at = self.value(x).unwrap().shape.leaf_range(k.0).unwrap().start;
             return self.lanes(x)[at];
@@ -765,8 +806,10 @@ impl Edit<'_> {
                 let mut fields = fields.clone();
                 fields.sort_by_key(|f| f.0.0);
                 let mut out = vec![];
-                for (_, x) in fields {
-                    if self.inside(x) {
+                for (k, x) in fields {
+                    if !shape.nests(k.0) {
+                        out.push(self.plain(at.0, x));
+                    } else if self.inside(x) {
                         out.extend(self.lanes(x));
                     } else if self.value(x).is_some() {
                         // In front of the constructor.
@@ -794,6 +837,7 @@ impl Edit<'_> {
         let value = self.value(v).unwrap();
         let (n, ty) = (value.shape.leaves(), value.ty.clone());
         let ids = self.ids(n);
+        let v = self.scalar(v);
         self.unpack(at, &ty, v, &mut ids.as_slice());
         ids
     }
@@ -812,16 +856,15 @@ impl Edit<'_> {
 
     /// Build a member anew. A constructor keeps the boxes of its children.
     fn rebuild(&mut self, at: (usize, usize, u8), v: ValueId) -> ValueId {
-        let ty = self.value(v).unwrap().ty.clone();
+        let value = self.value(v).unwrap();
+        let (ty, shape, block) = (value.ty.clone(), value.shape, value.at.0);
         if let Some(&(Op::Record(fields), _)) = self.defs.get(&v) {
             let mut out = vec![];
             for &(k, x) in fields {
-                let x = if self.inside(x) {
+                let x = if shape.nests(k.0) && self.inside(x) {
                     self.rebuild(at, x)
-                } else if self.value(x).is_some() {
-                    x
                 } else {
-                    self.scalar(x)
+                    self.plain(block, x)
                 };
                 out.push((k, x));
             }
@@ -837,6 +880,9 @@ impl Edit<'_> {
     /// the paths without one, as long as no path reaches two of them for one
     /// definition. Otherwise build it where the original was.
     fn place(&mut self, v: ValueId) {
+        if !self.placed.insert(v) {
+            return;
+        }
         let value = self.value(v).unwrap();
         let (kind, at) = (value.kind, value.at);
         let mut first = BTreeMap::new();
@@ -870,9 +916,9 @@ impl Edit<'_> {
     /// The operand of any other use.
     fn plain(&mut self, block: usize, v: ValueId) -> ValueId {
         if self.inside(v) {
+            // The lanes of a parent can ask for the box of an opaque field.
+            self.place(v);
             self.boxes[&(v, block)]
-        } else if self.value(v).is_some() {
-            v
         } else {
             self.scalar(v)
         }
@@ -945,14 +991,22 @@ impl Edit<'_> {
             for (at, mut i) in instructions.into_iter().enumerate() {
                 let dropped = match &i.op {
                     Op::Record(_) => self.inside(i.result.id),
-                    // A child outside of the flow comes out of a real box.
-                    Op::Field(v, _) => {
+                    // A child outside of the flow comes out of a real box,
+                    // unless it is one.
+                    Op::Field(v, k) => {
                         let child = self.value(i.result.id);
-                        self.inside(*v) && child.is_none_or(Value::inside)
+                        self.inside(*v)
+                            && (child.is_none_or(Value::inside)
+                                || !self.value(*v).unwrap().shape.nests(k.0))
                     }
                     _ => false,
                 };
                 if dropped {
+                    if self.deep.contains_key(&i.result.id) {
+                        let lanes = self.lanes(i.result.id);
+                        i.op = self.record((bi, at, 2), &i.result.ty, &mut lanes.as_slice());
+                        kept.push((at, i));
+                    }
                     continue;
                 }
                 if let Op::Call {
@@ -1034,12 +1088,19 @@ impl Edit<'_> {
     }
 }
 
+/// Whether the lanes of `ty` contain those of a record `part`.
+fn holds(p: &Program<Function>, ty: &IrTy, part: &IrTy) -> bool {
+    let inside = |(ty, nested): (IrTy, bool)| nested && holds(p, &ty, part);
+    matches!(part, IrTy::Adt(..)) && ty == part || children(p, ty).into_iter().any(inside)
+}
+
 fn leaves(p: &Program<Function>, ty: &IrTy, out: &mut Vec<IrTy>) {
-    if !matches!(ty, IrTy::Adt(..)) {
-        out.push(ty.clone());
-    }
-    for ty in child_types(p, ty) {
-        leaves(p, &ty, out);
+    for (ty, nested) in children(p, ty) {
+        if nested {
+            leaves(p, &ty, out);
+        } else {
+            out.push(ty);
+        }
     }
 }
 
@@ -1081,11 +1142,13 @@ fn attempt(
 ) -> (Option<Program<Function>>, Vec<Crossing>) {
     let direct =
         |n: usize| !opaque.contains(&n) && calls[n].as_ref().is_ok_and(|c| c.accepts_fields());
+    // A function with a frame keeps it behind a private boundary.
+    let framed = |n: usize| calls[n].as_ref().map_or(true, |c| c.framed.is_some());
     let live = reached(p);
-    let mut values = collect(p, plans, &live, &direct, closed);
+    let mut values = collect(p, plans, &live, &direct, &framed, closed);
     solve(p, &mut values);
     let edited: Vec<_> = (0..p.functions.len())
-        .filter(|&n| needed(&values, n, !direct(n)))
+        .filter(|&n| needed(&values, n, framed(n) || !direct(n)))
         .collect();
     let assumed = values
         .iter()
@@ -1137,6 +1200,8 @@ fn attempt(
             defs,
             lanes: BTreeMap::new(),
             boxes: BTreeMap::new(),
+            deep: depth::checks(p, f, |v| values.get(&(n, v)).is_some_and(Value::inside)),
+            placed: BTreeSet::new(),
             next,
             code: Code::new(),
         };

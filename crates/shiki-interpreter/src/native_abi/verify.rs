@@ -464,7 +464,7 @@ pub fn verify_repr_plan(program: &Verified<'_>, plan: &Plan, option_repr: bool) 
                         };
                         if !is_builtin_option_adt(adt)
                             || args.len() != 1
-                            || inline_scalar(program, &args[0]).is_none()
+                            || inline_scalar(program.program(), &args[0]).is_none()
                             || repr.mode(false) != PassMode::Immediate
                         {
                             return Err("invalid inline option payload");
@@ -479,8 +479,8 @@ pub fn verify_repr_plan(program: &Verified<'_>, plan: &Plan, option_repr: bool) 
                         };
                         if !is_builtin_result_adt(adt)
                             || args.len() != 2
-                            || inline_scalar(program, &args[0]).is_none()
-                            || inline_scalar(program, &args[1]).is_none()
+                            || inline_scalar(program.program(), &args[0]).is_none()
+                            || inline_scalar(program.program(), &args[1]).is_none()
                             || repr.mode(false) != PassMode::Immediate
                         {
                             return Err("invalid inline result payload");
@@ -493,9 +493,9 @@ pub fn verify_repr_plan(program: &Verified<'_>, plan: &Plan, option_repr: bool) 
                         let Some(adt) = adts.get(id.0) else {
                             return Err("unknown adt");
                         };
-                        let ok_valid = inline_scalar(program, &args[0]).is_some()
+                        let ok_valid = inline_scalar(program.program(), &args[0]).is_some()
                             || is_non_null_heap_payload(program, &args[0]);
-                        let err_valid = inline_scalar(program, &args[1]).is_some()
+                        let err_valid = inline_scalar(program.program(), &args[1]).is_some()
                             || is_non_null_heap_payload(program, &args[1]);
                         if !is_builtin_result_adt(adt)
                             || args.len() != 2

@@ -38,7 +38,13 @@ impl Flow {
     /// `handlers` holds the target of the failure path of each block. A loop
     /// prologue adds some to those of Core, see
     /// [`crate::ir::split_dominators_with`].
-    pub(super) fn new(f: &Function, map: &SlotMap, handlers: &[Option<ir::BlockId>]) -> Self {
+    /// `loaded` tells whether the arguments of `f` are all in their Slots.
+    pub(super) fn new(
+        f: &Function,
+        map: &SlotMap,
+        handlers: &[Option<ir::BlockId>],
+        loaded: bool,
+    ) -> Self {
         let traps: Vec<_> = handlers
             .iter()
             .enumerate()
@@ -73,8 +79,12 @@ impl Flow {
             stack.push((n, true));
             stack.extend(children[n].iter().map(|&c| (c, false)));
         }
-        // The prologue loads every parameter of the first block.
+        // The prologue loads every parameter of the first block, unless they
+        // arrived in registers.
         let mut delivered: Vec<_> = f.blocks.iter().map(|b| b.params.len()).collect();
+        if !loaded {
+            delivered[0] = 0;
+        }
         for b in &f.blocks {
             let mut edge = |e: &Edge| {
                 let n = &mut delivered[e.target.0];

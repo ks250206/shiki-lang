@@ -1530,7 +1530,11 @@ fn generate_internal<M: Module>(
             }
         }
         for call in calls {
-            rt.exclusions.push(call.as_ref().err().cloned());
+            // A private boundary explains the frame behind it.
+            rt.exclusions.push(
+                call.as_ref()
+                    .map_or_else(|e| Some(e.clone()), |c| c.framed.clone()),
+            );
             rt.direct.push(call.ok());
         }
         // A direct method can also be address-taken. Emit its verified

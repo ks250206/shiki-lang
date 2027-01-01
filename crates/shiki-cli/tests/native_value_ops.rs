@@ -11,6 +11,11 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "../../shiki-interpreter/tests/native_cases/cells.rs"]
+mod cells;
+#[path = "../../shiki-interpreter/tests/native_cases/depths.rs"]
+mod depths;
+
 const PROGRAM: &str = r#"enum Color { Red, Green }
 struct Item { name: String, color: Color, size: Option[Int] }
 struct Box { items: Array[Item], first: Item }
@@ -217,11 +222,13 @@ fn execute(dir: &Path, flags: &[&str]) -> (Option<i32>, String, String) {
         .current_dir(dir)
         .args(["-std=c99", "-DSHIKI_EXPECTED_ABI=4"])
         .args(flags)
-        .args(["program.o", "runtime.c", "-lm", "-o"])
+        .args(["program.o", "runtime.c", "-lm", "-lpthread", "-o"])
         .arg(&exe));
     let out = Command::new(&exe)
         .env("SHIKI_BACKTRACE", "full")
         .env("SHIKI_NATIVE_COUNTS", "1")
+        // Threads take part from the first element on.
+        .env("SHIKI_DATA_GRAIN_NS", "0")
         .output()
         .unwrap();
     (
@@ -350,16 +357,18 @@ fn aggregates(flags: &[&str]) {
 
 /// The object with every pass agrees with the evaluator, and with the object
 /// without `passes`, which allocates more unless `boxes` is off.
-fn compare(src: &str, passes: &str, flags: &[&str], boxes: bool) {
-    let ast = shiki_syntax::parse(src).unwrap();
+/// Returns what the former wrote to stderr.
+fn compare(src: &str, passes: &str, flags: &[&str], boxes: bool) -> String {
+    let ast = cells::load(src);
     let checked = check(&ast).unwrap();
     let mut expected = vec![];
     let error = checked.run(&mut expected).unwrap_err();
-    let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let core = cells::Seed::new(src).core();
     let sources = vec![("main.shiki", src); core.source_file_count];
     let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
     let tmp = tempfile::tempdir().unwrap();
     let mut seen = vec![];
+    let mut last = String::new();
     for (name, disable) in [("off", passes), ("on", "")] {
         let dir = tmp.path().join(name);
         emit_without(&dir, &input, ("SHIKI_OPT_DISABLE", disable));
@@ -369,8 +378,10 @@ fn compare(src: &str, passes: &str, flags: &[&str], boxes: bool) {
         assert!(stderr.contains(error.code), "{stderr}");
         assert!(!stderr.contains("runtime error"), "{stderr}");
         seen.push(balanced(&stderr));
+        last = stderr;
     }
     assert!(!boxes || seen[1] < seen[0], "{seen:?}");
+    last
 }
 
 #[test]
@@ -403,6 +414,137 @@ fn split_states_agree_under_sanitizers() {
     ];
     for passes in ["rc-elision,composite-calls", "reuse", "dce,inline"] {
         compare(STATES, passes, &flags, false);
+    }
+}
+
+/// Issue #1254: containers, cells and boxed values in records without a box.
+const HANDLES: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_fields.shiki");
+const WORKERS: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_workers.shiki");
+
+#[test]
+fn split_handles_agree_in_objects() {
+    compare(HANDLES, "composite-calls", &["-O2"], true);
+}
+
+/// The first recursion has no Slot frame, the second one keeps it for its loop
+/// behind a private boundary. Both reach the depth limit on the main stack.
+#[test]
+fn deep_recursion_with_handles_fits_the_native_stack() {
+    for (name, work) in [
+        (
+            "down",
+            "s = Desk { index: s.index, names: s.names, x: s.x, n: s.n + n }",
+        ),
+        (
+            "fill",
+            "for r in [0, 1] { s = Desk { index: s.index.insert(r, n), names: s.names, x: s.x, n: s.n + r } }",
+        ),
+    ] {
+        let program = format!(
+            "struct Desk {{ index: Map[Int, Int], names: Array[String], x: F64, n: Int }}
+fn {name}(d: Desk, n: Int) -> Desk effects {{ Console }} {{
+  if n == 0 {{ return d }}
+  let mut s = d
+  {work}
+  let r = {name}(s, n - 1)
+  if n % 50000 == 3 {{ println(r.index) }}
+  Desk {{ index: r.index, names: r.names, x: r.x * 0.5, n: r.n % 1009 + n }}
+}}
+fn main() effects {{ Console }} {{
+  let m: Map[Int, Int] = Map.new()
+  for n in [5, 1000000] {{
+    let d = {name}(Desk {{ index: m, names: [\"a\"], x: 1.0, n: 0 }}, n)
+    println((d.index, d.names, d.x, d.n))
+  }}
+}}
+"
+        );
+        // The evaluator needs more than the program.
+        let front = std::thread::Builder::new().stack_size(256 << 20);
+        let run = move || compare(&program, "composite-calls", &["-O2"], true);
+        front.spawn(run).unwrap().join().unwrap();
+    }
+}
+
+/// The same for the arguments beside the record: a recursion without the stack
+/// for them has no private boundary.
+#[test]
+fn deep_recursion_with_wide_arguments_fits_the_native_stack() {
+    std::thread::scope(|scope| {
+        for options in [1, 2, 4, 10] {
+            let front = std::thread::Builder::new().stack_size(256 << 20);
+            let run = move || {
+                let program = depths::wide(options, 1_000_000);
+                compare(&program, "composite-calls", &["-O2"], false);
+            };
+            front.spawn_scoped(scope, run).unwrap();
+        }
+    });
+}
+
+/// The evaluator, the boxed and the unboxed program stop at one constructor.
+fn depth_limits(flags: &[&str]) {
+    let mut cases = depths::fields();
+    cases.extend(depths::carried());
+    cases.extend([
+        depths::nested([99_997, 99_998], "Outer { a: i, n"),
+        depths::nested([5, 99_999], "Inner { items: t, k"),
+        depths::row(),
+        depths::unread(),
+    ]);
+    std::thread::scope(|scope| {
+        for case in cases {
+            let front = std::thread::Builder::new().stack_size(256 << 20);
+            let run = move || {
+                let stderr = compare(&case.program, "composite-calls", flags, false);
+                let (line, column) = case.position();
+                let at = format!("main.shiki:{line}:{column}: error[SHK-R005]");
+                assert!(stderr.contains(&at), "{} {at}: {stderr}", case.name);
+            };
+            front.spawn_scoped(scope, run).unwrap();
+        }
+    });
+}
+
+#[test]
+fn constructors_without_a_box_stop_at_the_depth_limit() {
+    depth_limits(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn constructors_without_a_box_stop_under_sanitizers() {
+    depth_limits(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn split_handles_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    for passes in ["rc-elision,composite-calls", "reuse", "dce,inline"] {
+        compare(HANDLES, passes, &flags, false);
+    }
+    compare(WORKERS, "composite-calls", &flags, false);
+}
+
+#[test]
+#[ignore = "requires ThreadSanitizer"]
+fn split_handles_agree_across_threads() {
+    for program in [HANDLES, WORKERS] {
+        compare(
+            program,
+            "composite-calls",
+            &["-O1", "-fsanitize=thread"],
+            false,
+        );
     }
 }
 

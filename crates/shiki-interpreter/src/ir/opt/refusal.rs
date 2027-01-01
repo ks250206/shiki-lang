@@ -597,14 +597,28 @@ fn main() {
 ";
 
     /// Only records of scalars have lanes, and `Color` is an enum.
+    // `fill` keeps its frame for the loop.
     const TICKET: &str = "
-enum Color { Red, Green, Blue }
-struct Ticket { c: Color, n: Int }
+enum Color { Red, Green, Mix(Color, Color) }
+struct Ticket { c: Color, m: Map[Int, Int], n: Int }
 fn read(t: Ticket, n: Int) -> Int {
     if n == 0 { return t.n }
     read(t, n - 1) + 1
 }
-fn main() { assert read(Ticket { c: Color.Red, n: 3 }, 4) == 7 }
+fn turn(t: Ticket, k: Int) -> Ticket {
+    Ticket { c: Color.Mix(t.c, Color.Green), m: t.m, n: t.n + t.m.get(k).unwrap_or(1) }
+}
+fn fill(t: Ticket, xs: Array[Int]) -> Ticket {
+    let mut s = t
+    for x in xs { s = Ticket { c: s.c, m: s.m.insert(x, s.n), n: s.n + x } }
+    s
+}
+fn main() {
+    let m: Map[Int, Int] = Map.new()
+    let mut t = Ticket { c: Color.Red, m: m, n: 3 }
+    for i in 0..<3 { t = fill(turn(t, i), [i, 2]) }
+    assert read(t, 4) > 7
+}
 ";
 
     const PROBE: &str = "
@@ -799,15 +813,28 @@ fn main() { assert turn(Pair { a: 1, b: 2 }, 3).a == 2 }
     }
 
     #[test]
-    fn a_record_with_an_enum_is_reported() {
+    fn a_record_can_hold_a_handle() {
         let r = report(TICKET);
         assert!(r["passes"]["direct-call"]["accepted"].as_u64().unwrap() > 0);
-        assert!(count(&r, "fields", "read", "not-a-record") > 0, "{r}");
-        let functions = r["functions"].as_array().unwrap().iter();
-        let fields = functions.filter(|f| f["pass"] == "fields");
+        assert!(r["passes"]["fields"]["accepted"].as_u64().unwrap() > 0);
+        let functions = || r["functions"].as_array().unwrap().iter();
+        for name in ["read", "turn", "fill"] {
+            for pass in ["direct-call", "fields"] {
+                let mut f = functions().filter(|f| f["pass"] == pass && f["function"] == name);
+                assert!(
+                    f.any(|f| f["accepted"].as_u64() > Some(0)),
+                    "{name} {pass}: {r}"
+                );
+            }
+            assert_eq!(count(&r, "direct-call", name, "parameter"), 0, "{r}");
+            assert_eq!(count(&r, "fields", name, "boxed-layout"), 0, "{r}");
+            assert_eq!(count(&r, "fields", name, "not-a-record"), 0, "{r}");
+        }
+        // The map and the enums were never candidates themselves.
+        let fields = functions().filter(|f| f["pass"] == "fields");
         let mut subjects = fields.flat_map(|f| f["refusals"].as_array().unwrap());
-        // The enum itself was never a candidate.
-        assert!(subjects.all(|s| s["subject"] == "Ticket"), "{r}");
+        let own = |s: &Value| !s["subject"].as_str().unwrap_or("").contains("WgMap");
+        assert!(subjects.all(|s| own(s) && s["subject"] != "Color"), "{r}");
     }
 
     #[test]

@@ -14,6 +14,7 @@ use cranelift_module::FuncOrDataId;
 
 mod chains;
 mod chunks;
+mod depth;
 mod direct;
 mod early;
 mod fields;
@@ -324,6 +325,8 @@ struct Slots<'a, 'b, M> {
     /// Immediate words of indexed tuples used only by equality.
     tuple_cache: BTreeMap<ValueId, Vec<Value>>,
     fields: fields::Variables,
+    /// What the constructors of these records look at, see [`depth`].
+    depths: depth::Checks,
     returns: Vec<cranelift_frontend::Variable>,
     /// Size of the area that all direct calls of this body share for their
     /// results. `None` gives each call its own, as before #610.
@@ -2058,13 +2061,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     b.append_block_params_for_function_params(start);
     b.switch_to_block(start);
     // The caller and this body read the same plan (#610).
-    let direct = if indirect_entry {
+    let convention = if indirect_entry {
         None
     } else {
         rt.direct[n].clone()
     };
+    let (direct, boundary) = match convention {
+        Some(c) if c.framed.is_some() => (None, Some(c)),
+        c => (c, None),
+    };
+    let private = direct.as_ref().or(boundary.as_ref());
     let mut regs = scalar::registers(&mut b, plan);
-    let indirect = direct.is_none()
+    let indirect = private.is_none()
         && (indirect_entry || rt.indirect_only[n])
         && rt.tracked.is_empty()
         && !rt.adapters.contains_key(&n)
@@ -2074,7 +2082,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let layout = direct.as_ref().and_then(|c| c.heap.as_ref());
     let mut returns = vec![];
     let mut zeros = vec![];
-    if let Some(c) = direct.as_ref().filter(|c| c.registers) {
+    if let Some(c) = private.filter(|c| c.registers) {
         for ty in c.result.lanes() {
             let var = b.declare_var(ty);
             let zero = if ty == F64 {
@@ -2090,18 +2098,17 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let incoming = b.block_params(start).to_vec();
     let ctx = incoming[0];
     let null = b.ins().iconst(ptr, 0);
-    let (parent, call, result, counts) = if direct.as_ref().is_some_and(|d| !d.uniform()) {
+    let (parent, call, result, counts) = if let Some(c) = private.filter(|c| !c.uniform()) {
         let counts = if rt.instrument {
             *incoming.last().unwrap()
-        } else if layout.is_some() {
+        } else if c.has_parent() {
             // Runtime RC counters can be requested independently of CLIF
             // instrumentation, including by the JIT.
             b.ins().load(I64, MemFlagsData::new(), incoming[1], 16)
         } else {
             null
         };
-        let c = direct.as_ref().unwrap();
-        let parent = if layout.is_some() { incoming[1] } else { null };
+        let parent = if c.has_parent() { incoming[1] } else { null };
         let dst = if c.registers {
             null
         } else {
@@ -2184,6 +2191,18 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         b.switch_to_block(slow);
         room = Some((begin, outcome));
     }
+    // The arguments that this activation has to release, in reverse.
+    let mut owned = vec![];
+    if let Some(c) = private {
+        let mut k = c.prefix();
+        for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
+            if !pin {
+                owned.extend(pass.owner_lanes().into_iter().map(|i| incoming[k + i]));
+            }
+            k += pass.lanes().count();
+        }
+        owned.reverse();
+    }
     if !wrapper {
         let entered = if own {
             body.cold_enter(n)?
@@ -2195,21 +2214,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().brif(entered, bad, &[], ok, &[]);
         body.b.switch_to_block(bad);
         // Owned arguments were transferred before the depth check.
-        if let Some(c) = &direct {
-            let mut k = c.prefix();
-            let mut owned = vec![];
-            for (&pass, &pin) in c.params.iter().zip(&c.borrowed) {
-                if !pin {
-                    owned.extend(pass.owner_lanes().into_iter().map(|i| incoming[k + i]));
-                }
-                k += pass.lanes().count();
-            }
-            for owner in owned.into_iter().rev() {
-                body.helper("shiki_rt_release", &[counts, owner]);
-            }
+        for &owner in &owned {
+            body.helper("shiki_rt_release", &[counts, owner]);
         }
         let mut failed = vec![entered];
-        failed.extend(zeros);
+        failed.extend(&zeros);
         body.b.ins().return_(&failed);
         body.b.switch_to_block(ok);
     }
@@ -2412,6 +2421,26 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     if let Some(layout) = layout {
         loans.extend(layout.pins.iter().copied());
     }
+    // The caller holds every owner of a borrowed record until we are back.
+    if let Some(c) = &boundary {
+        let passes = c.params.iter().zip(&c.borrowed);
+        loans.extend(
+            params
+                .iter()
+                .zip(passes)
+                .filter(|&(_, (pass, &pin))| pin && matches!(pass, direct::Pass::Fields(_)))
+                .map(|(&v, _)| v),
+        );
+    }
+    if !tracking {
+        loans.extend(fields::lent(
+            f,
+            plan,
+            &body.rt.fields[n],
+            &body.rt.direct,
+            |b, at, v| early.get(b).is_some_and(|e| e[at].arrays.contains(&v)),
+        ));
+    }
     let payloads = payload::Payloads::new(
         p,
         f,
@@ -2451,7 +2480,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         }),
     };
     if !frameless && !tracking {
+        let unread = depth::unread(f);
         let shapes = body.rt.fields[n].iter();
+        let shapes = shapes.filter(|(v, _)| !(unread.contains(v) && loans.contains(v)));
         map.reserve(&facts, shapes.map(|(&v, s)| (v, s.owners().count())));
     }
     out.slot_frames.push(map.stats(
@@ -2493,12 +2524,19 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().jump(ready, &[]);
         (null, null)
     } else {
+        // The arguments of a private boundary are not in the frame of the
+        // caller, so the frame starts without them.
+        let slots: Vec<_> = params.iter().map(|&v| map.slot(v).0).collect();
+        let (slots, borrows) = match boundary {
+            Some(_) => (&[][..], &[][..]),
+            None => (&slots[..], &borrows[..]),
+        };
         let spec = body.site(
             f.signature.item.span,
             if extra { size } else { 0 },
             (size + usize::from(extra) + 2 * usize::from(callback)) as i64,
-            &params.iter().map(|&v| map.slot(v).0).collect::<Vec<_>>(),
-            &borrows,
+            slots,
+            borrows,
         )?;
         if indirect && let Some(cell) = indirect::cell_leaf(p, f, &regs) {
             body.cell_entry(cell, parent, call, counts, previous);
@@ -2516,10 +2554,15 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         };
         body.b.ins().brif(local, entry, &[], oom, &[]);
         body.b.switch_to_block(oom);
+        for &owner in &owned {
+            body.helper("shiki_rt_release", &[counts, owner]);
+        }
         if !wrapper {
             body.leave_frame(previous);
         }
-        body.b.ins().return_(&[one]);
+        let mut failed = vec![one];
+        failed.extend(&zeros);
+        body.b.ins().return_(&failed);
         if let Some(code) = kernel {
             body.b.switch_to_block(entry);
             if code == sequence::HEAP_KEY_DIRECTION {
@@ -2646,7 +2689,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .rt
         .share_results
         .then(|| direct::result_lanes(f, &body.rt.direct));
-    let flow = (config.slot_sync && !frameless).then(|| flow::Flow::new(f, &map, &handlers));
+    let flow = (config.slot_sync && !frameless)
+        .then(|| flow::Flow::new(f, &map, &handlers, boundary.is_none()));
     // Relative offsets keep the table position independent and linear in
     // the total length of the names. Pure direct functions never spill.
     let mut tag_names = BTreeMap::new();
@@ -2743,6 +2787,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         } else {
             fields::declare(&mut body.b, &body.rt.fields[n])
         },
+        depths: if tracking {
+            BTreeMap::new()
+        } else {
+            depth::of(p, f, &body.rt.fields[n])
+        },
         returns,
         pairs,
         shared_lanes,
@@ -2779,6 +2828,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         s.indirect_entry(parent, call, &params, f.lifted.is_none());
     } else if let Some(call) = &direct {
         s.direct_entry(call, &params, &incoming[call.prefix()..]);
+    } else if let Some(call) = &boundary {
+        s.framed_entry(call, &params, &incoming[call.prefix()..])?;
     } else {
         for &id in &params {
             s.reload(id);
@@ -3246,7 +3297,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 s.transfer(&[], &[], 0, unread, &[], &[])?;
                 continue;
             }
-            if !s.fields.is_empty() && s.field_op(p, inst, step)? {
+            if !s.fields.is_empty() && s.field_op(p, inst, step, failure)? {
                 if layout.is_none() {
                     if s.regs.contains_key(&d.id) && !early::inlined(inst, plan, &s.regs, early) {
                         s.sync(&[d.id]);
@@ -3842,6 +3893,13 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 } else {
                     s.body.b.ins().jump(exit, &done);
                 }
+            }
+            Exit::Return(v) if let Some(call) = &boundary => {
+                let moved = bp.exits[0].args.contains(&Action::Move(*v));
+                s.framed_return(call, *v, result, moved);
+                let zero = s.body.number(0);
+                let done = [zero.into(), none.into(), zero.into()];
+                s.body.b.ins().jump(exit, &done);
             }
             Exit::Return(v) => {
                 s.sync(&[*v]);
