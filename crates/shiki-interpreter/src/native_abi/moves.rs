@@ -446,13 +446,17 @@ pub fn plan_moves(program: &Verified<'_>, plan: &mut Plan) {
             let mut chosen = vec![];
             flow.walk(b, |i, live| {
                 let inst = &block.instructions[i];
-                if !candidate(p, frame, inst) {
+                // The last field read moves the field out and releases the
+                // record itself. `live` can still name the record then: the
+                // handler of a loop body can read a parameter of the block it
+                // protects, and those uses also reach the blocks before it,
+                // where they mean the record of the previous iteration.
+                if !candidate(p, frame, inst) || frame.blocks[b].steps[i].last_projection {
                     return;
                 }
                 let take = match access(p, &inst.op).expect("candidate") {
                     Access::Field(v, k) => match live.get(&v) {
-                        // The last field read releases the record itself.
-                        None => !frame.blocks[b].steps[i].last_projection,
+                        None => true,
                         Some(Use::Fields(mask)) => mask & (1 << k) == 0,
                         _ => false,
                     },

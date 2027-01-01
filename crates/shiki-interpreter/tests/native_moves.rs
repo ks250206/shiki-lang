@@ -7,6 +7,7 @@
 use shiki_interpreter::{
     check, ir,
     native_abi::{self as abi},
+    native_codegen,
 };
 use shiki_syntax::parse;
 use std::process::Command;
@@ -777,4 +778,173 @@ fn main() effects { Console } { replace([[1], [2]], 2) }
         src,
     );
     assert!(trap.unwrap().starts_with("SHK-R007 "));
+}
+
+/// The record is built by a recursive call, which neither inlining nor scalar
+/// replacement can take apart.
+const LOOP_RECORD: &str = r#"
+struct St { xs: Array[Int], k: Int }
+fn mk(i: Int, d: Int) -> St { if d > 0 { mk(i + 1, d - 1) } else { St { xs: [i, i + 1], k: i } } }
+"#;
+
+/// The handler of `defer` reads a parameter of the block which it protects,
+/// here the join after the `if`. In a loop, that use also reaches the last read
+/// of the record in the iteration before. That read releases the record, so it
+/// must not take the field out as well ("invalid take").
+#[test]
+fn the_last_field_read_in_a_loop_with_a_handler_is_no_take() {
+    child();
+    let test = "the_last_field_read_in_a_loop_with_a_handler_is_no_take";
+    let mut released = 0;
+    for (seen, rest) in [
+        ("t.k", "total += t.xs.push(7).len()"),
+        ("t.k", "let k = t.k\n total += t.xs.push(7).len() + k"),
+        ("t.k", "total += t.xs.push(7).len() + t.k"),
+        (
+            "t.k",
+            "t = St { xs: t.xs.push(7), k: t.k }\n total += t.xs.len() + t.k",
+        ),
+        ("t.xs", "total += t.xs.push(7).len() + t.k"),
+        ("t.xs", "total += t.k"),
+        ("t", "total += t.xs.push(7).len() + t.k"),
+    ] {
+        for stop in [9, 2] {
+            let src = format!(
+                r#"{LOOP_RECORD}
+fn work(n: Int) -> Int effects {{ Console }} {{
+    let mut total = 0
+    for i in 0..<n {{
+        let mut t = mk(i, 2)
+        if true {{
+            defer {{ println({seen}) }}
+            if i % 2 == 0 {{ t = mk(i + 10, 1) }}
+            println(i)
+            println(100 / ({stop} - i))
+        }}
+        {rest}
+    }}
+    total
+}}
+fn main() effects {{ Console }} {{ println(work(4)) }}"#
+            );
+            let mut core = core(&src);
+            let verified = ir::opt::verify_aot(&mut core, &ir::opt::OptConfig::default()).unwrap();
+            let mut plan = abi::lower(&verified).unwrap();
+            abi::plan_moves(&verified, &mut plan);
+            abi::verify_repr_plan(&verified, &plan, true).unwrap();
+            native_codegen::verified_object(&verified, |_, _| Ok(vec![0])).unwrap();
+            let steps = plan.functions.iter().flat_map(|f| &f.blocks);
+            released += steps
+                .flat_map(|b| &b.steps)
+                .filter(|s| s.last_projection)
+                .count();
+            assert_eq!(run(test, &src).1.is_some(), stop == 2, "{src}");
+        }
+    }
+    assert!(released > 0);
+}
+
+/// Random programs of field updates, aliases, branches, loops and handlers.
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+
+    fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+        of[self.below(of.len() as u64) as usize]
+    }
+
+    fn block(&mut self, depth: u32) -> String {
+        (0..1 + self.below(4))
+            .map(|_| self.statement(depth))
+            .collect()
+    }
+
+    fn statement(&mut self, depth: u32) -> String {
+        let (a, b) = (self.pick(&["t", "u"]), self.pick(&["t", "u"]));
+        let line = match self.below(if depth == 0 { 13 } else { 20 }) {
+            0 => format!("{a} = St {{ xs: {a}.xs.push(i), k: {a}.k, inn: {a}.inn, o: {a}.o }}"),
+            1 => format!("{a} = St {{ k: {b}.k + 1, xs: {a}.xs, inn: {b}.inn, o: {a}.o }}"),
+            2 => format!(
+                "{a} = St {{ xs: {a}.xs, k: {a}.k, inn: In {{ ys: {a}.inn.ys.push(i), m: {a}.inn.m }}, o: {a}.o }}"
+            ),
+            3 => format!("total += {a}.xs.push(7).len()"),
+            4 => format!("total += {a}.k + {b}.inn.m"),
+            5 => format!("total += {a}.inn.ys.push(3).len() + {a}.k"),
+            6 => format!("{a} = mk(i, {})", self.below(3)),
+            7 => format!("{a} = {b}"),
+            8 => format!(
+                "if true {{ let mut r = {a}.xs\n r[0] = {b}.k\n {a} = St {{ xs: r, k: {a}.k, inn: {a}.inn, o: {a}.o }} }}"
+            ),
+            9 => format!(
+                "g[i % 2] = St {{ xs: g[i % 2].xs.push(i), k: {a}.k, inn: g[i % 2].inn, o: g[i % 2].o }}"
+            ),
+            10 => format!("g[i % 2] = {a}"),
+            11 => format!("{a} = g[(i + 1) % 2]"),
+            12 => format!("println({a}.{})", self.pick(&["k", "xs", "inn.ys", "o"])),
+            13 | 14 => {
+                let seen = self.pick(&["k", "xs", "inn.m", "inn.ys"]);
+                let (first, rest) = (self.statement(depth - 1), self.block(depth - 1));
+                format!(
+                    "if true {{\n defer {{ println({a}.{seen}) }}\n if i % 2 == 0 {{\n{first} }}\n println(i)\n{rest} }}"
+                )
+            }
+            15 => format!(
+                "if {a}.k % 2 == 0 {{\n{} }} else {{\n{} }}",
+                self.block(depth - 1),
+                self.block(depth - 1)
+            ),
+            16 => format!("for i in 0..<2 {{\n{} }}", self.block(depth - 1)),
+            17 => format!(
+                "match {a}.o {{ Some(r) => {{ {a} = St {{ xs: r.push(i), k: {a}.k, inn: {a}.inn, o: Some({a}.xs) }} }}, None => {{\n{} }} }}",
+                self.block(depth - 1)
+            ),
+            18 => format!("if i == 2 {{ {} }}", self.pick(&["break", "continue"])),
+            _ => format!("total += 60 / ({a}.k - {})", self.below(9)),
+        };
+        format!(" {line}\n")
+    }
+
+    fn program(&mut self) -> String {
+        let mut out = String::from(
+            r#"
+struct In { ys: Array[Int], m: Int }
+struct St { xs: Array[Int], k: Int, inn: In, o: Option[Array[Int]] }
+fn mk(i: Int, d: Int) -> St {
+    if d > 0 { mk(i + 1, d - 1) }
+    else { St { xs: [i, i + 1], k: i, inn: In { ys: [i], m: i }, o: if i % 2 == 0 { Some([i]) } else { None } } }
+}
+"#,
+        );
+        let count = 6;
+        for f in 0..count {
+            out += &format!(
+                "fn work{f}(n: Int) -> Int effects {{ Console }} {{\n let mut total = 0\n let mut u = mk(5, 1)\n let mut g = [mk(1, 1), mk(2, 1)]\n for i in 0..<n {{\n let mut t = mk(i, 2)\n{}{}{} }}\n println(u)\n println(g)\n total\n}}\n",
+                self.block(3),
+                self.block(3),
+                self.block(3),
+            );
+        }
+        out += "fn main() effects { Console } {\n";
+        for f in 0..count {
+            out += &format!(" println(work{f}(4))\n");
+        }
+        out + "}\n"
+    }
+}
+
+#[test]
+fn random_field_updates_agree_with_the_evaluator() {
+    child();
+    let seeds = std::env::var("SHIKI_MOVES_SEEDS").unwrap_or_else(|_| "1..9".into());
+    let (from, to) = seeds.split_once("..").unwrap();
+    for seed in from.parse().unwrap()..to.parse::<u64>().unwrap() {
+        let src = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1).program();
+        run("random_field_updates_agree_with_the_evaluator", &src);
+    }
 }

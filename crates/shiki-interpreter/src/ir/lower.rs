@@ -1549,6 +1549,31 @@ impl Functions {
     }
 }
 
+/// An expression on its way through [`Builder::expr`].
+struct Site<'e> {
+    /// The source expression, or what the checker put in its place.
+    node: &'e ast::Expr,
+    span: Span,
+    t: &'e Ty,
+    /// `Never` if `t` has no representation.
+    ty: IrTy,
+    untyped: Option<Unsupported>,
+}
+
+impl Site<'_> {
+    fn typed(&self) -> Result<IrTy> {
+        match &self.untyped {
+            Some(error) => Err(error.clone()),
+            None => Ok(self.ty.clone()),
+        }
+    }
+}
+
+enum Rewrite<'e> {
+    Node(&'e ast::Expr),
+    Done(Box<Expr>),
+}
+
 struct Builder<'a, 'b> {
     checked: &'a Checked<'a>,
     extensions: Extensions,
@@ -1940,8 +1965,22 @@ impl<'a> Builder<'a, '_> {
             return Ok(H::Seq(op, vec![input, self.expr(callback, scope)?]));
         }
         let recv = self.expr(receiver, scope)?;
+        self.method_of(span, receiver.span, recv, name, args, scope)
+    }
+
+    /// A method of the lowered receiver `recv`. Apart from [`Self::method`],
+    /// so that a chain of calls does not keep this frame for every receiver.
+    fn method_of(
+        &mut self,
+        span: Span,
+        receiver: Span,
+        recv: Expr,
+        name: &ast::Name,
+        args: &[ast::Expr],
+        scope: ScopeId,
+    ) -> Result<H> {
         if self.extensions.javascript {
-            let source = self.checked.type_at(receiver.span);
+            let source = self.checked.type_at(receiver);
             if name.text == "value"
                 && args.is_empty()
                 && matches!(source, Some(Ty::Named(q,_)) if q=="std::js::Opaque")
@@ -2110,7 +2149,7 @@ impl<'a> Builder<'a, '_> {
             }
         }
         if matches!(name.text.as_str(), "fft" | "ifft" | "rfft")
-            && let Some(Ty::Array(element)) = self.checked.type_at(receiver.span)
+            && let Some(Ty::Array(element)) = self.checked.type_at(receiver)
         {
             let mut args = vec![recv];
             let fun = match **element {
@@ -2174,7 +2213,7 @@ impl<'a> Builder<'a, '_> {
         }
         if name.text == "to_f64"
             && matches!(
-                self.checked.type_at(receiver.span),
+                self.checked.type_at(receiver),
                 Some(Ty::Narrow(ast::Dtype::F32))
             )
         {
@@ -2856,25 +2895,82 @@ impl<'a> Builder<'a, '_> {
     }
 
     fn expr(&mut self, e: &ast::Expr, scope: ScopeId) -> Result<Expr> {
-        use ast::{ExprKind as A, Literal as L};
+        use ast::ExprKind as A;
         let span = e.span;
-        let unit = || Box::new(Expr::new(span, IrTy::Unit, H::Literal(Literal::Unit)));
         let t = self
             .checked
             .type_at(span)
             .ok_or(unsupported(span, "missing checked type"))?;
         // Children report their own unsupported types first; a failure here
         // is raised only after them, as before (ADR 0260).
-        let checked_ty = if *t == Ty::Never {
-            Ok(IrTy::Never)
+        let (ty, untyped) = if *t == Ty::Never {
+            (IrTy::Never, None)
         } else {
-            self.ty(t, span)
+            match self.ty(t, span) {
+                Ok(ty) => (ty, None),
+                Err(error) => (IrTy::Never, Some(error)),
+            }
         };
-        let ty = checked_ty.clone().unwrap_or(IrTy::Never);
-        // Rewrites are keyed by original node address; only folded literals
-        // need no further resolution of synthetic children.
-        // An implicit dot variant (#447) is rewritten to its qualified
-        // constructor at the same spans.
+        let mut site = Site {
+            node: e,
+            span,
+            t,
+            ty,
+            untyped,
+        };
+        if self.checked.rewrite(e).is_some() {
+            match self.rewritten(&site, scope)? {
+                Rewrite::Node(node) => site.node = node,
+                Rewrite::Done(x) => return Ok(*x),
+            }
+        }
+        // An unoptimized build gives every temporary of a function its own
+        // stack slot, and nested expressions recurse through here. So one
+        // function for all forms would need about 190 KB for each level.
+        let lowered = match &site.node.kind {
+            A::Lit(_) | A::Array(_) | A::Index(..) | A::Var(_) => self.value_expr(&site, scope),
+            A::Binary(..) => self.binary_expr(&site, scope),
+            A::Unary(..) => self.unary_expr(&site, scope),
+            A::Block(..) if crate::debug_block(&site.node.kind).is_some() => {
+                self.debug_expr(&site, scope)
+            }
+            A::Block(..) | A::If(..) | A::Return(_) | A::Closure(_) | A::Apply(..) => {
+                self.block_expr(&site, scope)
+            }
+            A::Call(..) => self.any_call(&site, scope),
+            A::Method(..) => self.call_expr(&site, scope),
+            A::Construct(..) | A::Update(..) | A::Struct(..) | A::Field(..) => {
+                self.record_expr(&site, scope)
+            }
+            _ => self.control_expr(&site, scope),
+        }?;
+        lowered.ok_or(unsupported(span, "expression"))
+    }
+
+    /// The first function with a matching guard lowers the call.
+    fn any_call(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        if let Some(x) = self.constructor_expr(site, scope)? {
+            return Ok(Some(x));
+        }
+        if let Some(x) = self.builtin_call(site, scope)? {
+            return Ok(Some(x));
+        }
+        self.call_expr(site, scope)
+    }
+
+    /// What the checker put in place of an expression.
+    fn rewritten<'e>(&mut self, site: &Site<'e>, scope: ScopeId) -> Result<Rewrite<'e>>
+    where
+        'a: 'e,
+    {
+        use ast::ExprKind as A;
+        let Site {
+            node: e,
+            span,
+            t,
+            ref ty,
+            ..
+        } = *site;
         let constructor = |r: &ast::Expr| match &r.kind {
             A::Var(n) => self.checked.constructor_tag(n.span).is_some(),
             A::Call(c, _) => self.checked.constructor_tag(c.span).is_some(),
@@ -2900,8 +2996,12 @@ impl<'a> Builder<'a, '_> {
                     ) =>
             {
                 let input = self.expr(text, scope)?;
-                let kind = self.js_import(span, &format!("parse.{inner}"), vec![input], &ty)?;
-                return Ok(self.made(span, checked_ty?, kind));
+                let kind = self.js_import(span, &format!("parse.{inner}"), vec![input], ty)?;
+                return Ok(Rewrite::Done(Box::new(self.made(
+                    span,
+                    site.typed()?,
+                    kind,
+                ))));
             }
             Some(_)
                 if self.extensions.javascript
@@ -2937,7 +3037,7 @@ impl<'a> Builder<'a, '_> {
                 let f = self
                     .bytes_method(&x.ty, "render")
                     .ok_or(unsupported(span, "Bytes display"))?;
-                return Ok(self.made(
+                return Ok(Rewrite::Done(Box::new(self.made(
                     span,
                     IrTy::String,
                     H::Call {
@@ -2946,7 +3046,7 @@ impl<'a> Builder<'a, '_> {
                         args: vec![x],
                         effects: Effects::default(),
                     },
-                ));
+                ))));
             }
             // Structural collection display uses the same ordered printer as
             // println. Lower the original receiver to preserve its rewrites.
@@ -2960,7 +3060,11 @@ impl<'a> Builder<'a, '_> {
                     && !self.prelude.is_empty() =>
             {
                 let x = self.expr(base, scope)?;
-                return Ok(self.made(span, checked_ty?, H::Intrinsic(N::ValueText, vec![x])));
+                return Ok(Rewrite::Done(Box::new(self.made(
+                    span,
+                    site.typed()?,
+                    H::Intrinsic(N::ValueText, vec![x]),
+                ))));
             }
             // The checker inserts Display only for arguments that need it.
             // Debug-only fields must keep the original value and its shape.
@@ -2975,7 +3079,7 @@ impl<'a> Builder<'a, '_> {
                 } else {
                     self.hook_call(value.ty.clone(), "to_string", vec![value])
                 };
-                return Ok(self.made(span, IrTy::String, call));
+                return Ok(Rewrite::Done(Box::new(self.made(span, IrTy::String, call))));
             }
             Some(r)
                 if self.extensions.javascript
@@ -2989,8 +3093,8 @@ impl<'a> Builder<'a, '_> {
                     && n.text == "@hash" =>
             {
                 let value = self.expr(base, scope)?;
-                let kind = self.js_import(n.span, "hash", vec![value], &ty)?;
-                return Ok(self.made(span, ty, kind));
+                let kind = self.js_import(n.span, "hash", vec![value], ty)?;
+                return Ok(Rewrite::Done(Box::new(self.made(span, ty.clone(), kind))));
             }
             Some(r)
                 if self.extensions.javascript
@@ -3024,7 +3128,7 @@ impl<'a> Builder<'a, '_> {
                             read
                         }
                     } else {
-                        coerce(self.expr(right, child)?, &ty)
+                        coerce(self.expr(right, child)?, ty)
                     };
                     lowered.push(hir::Arm {
                         span,
@@ -3034,11 +3138,24 @@ impl<'a> Builder<'a, '_> {
                         body,
                     });
                 }
-                return Ok(self.made(span, checked_ty?, H::Match(Box::new(left), lowered)));
+                return Ok(Rewrite::Done(Box::new(self.made(
+                    span,
+                    site.typed()?,
+                    H::Match(Box::new(left), lowered),
+                ))));
             }
             Some(_) => return Err(unsupported(span, "rewrite")),
             None => e,
         };
+        Ok(Rewrite::Node(node))
+    }
+
+    /// Literals, arrays, elements and variables.
+    fn value_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::{ExprKind as A, Literal as L};
+        let Site {
+            node, span, ref ty, ..
+        } = *site;
         let kind = match &node.kind {
             A::Lit(L::Fixed(n)) if self.extensions.javascript => H::Literal(Literal::Int(
                 n.to_int().ok_or(unsupported(span, "fixed integer"))?,
@@ -3059,7 +3176,7 @@ impl<'a> Builder<'a, '_> {
             A::Lit(L::Char(c)) => H::Literal(Literal::Char(*c)),
             A::Lit(L::String(t)) => H::Text(t.as_str().to_owned()),
             A::Array(items) => {
-                let element = match &ty {
+                let element = match ty {
                     IrTy::Array(e) => (**e).clone(),
                     _ => IrTy::Never,
                 };
@@ -3081,13 +3198,13 @@ impl<'a> Builder<'a, '_> {
                     ) =>
             {
                 let values = vec![self.expr(x, scope)?, self.expr(i, scope)?];
-                self.js_import(span, "index", values, &ty)?
+                self.js_import(span, "index", values, ty)?
             }
             A::Index(x, i) => {
                 let x = self.expr(x, scope)?;
                 let i = self.expr(i, scope)?;
                 if let Some(f) = self.bytes_method(&x.ty, "at") {
-                    return Ok(self.made(
+                    return Ok(Some(self.made(
                         span,
                         IrTy::Int,
                         H::Call {
@@ -3096,7 +3213,7 @@ impl<'a> Builder<'a, '_> {
                             args: vec![x, i],
                             effects: Effects::default(),
                         },
-                    ));
+                    )));
                 }
                 if !matches!(x.ty, IrTy::Array(_) | IrTy::Slice(_)) || i.ty != IrTy::Int {
                     return Err(unsupported(span, "index"));
@@ -3110,7 +3227,7 @@ impl<'a> Builder<'a, '_> {
                     .checked
                     .constructor_tag(n.span)
                     .ok_or(unsupported(span, "constructor value"))?;
-                self.js_import(span, &format!("constructor.{tag}"), vec![], &ty)?
+                self.js_import(span, &format!("constructor.{tag}"), vec![], ty)?
             }
             A::Var(n) => match self.checked.definition(n.span) {
                 Some(d) if self.extensions.javascript && n.text == "self" => {
@@ -3127,7 +3244,7 @@ impl<'a> Builder<'a, '_> {
                     && !self.checked.is_variant_ctor_value(n.span) =>
                 {
                     let (variant, payload) = self
-                        .variant(&ty, &n.text)
+                        .variant(ty, &n.text)
                         .ok_or(unsupported(span, "variant"))?;
                     if !payload.is_empty() {
                         return Err(unsupported(span, "constructor value"));
@@ -3139,7 +3256,7 @@ impl<'a> Builder<'a, '_> {
                     ast::float_limit(&n.text) =>
                 {
                     let value = H::Literal(Literal::F64(x.to_bits()));
-                    if ty == IrTy::F32 {
+                    if *ty == IrTy::F32 {
                         H::Intrinsic(N::F64ToF32, vec![self.made(span, IrTy::F64, value)])
                     } else {
                         value
@@ -3152,27 +3269,35 @@ impl<'a> Builder<'a, '_> {
                 None if n.text == "Int.MIN" => H::Literal(Literal::Int(i64::MIN)),
                 _ => return Err(unsupported(span, "variable")),
             },
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// Binary operators.
+    fn binary_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node,
+            span,
+            t,
+            ref ty,
+            ..
+        } = *site;
+        let kind = match &node.kind {
             A::Binary(op, a, b)
                 if self.extensions.javascript
                     && matches!(self.checked.type_at(a.span), Some(Ty::Named(name,_)) if matches!(name.as_str(), "std::exact::BigInt" | "std::exact::Decimal" | "std::exact::Rational")) =>
             {
                 let operands = vec![self.expr(a, scope)?, self.expr(b, scope)?];
-                self.js_import(span, &format!("exact.{op}"), operands, &ty)?
+                self.js_import(span, &format!("exact.{op}"), operands, ty)?
             }
             A::Binary(op, a, b)
                 if self.extensions.javascript
                     && let Ty::Fixed(w) = t =>
             {
                 let operands = vec![self.expr(a, scope)?, self.expr(b, scope)?];
-                self.js_import(span, &format!("fixed.{}.{}", w.suffix(), op), operands, &ty)?
-            }
-            A::Unary(op, a)
-                if self.extensions.javascript
-                    && op == "-"
-                    && let Ty::Fixed(w) = t =>
-            {
-                let operands = vec![self.expr(a, scope)?];
-                self.js_import(span, &format!("fixed.{}.neg", w.suffix()), operands, &ty)?
+                self.js_import(span, &format!("fixed.{}.{}", w.suffix(), op), operands, ty)?
             }
             A::Binary(op, a, b) => {
                 let a = self.expr(a, scope)?;
@@ -3196,9 +3321,33 @@ impl<'a> Builder<'a, '_> {
                     kind
                 }
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// Unary operators, `yield` and `await`.
+    fn unary_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node,
+            span,
+            t,
+            ref ty,
+            ..
+        } = *site;
+        let kind = match &node.kind {
+            A::Unary(op, a)
+                if self.extensions.javascript
+                    && op == "-"
+                    && let Ty::Fixed(w) = t =>
+            {
+                let operands = vec![self.expr(a, scope)?];
+                self.js_import(span, &format!("fixed.{}.neg", w.suffix()), operands, ty)?
+            }
             A::Unary(op, x) if op == "yield" && self.extensions.javascript => {
                 let value = self.expr(x, scope)?;
-                self.js_import(span, "generator.yield", vec![value], &ty)?
+                self.js_import(span, "generator.yield", vec![value], ty)?
             }
             A::Unary(op, x) if op == "await" && self.extensions.javascript => {
                 if let A::Method(base, n, args) = &x.kind
@@ -3213,26 +3362,20 @@ impl<'a> Builder<'a, '_> {
                 {
                     // Direct await has no deferred start. Specialize a generic
                     // callee using the checked result of await, not a thunk.
-                    self.direct_call(id, n, args, &ty, x.span, scope)?
+                    self.direct_call(id, n, args, ty, x.span, scope)?
                 } else {
                     let job = self.js_job(x, scope)?;
-                    self.js_import(span, "await", vec![job], &ty)?
+                    self.js_import(span, "await", vec![job], ty)?
                 }
-            }
-            A::Call(n, args)
-                if self.extensions.javascript
-                    && matches!(n.text.as_str(), "Console.capture" | "Console.handle") =>
-            {
-                let values = args
-                    .iter()
-                    .map(|arg| self.expr(arg, scope))
-                    .collect::<Result<_>>()?;
-                self.js_import(span, "console", values, &ty)?
             }
             A::Unary(op, x) if op == "-" || op == "!" => {
                 let x = self.expr(x, scope)?;
                 if op == "-" && matches!(x.ty, IrTy::Tensor(..)) {
-                    return Ok(self.made(span, checked_ty?, H::Intrinsic(N::TensorNeg, vec![x])));
+                    return Ok(Some(self.made(
+                        span,
+                        site.typed()?,
+                        H::Intrinsic(N::TensorNeg, vec![x]),
+                    )));
                 }
                 if op == "-" && self.is_complex(&x.ty) {
                     let id = *self
@@ -3240,16 +3383,20 @@ impl<'a> Builder<'a, '_> {
                         .get("complex_neg")
                         .ok_or(unsupported(span, "complex negation"))?;
                     let h = self.prelude_call(span, id, vec![x], scope)?;
-                    return Ok(self.made(span, checked_ty?, h));
+                    return Ok(Some(self.made(span, site.typed()?, h)));
                 }
                 if op == "-" && self.is_quantity(&x.ty) {
                     let ty = x.ty.clone();
                     let h = H::Intrinsic(N::F64Neg, vec![self.magnitude(x)]);
                     let h = self.as_quantity(&ty, span, h);
-                    return Ok(self.made(span, checked_ty?, h));
+                    return Ok(Some(self.made(span, site.typed()?, h)));
                 }
                 if op == "-" && matches!(x.ty, IrTy::F32 | IrTy::F64) {
-                    return Ok(self.made(span, checked_ty?, H::Intrinsic(N::F64Neg, vec![x])));
+                    return Ok(Some(self.made(
+                        span,
+                        site.typed()?,
+                        H::Intrinsic(N::F64Neg, vec![x]),
+                    )));
                 }
                 let (op, want) = if op == "-" {
                     (hir::UnaryOp::Neg, IrTy::Int)
@@ -3261,6 +3408,20 @@ impl<'a> Builder<'a, '_> {
                 }
                 H::Unary(op, Box::new(x))
             }
+            A::Unary(op, _) if op == "defer" => return Err(unsupported(span, "defer")),
+            A::Unary(op, _) if op == "errdefer" => return Err(unsupported(span, "errdefer")),
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// `dbg`.
+    fn debug_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node, span, ref ty, ..
+        } = *site;
+        let kind = match &node.kind {
             A::Block(..) if let Some((loc, arg)) = crate::debug_block(&node.kind) => {
                 console(self.operations);
                 let op = {
@@ -3319,6 +3480,19 @@ impl<'a> Builder<'a, '_> {
                     H::Perform(op, vec![label])
                 }
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// Blocks, branches and closures.
+    fn block_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node, span, ref ty, ..
+        } = *site;
+        let unit = || Box::new(Expr::new(span, IrTy::Unit, H::Literal(Literal::Unit)));
+        let kind = match &node.kind {
             A::Block(ss, tail) => {
                 let child = self.child_scope(scope, span);
                 let statements = ss
@@ -3326,16 +3500,16 @@ impl<'a> Builder<'a, '_> {
                     .map(|s| self.statement(s, child))
                     .collect::<Result<_>>()?;
                 let tail = match tail {
-                    Some(t) => Box::new(coerce(self.expr(t, child)?, &ty)),
+                    Some(t) => Box::new(coerce(self.expr(t, child)?, ty)),
                     None => unit(),
                 };
                 H::Block(child, statements, tail)
             }
             A::If(c, t, f) => H::If {
                 condition: Box::new(self.expr(c, scope)?),
-                then_: Box::new(coerce(self.expr(t, scope)?, &ty)),
+                then_: Box::new(coerce(self.expr(t, scope)?, ty)),
                 else_: match f {
-                    Some(f) => Box::new(coerce(self.expr(f, scope)?, &ty)),
+                    Some(f) => Box::new(coerce(self.expr(f, scope)?, ty)),
                     None => unit(),
                 },
             },
@@ -3347,6 +3521,32 @@ impl<'a> Builder<'a, '_> {
             A::Apply(c, args) => {
                 let target = hir::Dispatch::Closure(Box::new(self.expr(c, scope)?));
                 self.call(target, args, scope)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// Constructors, console output and panics.
+    fn constructor_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node,
+            span,
+            t,
+            ref ty,
+            ..
+        } = *site;
+        let kind = match &node.kind {
+            A::Call(n, args)
+                if self.extensions.javascript
+                    && matches!(n.text.as_str(), "Console.capture" | "Console.handle") =>
+            {
+                let values = args
+                    .iter()
+                    .map(|arg| self.expr(arg, scope))
+                    .collect::<Result<_>>()?;
+                self.js_import(span, "console", values, ty)?
             }
             A::Call(n, args)
                 if self.extensions.javascript
@@ -3360,8 +3560,8 @@ impl<'a> Builder<'a, '_> {
                 if n.type_args.is_empty()
                     && (n.text == ast::TUPLE
                         || (self.checked.is_complex_constructor(&n.text)
-                            && (self.is_complex(&ty)
-                                || matches!(&ty, IrTy::Adt(id, _) if self.adts.borrow().adts[id.0].item.name == "@ComplexQuantity")))) =>
+                            && (self.is_complex(ty)
+                                || matches!(ty, IrTy::Adt(id, _) if self.adts.borrow().adts[id.0].item.name == "@ComplexQuantity")))) =>
             {
                 let fields = args
                     .iter()
@@ -3374,7 +3574,7 @@ impl<'a> Builder<'a, '_> {
                 if n.type_args.is_empty() && self.checked.constructor_tag(n.span).is_some() =>
             {
                 let (variant, payload) = self
-                    .variant(&ty, &n.text)
+                    .variant(ty, &n.text)
                     .ok_or(unsupported(span, "variant"))?;
                 if payload.len() != args.len() {
                     return Err(unsupported(span, "constructor arity"));
@@ -3450,6 +3650,22 @@ impl<'a> Builder<'a, '_> {
                 };
                 H::Trap(Box::new(text))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// Calls of the standard library and of the prelude.
+    fn builtin_call(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node,
+            span,
+            t,
+            ref ty,
+            ..
+        } = *site;
+        let kind = match &node.kind {
             A::Call(n, args)
                 if self.extensions.javascript
                     && (self.checked.globals.codecs.contains_key(&n.span)
@@ -3467,9 +3683,9 @@ impl<'a> Builder<'a, '_> {
                     return Err(unsupported(span, "generic codec witness"));
                 }
                 if self.checked.globals.codecs.contains_key(&n.span) {
-                    self.js_import(n.span, &format!("codec.{}", n.text), inputs, &ty)?
+                    self.js_import(n.span, &format!("codec.{}", n.text), inputs, ty)?
                 } else {
-                    self.js_import(n.span, &n.text, inputs, &ty)?
+                    self.js_import(n.span, &n.text, inputs, ty)?
                 }
             }
             A::Call(n, args)
@@ -3495,9 +3711,9 @@ impl<'a> Builder<'a, '_> {
                     && n.text == "Json.parse_value"
                     && args.len() == 1 =>
             {
-                let ty = checked_ty?;
+                let ty = site.typed()?;
                 let kind = self.json_parse_value(span, &args[0], ty.clone(), scope)?;
-                return Ok(self.made(span, ty, kind));
+                return Ok(Some(self.made(span, ty, kind)));
             }
             A::Call(n, args)
                 if self.checked.definition(n.span).is_none()
@@ -3541,7 +3757,7 @@ impl<'a> Builder<'a, '_> {
                 if n.text == "format" {
                     inputs.insert(0, self.made(span, IrTy::String, H::Text(widths)));
                 }
-                self.js_import(n.span, &n.text, inputs, &ty)?
+                self.js_import(n.span, &n.text, inputs, ty)?
             }
             // `Map.new()`, `Char.from_int(n)`, `Array.filled(n, x)`: the
             // prelude's `{kind}_{name}` (ADR 0288).
@@ -3556,6 +3772,18 @@ impl<'a> Builder<'a, '_> {
                 }
                 self.prelude_call(span, id, operands, scope)?
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// Effects, functions and methods.
+    fn call_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node, span, ref ty, ..
+        } = *site;
+        let kind = match &node.kind {
             A::Method(base, name, args)
                 if name.text == "handle"
                     && args.len() == 2
@@ -3574,7 +3802,7 @@ impl<'a> Builder<'a, '_> {
                     && args.len() == 1
                     && matches!(self.checked.type_at(args[0].span), Some(Ty::Fixed(_))) =>
             {
-                return self.expr(&args[0], scope);
+                return self.expr(&args[0], scope).map(Some);
             }
             A::Call(n, args)
                 if self.extensions.javascript
@@ -3583,22 +3811,6 @@ impl<'a> Builder<'a, '_> {
                     && matches!(ty, IrTy::Param(_)) =>
             {
                 self.hook_call(ty.clone(), "default", vec![])
-            }
-            A::Struct(n, fields)
-                if self.extensions.javascript && self.checked.enum_map_slots(n.span).is_some() =>
-            {
-                let inputs = fields
-                    .iter()
-                    .map(|(_, a)| self.expr(a, scope))
-                    .collect::<Result<Vec<_>>>()?;
-                self.js_import(n.span, "EnumMap", inputs, &ty)?
-            }
-            A::Field(x, n)
-                if self.extensions.javascript
-                    && matches!(self.checked.type_at(x.span), Some(Ty::Soa(_))) =>
-            {
-                let inputs = vec![self.expr(x, scope)?];
-                self.js_import(n.span, &format!("column.{}", n.text), inputs, &ty)?
             }
             A::Call(n, args) if let Some(op) = self.operation_id(n.span) => H::Perform(
                 op,
@@ -3635,7 +3847,11 @@ impl<'a> Builder<'a, '_> {
                     for a in args {
                         operands.push(self.expr(a, scope)?);
                     }
-                    return Ok(self.made(span, checked_ty?, H::Intrinsic(i, operands)));
+                    return Ok(Some(self.made(
+                        span,
+                        site.typed()?,
+                        H::Intrinsic(i, operands),
+                    )));
                 }
                 let Some(&id) = self.ids.get(&d) else {
                     if !n.type_args.is_empty() {
@@ -3645,21 +3861,49 @@ impl<'a> Builder<'a, '_> {
                     let target =
                         hir::Dispatch::Closure(Box::new(Expr::new(n.span, ty, H::Read(id))));
                     let kind = self.call(target, args, scope)?;
-                    return Ok(Expr::new(span, checked_ty?, kind));
+                    return Ok(Some(Expr::new(span, site.typed()?, kind)));
                 };
-                self.direct_call(id, n, args, &ty, span, scope)?
+                self.direct_call(id, n, args, ty, span, scope)?
             }
             A::Method(receiver, name, args) => self.method(span, receiver, name, args, scope)?,
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// Records and quantities.
+    fn record_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node, span, ref ty, ..
+        } = *site;
+        let kind = match &node.kind {
+            A::Struct(n, fields)
+                if self.extensions.javascript && self.checked.enum_map_slots(n.span).is_some() =>
+            {
+                let inputs = fields
+                    .iter()
+                    .map(|(_, a)| self.expr(a, scope))
+                    .collect::<Result<Vec<_>>>()?;
+                self.js_import(n.span, "EnumMap", inputs, ty)?
+            }
+            A::Field(x, n)
+                if self.extensions.javascript
+                    && matches!(self.checked.type_at(x.span), Some(Ty::Soa(_))) =>
+            {
+                let inputs = vec![self.expr(x, scope)?];
+                self.js_import(n.span, &format!("column.{}", n.text), inputs, ty)?
+            }
             // `Quantity[F64, U](x)`: the parser has scaled `x` to SI units.
             A::Construct(ast::Numeric::Tensor(..), x, false) => {
                 H::Intrinsic(N::TensorFromArray, vec![self.expr(x, scope)?])
             }
             A::Construct(shiki_syntax::Numeric::Quantity(_), x, _) => {
-                let ty = checked_ty.clone().unwrap_or(IrTy::F64);
+                let ty = site.typed().unwrap_or(IrTy::F64);
                 let x = self.construct_input(x, span, scope)?;
                 // The unit operand of `to` and `format_unit` is its scale.
                 if !self.is_quantity(&ty) {
-                    return Ok(x);
+                    return Ok(Some(x));
                 }
                 H::Record(vec![(FieldId(0), x)])
             }
@@ -3671,25 +3915,25 @@ impl<'a> Builder<'a, '_> {
                     names.push(field.text.as_str());
                 }
                 values.push(self.expr(base, scope)?);
-                self.js_import(span, &format!("update.{}", names.join(".")), values, &ty)?
+                self.js_import(span, &format!("update.{}", names.join(".")), values, ty)?
             }
             A::Struct(n, fields) => {
                 // A struct-like variant carries one hidden struct (ADR 0120).
-                if let Some((variant, payload)) = self.variant(&ty, &n.text) {
+                if let Some((variant, payload)) = self.variant(ty, &n.text) {
                     let [inner] = payload.as_slice() else {
                         return Err(unsupported(span, "struct literal"));
                     };
                     let record = self.record_literal(inner, fields, span, scope)?;
                     H::Variant(variant, vec![Expr::new(span, inner.clone(), record)])
                 } else {
-                    let IrTy::Adt(id, types) = &ty else {
+                    let IrTy::Adt(id, types) = ty else {
                         return Err(unsupported(span, "struct literal"));
                     };
                     let name = self.adts.borrow().adts[id.0].item.name.clone();
                     if self.checked.has_invariant_ctor(&name) {
-                        self.checked_literal(&name, types, &ty, fields, span, scope)?
+                        self.checked_literal(&name, types, ty, fields, span, scope)?
                     } else {
-                        self.record_literal(&ty, fields, span, scope)?
+                        self.record_literal(ty, fields, span, scope)?
                     }
                 }
             }
@@ -3701,6 +3945,19 @@ impl<'a> Builder<'a, '_> {
                     .ok_or(unsupported(span, "field access"))?;
                 H::Field(Box::new(base), FieldId(i))
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(self.made(span, site.typed()?, kind)))
+    }
+
+    /// Matches and loops.
+    fn control_expr(&mut self, site: &Site<'_>, scope: ScopeId) -> Result<Option<Expr>> {
+        use ast::ExprKind as A;
+        let Site {
+            node, span, ref ty, ..
+        } = *site;
+        let unit = || Box::new(Expr::new(span, IrTy::Unit, H::Literal(Literal::Unit)));
+        let kind = match &node.kind {
             A::Match(scrutinee, arms) => {
                 let scrutinee = self.expr(scrutinee, scope)?;
                 // String literal arms test equality in order (ADR 0288).
@@ -3716,17 +3973,15 @@ impl<'a> Builder<'a, '_> {
                         matches!(p.kind, ast::PatKind::Lit(ast::Literal::String(_)))
                     })
                 {
-                    let kind = self.string_match(span, scrutinee, arms, &ty, scope)?;
-                    return Ok(self.made(span, checked_ty?, kind));
+                    let kind = self.string_match(span, scrutinee, arms, ty, scope)?;
+                    return Ok(Some(self.made(span, site.typed()?, kind)));
                 }
                 let arms = arms
                     .iter()
-                    .map(|a| self.arm(a, &scrutinee.ty, &ty, scope))
+                    .map(|a| self.arm(a, &scrutinee.ty, ty, scope))
                     .collect::<Result<_>>()?;
                 H::Match(Box::new(scrutinee), arms)
             }
-            A::Unary(op, _) if op == "defer" => return Err(unsupported(span, "defer")),
-            A::Unary(op, _) if op == "errdefer" => return Err(unsupported(span, "errdefer")),
             A::While(c, spec, body) => {
                 // The parser lowers `while let` to `while true { match }`.
                 if !spec.invariants.is_empty() || spec.decreases.is_some() {
@@ -3759,7 +4014,7 @@ impl<'a> Builder<'a, '_> {
                 let Some((op, lo, hi)) = range else {
                     let kind =
                         self.for_each(pattern, items, spec.label.as_ref(), body, scope, span)?;
-                    return Ok(self.made(span, checked_ty?, kind));
+                    return Ok(Some(self.made(span, site.typed()?, kind)));
                 };
                 let start = self.expr(lo, scope)?;
                 let end = self.expr(hi, scope)?;
@@ -3795,9 +4050,9 @@ impl<'a> Builder<'a, '_> {
             }
             A::Continue(label) => H::Continue(self.target(label, span)?),
             A::Try(x) => H::Try(Box::new(self.expr(x, scope)?)),
-            _ => return Err(unsupported(span, "expression")),
+            _ => return Ok(None),
         };
-        Ok(self.made(span, checked_ty?, kind))
+        Ok(Some(self.made(span, site.typed()?, kind)))
     }
 
     /// `for pattern in items` over an array or slice, or over a `Map`,
