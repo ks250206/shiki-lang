@@ -30,6 +30,7 @@ mod probes;
 mod project;
 mod reach;
 mod scalar;
+mod stack;
 mod stores;
 mod version;
 pub use direct::Exclusion;
@@ -2866,6 +2867,11 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     } else {
         BTreeMap::new()
     };
+    let cuts = if (!frameless || layout.is_some()) && !tracking && s.rc && config.value_ops {
+        stack::analyze(p, f, plan, &s.regs, &s.integers)
+    } else {
+        BTreeMap::new()
+    };
     // Entry tests carried along plain jumps, by target. A target emitted
     // before its predecessor finds none and tests again.
     let chained = straight_line(f, &order);
@@ -3077,6 +3083,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             {
                 debug_assert!(store_join.is_none());
                 store_join = Some(s.direct_store(store)?);
+            }
+            if active.is_none()
+                && let Some(cut) = cuts.get(&d.id)
+            {
+                debug_assert!(store_join.is_none());
+                store_join = s.truncate(cut);
             }
             // Every operation drops the entry test, unless it proves below
             // that it can neither call nor change the context.
@@ -3355,6 +3367,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             if layout.is_some() && !matches!(inst.op, Op::Call { .. }) {
                 s.heap_value(p, inst, step, plan.values[&d.id], failure)?;
                 s.release_last(inst, step);
+                if matches!(inst.op, Op::Own(_))
+                    && let Some(join) = store_join.take()
+                {
+                    s.body.b.ins().jump(join, &[]);
+                    s.body.b.switch_to_block(join);
+                }
                 continue;
             }
             debug_assert!(
@@ -3669,7 +3687,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 .collect();
             s.forget_literals(&mut moved);
             s.transfer(&[], &[], 0, &moved, &[], &[])?;
-            if matches!(inst.op, Op::Update { .. })
+            if matches!(inst.op, Op::Update { .. } | Op::Push(..) | Op::Own(_))
                 && let Some(join) = store_join.take()
             {
                 // Spills in the fallback do not dominate the join. Keep the

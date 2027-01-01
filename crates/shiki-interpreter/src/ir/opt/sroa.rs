@@ -213,12 +213,27 @@ fn reads_before_join(
     false
 }
 
+/// What a `pop` puts around its parts, also after the `unwrap` of the prelude.
+fn wrapper(adt: &Adt) -> bool {
+    matches!(
+        adt.item.name.as_str(),
+        shiki_syntax::TUPLE | "<prelude>::WgOr" | "std::wasmgc_prelude::WgOr"
+    ) || crate::native_abi::is_builtin_option_adt(adt)
+}
+
 // A fixed, shallow product has a statically bounded value depth even
 // across a loop phi. Restrict substitution to monomorphic records and
 // tuple/Option arguments. Never follow an arbitrary recursive type.
-fn bounded(ty: &IrTy, adts: &[crate::ir::Adt], fuel: usize) -> bool {
+//
+// `deep` also admits enums and arrays of bounded elements, each of which adds
+// one level. Only the wrappers of a `pop` ask for it (#1242): a record
+// of arrays keeps its storage for the moves and reuse of ADR 0348.
+fn bounded(ty: &IrTy, adts: &[Adt], fuel: usize, deep: bool) -> bool {
     if shallow(ty) {
         return true;
+    }
+    if let IrTy::Array(item) | IrTy::Slice(item) = ty {
+        return deep && fuel > 0 && bounded(item, adts, fuel - 1, deep);
     }
     let IrTy::Adt(id, args) = ty else {
         return false;
@@ -228,16 +243,23 @@ fn bounded(ty: &IrTy, adts: &[crate::ir::Adt], fuel: usize) -> bool {
         return false;
     }
     let tuple = adt.item.name == shiki_syntax::TUPLE
-        && matches!(&adt.shape, crate::ir::Shape::Record(fields)
+        && matches!(&adt.shape, Shape::Record(fields)
             if fields.len() == args.len() && fields.iter().enumerate()
                 .all(|(k, d)| d.ty == IrTy::Param(crate::ir::TypeParamId(k))));
     if tuple || crate::native_abi::is_builtin_option_adt(adt) {
-        return args.len() <= 6 && args.iter().all(|t| bounded(t, adts, fuel - 1));
+        return args.len() <= 6 && args.iter().all(|t| bounded(t, adts, fuel - 1, deep));
     }
+    let small = |fields: &[crate::ir::Field]| {
+        fields.len() <= 6 && fields.iter().all(|d| bounded(&d.ty, adts, fuel - 1, deep))
+    };
     !adt.has_reserved_name()
         && args.is_empty()
-        && matches!(&adt.shape, crate::ir::Shape::Record(fields)
-        if fields.len() <= 6 && fields.iter().all(|d| bounded(&d.ty, adts, fuel - 1)))
+        && match &adt.shape {
+            Shape::Record(fields) => small(fields),
+            Shape::Enum(tags) => {
+                deep && tags.len() <= 8 && tags.iter().all(|(_, fields)| small(fields))
+            }
+        }
 }
 
 pub(super) fn unit_enum_len(ty: &IrTy, adts: &[Adt]) -> Option<usize> {
@@ -482,10 +504,12 @@ fn analyze(f: &Function, adts: &[Adt]) -> Plan {
     // Only look through one proven shallow constructor, never an arbitrary
     // ADT. The inner allocation remains until the outer switch is gone.
     for (v, parts) in &candidates {
+        let deep = matches!(types[v.0], IrTy::Adt(id, _) if wrapper(&adts[id.0]));
+        let fuel = if deep { 4 } else { 3 };
         if !parts
             .fields
             .iter()
-            .all(|x| leaves[x.0] || flat(types[x.0]) || bounded(types[x.0], adts, 3))
+            .all(|x| leaves[x.0] || flat(types[x.0]) || bounded(types[x.0], adts, fuel, deep))
         {
             blocked[v.0].set(Block::FieldType);
         }

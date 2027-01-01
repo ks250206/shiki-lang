@@ -114,6 +114,103 @@ fn stage2_objects_agree_under_sanitizers() {
     ]);
 }
 
+/// Issue #1242. The stack program of the interpreter tests, on this route.
+#[path = "../../shiki-interpreter/tests/support/array_stack_program.rs"]
+mod array_stack_program;
+use array_stack_program::STACKS;
+
+#[test]
+fn stacks_agree_with_the_generic_path() {
+    stacks(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn stacks_agree_under_sanitizers() {
+    stacks(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
+fn stacks(flags: &[&str]) {
+    let program = format!(
+        "{STACKS}fn main() effects {{ Console }} {{
+  for n in [1, 32, 33, 300] {{ all(n) }}
+  snapshots(); aliases(); ranges(); empties(); underflow(40)
+}}"
+    );
+    // The evaluator and the front end recurse deeply without optimizations.
+    let front = std::thread::Builder::new().stack_size(256 << 20);
+    let (input, expected) = front
+        .spawn(move || {
+            let ast = shiki_syntax::parse(&program).unwrap();
+            let checked = check(&ast).unwrap();
+            let mut expected = Vec::new();
+            checked.run(&mut expected).unwrap_err();
+            let mut core =
+                ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+            // Stage 2 takes these functions from the prelude.
+            for f in &mut core.functions {
+                let name = &mut f.signature.item.name;
+                match name.as_str() {
+                    "pop" => *name = "<prelude>::array_pop".into(),
+                    "unwrap" => *name = "<prelude>::option_unwrap".into(),
+                    _ => {}
+                }
+            }
+            for adt in &mut core.adts {
+                if adt.item.name == "Or" {
+                    adt.item.name = "<prelude>::WgOr".into();
+                }
+            }
+            let sources = vec![("main.shiki", program.as_str()); core.source_file_count];
+            let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core });
+            (input.to_string(), String::from_utf8(expected).unwrap())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, disable) in [("generic", "value-ops"), ("fused", "")] {
+        let dir = tmp.path().join(name);
+        emit(&dir, &input, disable);
+        ok(Command::new("cc")
+            .current_dir(&dir)
+            .args(["-std=c99", "-DSHIKI_EXPECTED_ABI=4"])
+            .args(flags)
+            .args(["program.o", "runtime.c", "-lm", "-o", "app"]));
+        // Without counters the runtime takes its shortest paths.
+        for counts in [false, true] {
+            let mut app = Command::new(dir.join("app"));
+            if counts {
+                app.env("SHIKI_NATIVE_COUNTS", "1");
+            }
+            let out = app.output().unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert_ne!(out.status.code(), Some(0), "{name}");
+            assert!(stderr.contains("called unwrap on None"), "{name}: {stderr}");
+            assert!(!stderr.contains("Sanitizer"), "{name}: {stderr}");
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{name}");
+            if counts {
+                let count = |key| count(&stderr, key);
+                assert_eq!(count("alloc_count="), count("free_count="));
+                assert_eq!(
+                    count("alloc_count=") + count("retain_count="),
+                    count("release_count=")
+                );
+            }
+        }
+    }
+}
+
+fn count(stderr: &str, key: &str) -> u64 {
+    let tail = stderr.split(key).nth(1).unwrap();
+    let digits = tail.split(|c: char| !c.is_ascii_digit()).next();
+    digits.unwrap().parse().unwrap()
+}
+
 fn agree(flags: &[&str]) {
     let ast = shiki_syntax::parse(PROGRAM).unwrap();
     let checked = check(&ast).unwrap();
@@ -161,11 +258,7 @@ fn agree(flags: &[&str]) {
         stderr.contains("index 4 out of bounds for length 4"),
         "{stderr}"
     );
-    let count = |key: &str| -> u64 {
-        let tail = stderr.split(key).nth(1).unwrap();
-        let digits = tail.split(|c: char| !c.is_ascii_digit()).next();
-        digits.unwrap().parse().unwrap()
-    };
+    let count = |key| count(stderr, key);
     assert_eq!(count("alloc_count="), count("free_count="));
     assert_eq!(
         count("alloc_count=") + count("retain_count="),

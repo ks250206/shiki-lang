@@ -414,6 +414,14 @@ pub(super) fn combinator(f: &Function) -> bool {
     )
 }
 
+/// Prelude functions whose `Some` and `None` meet in one join, which the match
+/// of the caller then splits again. SROA may route each of them to its arm.
+pub(super) fn constructs(f: &Function) -> bool {
+    combinator(f)
+        || f.prelude_item()
+            .is_some_and(|(_, name)| name == "array_pop")
+}
+
 // The native emitter recognizes these by identity (including parallel leaves,
 // sequence kernels, map probes, AD/FFI bridges and the optimization barrier).
 // Other functions of the standard library expand like those of a program.
@@ -434,6 +442,7 @@ fn reserved(p: &Program<Function>, f: &Function) -> bool {
                         | "array_get"
                         | "array_first"
                         | "array_last"
+                        | "array_pop"
                         | "array_is_empty"
                         | "string_is_empty"
                 )

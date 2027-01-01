@@ -256,6 +256,13 @@ fn uses(p: &Program<Function>, classes: &Classes, op: &Op) -> Vec<(ValueId, Use)
         Op::Index(v, k) if classes.neighbors.contains_key(k) => {
             vec![(*v, Use::Except(classes.neighbors[k])), (*k, Use::All)]
         }
+        // `start..<end` never holds the element at `end`. So `pop` may move
+        // the last element out before its view truncates the array.
+        Op::View { source, start, end } if source != start && source != end => vec![
+            (*source, Use::Except(classes.of[end])),
+            (*start, Use::All),
+            (*end, Use::All),
+        ],
         _ => crate::ir::seq::operands(op)
             .into_iter()
             .map(|v| (v, Use::All))
@@ -712,6 +719,44 @@ mod tests {
                     verify_moves(&verified, &plan),
                     Err("read of a taken value"),
                     "{index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_hides_only_the_element_at_its_end() {
+        for (start, end, allowed) in [
+            ("0", "n - 1", true),
+            ("1", "n - 1", true),
+            ("0", "n", false),
+            ("0", "n - 2", false),
+            ("n - 1", "n", false),
+            ("0", "k", false),
+        ] {
+            let core = core(&format!(
+                "fn last(g: Array[Array[Int]], k: Int) -> (Array[Int], Array[Array[Int]]) {{
+                    let n = g.len()
+                    let a = g[n - 1]
+                    (a, g.view({start}, {end}).to_array())
+                }}
+                fn main() {{ assert last([[1], [2], [3]], 2).0 == [3] }}"
+            ));
+            let verified = ir::verify(&core).unwrap();
+            let mut plan = planned(&verified);
+            let index = plan.functions[0]
+                .blocks
+                .iter_mut()
+                .flat_map(|b| &mut b.steps)
+                .find(|s| matches!(s.kind, Kind::Project { checked: true }))
+                .unwrap();
+            assert_eq!(index.take, allowed, "{start}..<{end}");
+            if !allowed {
+                index.take = true;
+                assert_eq!(
+                    verify_moves(&verified, &plan),
+                    Err("read of a taken value"),
+                    "{start}..<{end}"
                 );
             }
         }

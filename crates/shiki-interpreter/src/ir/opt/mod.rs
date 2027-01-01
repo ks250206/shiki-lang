@@ -638,7 +638,7 @@ fn run_single_pass(pass: OptPass, program: &mut Program<core::Function>) -> bool
         OptPass::UnreachableBlocks => dce::eliminate_unreachable_blocks(program),
         OptPass::EscapeAnalysis => {
             let mut changed = escape::localize(program);
-            let matches: Vec<_> = program.functions.iter().map(inline::combinator).collect();
+            let matches: Vec<_> = program.functions.iter().map(inline::constructs).collect();
             for (n, f) in program.functions.iter_mut().enumerate() {
                 refusal::enter(refusal::Pass::Sroa, n, &f.signature.item.name);
                 changed |= sroa::run(f, &matches, &program.adts);

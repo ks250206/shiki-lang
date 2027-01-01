@@ -2229,6 +2229,15 @@ static RT_HOT int prelude_value(Frame *f, const Site *s, U op) {
   return ok;
 }
 
+// Whether an array that shrinks to `left` elements keeps its room. A small
+// stack would otherwise move on almost every pop. `truncate` in
+// emit/slots/stack.rs makes the same decision inline.
+enum { KEEP_CAPACITY = 32 };
+static RT_INLINE int keeps_buffer(const Header *h, size_t left) {
+  size_t capacity = buffer(h)->capacity;
+  return left >= capacity / 2 || capacity <= KEEP_CAPACITY;
+}
+
 // `xs.push(x)` of a String, or of an option of a word, to a packed array with
 // room that nothing else refers to. A last use moves into the array without a
 // change of its count. Anything else, a run with counters included, returns 0
@@ -2786,12 +2795,14 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
       return 0;
     }
     // The last reference to a range keeps its buffer: drop what lies outside
-    // and close the gap. A small range of a large buffer is copied instead, so
-    // the unused memory goes back and repeated pops stay linear. That copy, or
-    // the copy of a range whose buffer is shared, builds a new value: it counts
-    // as copy_bytes but not as copy-on-write (ADR 0333).
+    // and close the gap. If that leaves most of a large buffer unused, a prefix
+    // returns the rest (#1242), and any other range is copied instead. Both
+    // keep repeated pops linear. Such a copy, or the copy of a range whose
+    // buffer is shared, builds a new value: it counts as copy_bytes but not as
+    // copy-on-write (ADR 0333).
     if (op == 21 && a.kind == ARRAY && moves && moves[0] && !a.borrowed && a.owner &&
-        a.owner->layout == PAYLOAD_SEPARATE && unique(a.owner) && left >= buffer(a.owner)->capacity / 2) {
+        a.owner->layout == PAYLOAD_SEPARATE && unique(a.owner) &&
+        (a.ptr == a.owner->fields || keeps_buffer(a.owner, left))) {
       h = a.owner;
       size_t width = lane_width(a),
              lo = (size_t)((const char *)a.ptr - (const char *)h->fields) / width;
@@ -2812,6 +2823,15 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
         if (!left) h->depth = 1;
         else if (dropped >= h->depth && !(packed && h->desc->static_depth)) update_array_depth(h);
       } else if (lo && left) rt_move(f->counts, h->fields, a.ptr, left * width);
+      if (!keeps_buffer(h, left)) {
+        // Without memory for a move, the larger buffer is still valid.
+        size_t cap = left ? left : 1;
+        void *fields = rt_realloc(f->counts, h->fields, cap * width);
+        if (fields) {
+          h->fields = fields;
+          buffer(h)->capacity = cap;
+        }
+      }
       (void)take(&r[s->ids[0]]);
       out->kind = ARRAY;
       out->owner = h;

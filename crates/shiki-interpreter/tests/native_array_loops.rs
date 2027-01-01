@@ -4,6 +4,8 @@
 
 #[path = "support/array_clif.rs"]
 mod array_clif;
+#[path = "support/array_stack.rs"]
+mod array_stack;
 use array_clif::stride_loads;
 use shiki_interpreter::{
     check, ir,
