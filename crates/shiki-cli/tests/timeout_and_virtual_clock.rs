@@ -178,17 +178,17 @@ fn virtual_deadlines_do_not_hide_deadlocks() {
     let expected = format!(
         "{deadlock}\n{deadlock}\n{deadlock}\ndeadlock: every task is waiting on a channel or lock\n"
     );
-    let start = std::time::Instant::now();
-    compare(
-        "timeout_virtual_deadlock.shiki",
-        &["interpreter", "js"],
-        &expected,
-    );
-    assert!(
-        start.elapsed() < std::time::Duration::from_secs(8),
-        "deadlock waited for a timer: {:?}",
-        start.elapsed()
-    );
+    for target in ["interpreter", "js"] {
+        // One wait for that limit takes ten seconds. Time each run alone, so
+        // that the compilers of a busy machine have the rest for themselves.
+        let start = std::time::Instant::now();
+        compare("timeout_virtual_deadlock.shiki", &[target], &expected);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{target}: a deadlock waited for a timer: {:?}",
+            start.elapsed()
+        );
+    }
     compare("timeout_virtual_deadlock.shiki", &["native"], &expected);
 }
 

@@ -1,5 +1,8 @@
+import contextlib
+import io
 import json
 import re
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -29,15 +32,61 @@ class Plan(unittest.TestCase):
         parts = shards.plan([*durations, "b new"], durations, 2)
         self.assertEqual(parts, [["b a", "b k", "b new"], ["b z", "b m"]])
 
-    def test_interop_keeps_components_apart_from_javascript_and_other_bindings(self):
-        components = ["shiki-cli::interop flags::browser", "shiki-cli::interop imports::wasmtime"]
-        bindings = ["shiki-cli::csharp test", "shiki-cli::javascript test", "shiki-cli::data_science test",
-                    "shiki-cli::hdf5 test"]
-        self.assertEqual(shards.interop_plan(sorted(components + bindings), 2), [components, sorted(bindings)])
-        for names, total in ((components, 2), (bindings, 2), (components + bindings, 3)):
-            with self.assertRaises(ValueError):
-                shards.interop_plan(names, total)
+    def test_interop_is_split_by_recorded_time_like_the_other_suites(self):
+        """Interop once split by binary and had no times, so its longest test, 615 s of JavaScript, could start last."""
         self.assertEqual(shards.durations_of("interop"), shards.DEV_DURATIONS)
+        durations = json.loads(shards.DEV_DURATIONS.read_text("utf-8"))
+        root = Path(__file__).resolve().parents[1] / "crates/shiki-cli/tests"
+        javascript = (root / "javascript.rs").read_text("utf-8")
+        ignored = re.findall(r"#\[ignore[^\n]*\]\nfn (\w+)\(", javascript)
+        for body in re.findall(r"^parts! \{ \w+:\n(.*?)^\}", javascript, re.M | re.S):
+            ignored += body.split()
+        self.assertGreater(len(ignored), 50)
+        names = [n for n in durations if n.startswith("shiki-cli::interop ")] + [f"shiki-cli::javascript {n}" for n in ignored]
+        loads = [sum(durations.get(n, 1) for n in part) for part in shards.plan(names, durations, 2)]
+        self.assertLess(max(loads) / min(loads), 1.05)
+        # No JavaScript test alone may take a large part of a shard with four workers.
+        longest = max(durations.get(f"shiki-cli::javascript {n}", 1) for n in ignored)
+        self.assertLess(longest, min(loads) / 4 / 3)
+
+    def run_interop(self, names):
+        """`run --name interop` with a nextest that lists `names` and reports the selected ones as passed."""
+        suites = {}
+        for name in names:
+            binary, test = name.split(" ", 1)
+            suites.setdefault(binary, {"testcases": {}})["testcases"][test] = {"filter-match": {"status": "matches"}}
+        actions = []
+
+        def nextest(command, **_):
+            actions.append(command[2])
+            if command[2] == "list":
+                return subprocess.CompletedProcess(command, 0, json.dumps({"rust-suites": suites}).encode())
+            profile = tomllib.loads(Path(command[command.index("--config-file") + 1]).read_text("utf-8"))["profile"]["default"]
+            cases = "".join(f'<testcase classname="{b}" name="{t}" time="1"/>' for b, t in (n.split(" ", 1) for n in names)
+                            if f"test(={t})" in profile["default-filter"])
+            Path(profile["junit"]["path"]).write_text(f"<testsuites>{cases}</testsuites>", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+
+        errors = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(shards.subprocess, "run", nextest), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            out = Path(tmp) / "interop-0.json"
+            status = shards.main(["run", "--name", "interop", "--shard", "1/2", "--report", str(out), "--", "-E", "all()"])
+            return status, actions, errors.getvalue(), out.exists()
+
+    COMPONENTS = ["shiki-cli::interop flags::browser", "shiki-cli::interop imports::wasmtime"]
+    BINDINGS = ["shiki-cli::csharp records", "shiki-cli::javascript closures"]
+
+    def test_interop_without_binding_tests_is_rejected(self):
+        self.assertEqual(self.run_interop(self.COMPONENTS),
+                         (1, ["list"], "interop: the list has no binding tests\n", False))
+
+    def test_interop_without_component_tests_is_rejected(self):
+        self.assertEqual(self.run_interop(self.BINDINGS),
+                         (1, ["list"], "interop: the list has no component tests\n", False))
+
+    def test_interop_with_both_groups_runs(self):
+        self.assertEqual(self.run_interop(self.COMPONENTS + self.BINDINGS), (0, ["list", "run"], "", True))
 
     def test_listing_follows_the_filter(self):
         match = {"filter-match": {"status": "matches"}}

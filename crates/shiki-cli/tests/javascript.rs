@@ -1498,9 +1498,76 @@ fn consuming_callbacks_grow_in_linear_time() {
     assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }
 
+/// Times `grow(n)` and `grow(4 * n)` in one Node process, whose start and
+/// compiler do not count, and returns the median of five ratios. It is about 4
+/// for linear work and 16 for quadratic work. Both sizes repeat equally often,
+/// so often that the small one takes 10 ms and the clock and short pauses do
+/// not matter. They take turns, so a load on the machine slows both, and no
+/// single round decides. `source` defines `grow`.
+fn growth(dir: &Path, source: &str, n: usize) -> f64 {
+    let script = format!(
+        r#"
+{source}
+const time = (n, repeat) => {{
+  const start = performance.now();
+  for (let i = 0; i < repeat; i++) grow(n);
+  const ms = performance.now() - start;
+  // A backstop. Quadratic work is found by the ratio on any machine.
+  if (ms > 30000) throw new Error(`${{repeat}} times grow(${{n}}) took ${{ms}} ms`);
+  return ms;
+}};
+const [small, large] = [{n}, {n} * 4];
+// The engine compiles `grow` before the calibration.
+for (let i = 0; i < 3; i++) {{ time(small, 1); time(large, 1); }}
+let repeat = 1;
+// The shorter of two times: one pause must not end the calibration.
+while (Math.min(time(small, repeat), time(small, repeat)) < 10 && repeat < 1024) repeat *= 2;
+const rounds = [];
+for (let i = 0; i < 5; i++) {{
+  const ms = time(small, repeat);
+  rounds.push(time(large, repeat) / ms);
+}}
+console.log(JSON.stringify(rounds));
+"#
+    );
+    let mut rounds: Vec<f64> = serde_json::from_str(&node(dir, &script)).unwrap();
+    eprintln!("4 times the input took {rounds:.2?} times as long");
+    rounds.sort_by(f64::total_cmp);
+    rounds[rounds.len() / 2]
+}
+
+/// `pub fn grow(n)` of `module` must take linear time.
+fn grows_linearly(dir: &Path, module: &str, n: usize) {
+    let growth = growth(dir, &format!("import {{ grow }} from \"./{module}\";"), n);
+    assert!(
+        growth < 8.0,
+        "{module}: 4 times the input took {growth:.2} times as long"
+    );
+}
+
+/// Quadratic work is found even if it takes less than a millisecond. A
+/// constant added to the smaller time once hid it: 0.4 and 6.6 ms passed.
+#[test]
+#[ignore = "requires Node.js 24"]
+fn growth_tells_fast_quadratic_work_from_linear_work() {
+    let temp = tempdir().unwrap();
+    let busy = |work: &str| {
+        format!(
+            "let sink = 0;
+const grow = n => {{ for (let i = {work}; i > 0; i--) sink = (sink * 31 + i) | 0; }};"
+        )
+    };
+    let quadratic = growth(temp.path(), &busy("n * n"), 600);
+    assert!(quadratic >= 8.0, "{quadratic}");
+    let linear = growth(temp.path(), &busy("n * 600"), 600);
+    assert!(linear < 8.0, "{linear}");
+}
+
 // `format` bounds its output by three bytes a UTF-16 unit. Past that bound,
 // after 35,000 rounds here, it adds the size of the new part to the one of the
 // text before. Measuring the whole text in each round took a minute (ADR 0214).
+// The ratio stays within the bound, as a round costs more past it. The 90,000
+// rounds cross it, and only they find a text that is measured again there.
 #[test]
 #[ignore = "requires Node.js 24"]
 fn format_grows_a_text_in_linear_time() {
@@ -1508,13 +1575,14 @@ fn format_grows_a_text_in_linear_time() {
     let dir = temp.path();
     fs::write(
         dir.join("grow.shiki"),
-        "fn main() effects { Console } {
+        "pub fn grow(n: Int) -> (Int, Int) {
   let mut s = \"\"
-  for i in 0..<90000 {
+  for i in 0..<n {
     s = format(\"{}{}\", s, \"abcdefghi\u{E9}\")
   }
-  println((s.len(), s.byte_len()))
+  (s.len(), s.byte_len())
 }
+fn main() effects { Console } { println(grow(90000)) }
 ",
     )
     .unwrap();
@@ -1528,7 +1596,8 @@ fn format_grows_a_text_in_linear_time() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "(900000, 990000)\n");
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    grows_linearly(dir, "grow.mjs", 3000);
 }
 
 /// A text of exactly 1 MiB passes and one more byte traps, whatever a
@@ -1889,213 +1958,248 @@ fn main() effects { Console } { println(exact.interval(-0.5, 1.0).unwrap().lower
     );
 }
 
-#[test]
-#[ignore = "requires Node.js 24"]
-fn conformance_programs_match_the_interpreter() {
+/// One test for each part of a long list, so that nextest can spread the parts
+/// over its workers and shards (ADR 0461). A test finds its part in the list of
+/// all their names, so every part has exactly one.
+macro_rules! parts {
+    ($check:ident: $($name:ident)+) => { parts!(@tests $check [$($name)+] $($name)+); };
+    (@tests $check:ident $all:tt $($name:ident)+) => { $(
+        #[test]
+        #[ignore = "requires Node.js 24"]
+        fn $name() {
+            let names = parts!(@names $all);
+            let part = names.iter().position(|n| *n == stringify!($name)).unwrap();
+            $check(part, names.len());
+        }
+    )+ };
+    (@names [$($name:ident)+]) => { [$(stringify!($name)),+] };
+}
+
+const CONFORMANCE: &[&str] = &[
+    "contracts",
+    "branching",
+    "classify",
+    "option",
+    "order",
+    "prelude",
+    "iteration",
+    "iterator-collections",
+    "array-iterator-parity",
+    "sorting-helpers",
+    "refinements",
+    "values",
+    "tuples",
+    "formatting",
+    "generic-contracts",
+    "text",
+    "bits",
+    "permutations",
+    "records",
+    "dyn-trait",
+    "syntax-completion",
+    "lemmas",
+    "bulk-arrays",
+    "closure-kernels",
+    "uniqueness",
+    "uniqueness-direct",
+    "bitfields",
+    "soa",
+    "soa-direct",
+    "standard-traits",
+    "struct-defaults",
+    "nested-display",
+    "string-index",
+    "in-place-updates",
+    "collection-numeric-additions",
+    "patterns",
+    "associated-functions",
+    "record-variants",
+    "nested-functions",
+    "supertraits",
+    "std-text-unicode",
+    "transcendental-bits",
+    "api-additions",
+    "std-api-additions",
+    "std-url-forms",
+    "tensor-scalar-ops",
+    "tensor-map",
+    "tensor-scalar-grad",
+    "struct-grad",
+    "autodiff-parity",
+    "lru-generic",
+    "invariant-literals",
+    "task-zip",
+    "task-all-closures",
+    // Async closures, async methods and async routes (ADR 0199–0201).
+    "async-closures",
+    "async-methods",
+    "http-async-routes",
+    "numeric-review",
+    "text-review",
+    "sleep-limit",
+    "language-fixes",
+    "format-extensions",
+    "fixed-literal-patterns",
+    "scoped-variants",
+    "closure-mutable-captures",
+    "syntax-additions",
+    "trait-collect-compound",
+    "specialized-impls",
+    "int-arithmetic",
+    "collection-loops",
+    "int-euclid",
+    "aliasing-updates",
+    "review-regressions",
+    "user-effects",
+    "direct-structs-quantities",
+    "direct-methods-collections",
+    "direct-filled-shifts",
+    "direct-field-updates",
+    "full-runtime-scalars",
+    "js-std-additions",
+    "shared-cells",
+    "trait-associated-functions",
+    "bound-equalities",
+    "fixed-width-operator-bounds",
+    "explicit-type-arguments",
+    "explicit-type-arguments-imported",
+    "explicit-type-argument-lists",
+    "array-constants",
+    "trait-method-names",
+    "generic-traits",
+    "builtin-trait-impls",
+    "consuming-callbacks",
+    // std.crypto on node:crypto (ADR 0187).
+    "crypto",
+    "handed-values",
+    "task-cancellation",
+    "exact-numbers",
+    "json-codec",
+    "json-serde",
+    "codecs",
+    "generic-codecs",
+    "generic-codecs-only",
+    "lossless-conversions",
+    "map-set-from",
+    "csv",
+    "csv-serde",
+    "std-toml-codecs",
+    "std-yaml-codecs",
+    "std-yaml-text",
+    "std-time-patterns",
+    "std-time-zones",
+    "std-regex-engine",
+    "std-regex-json",
+    // Literal braces and error reasons (ADR 0222), parse_json in the
+    // host (ADR 0221) and Task.all worker patterns (ADR 0223).
+    "std-regex-braces",
+    "serde-parse-json",
+    "task-all-patterns",
+    "std-hash-digests",
+    "tensor-factorizations",
+    "std-linalg-dense",
+    "newtype-derives",
+    "syntax-ergonomics",
+    "error-conversion",
+    "affine-loops",
+    // Sorting, UTF-8 sizes, ranges and indexes on fast paths (ADR 0214).
+    "runtime-fast-paths",
+    // Early exits leave the callback, not the enclosing function.
+    "direct-callback-exits",
+    "direct-queries-and-counts",
+    // Enums, Option and Result methods on the native direct path
+    // (ADR 0250).
+    "direct-enums",
+    "direct-results",
+    // Plain variable arguments read after the others (ADR 0240).
+    "late-arguments",
+    "late-arguments-full",
+    // A string read one CSV record at a time (ADR 0241).
+    "csv-text-stream",
+    // Zero-copy views and local bindings (ADR 0252).
+    "local-views",
+];
+
+fn conformance_programs_match(part: usize, parts: usize) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for fixture in [
-        "contracts",
-        "branching",
-        "classify",
-        "option",
-        "order",
-        "prelude",
-        "iteration",
-        "iterator-collections",
-        "array-iterator-parity",
-        "sorting-helpers",
-        "refinements",
-        "values",
-        "tuples",
-        "formatting",
-        "generic-contracts",
-        "text",
-        "bits",
-        "permutations",
-        "records",
-        "dyn-trait",
-        "syntax-completion",
-        "lemmas",
-        "bulk-arrays",
-        "closure-kernels",
-        "uniqueness",
-        "uniqueness-direct",
-        "bitfields",
-        "soa",
-        "soa-direct",
-        "standard-traits",
-        "struct-defaults",
-        "nested-display",
-        "string-index",
-        "in-place-updates",
-        "collection-numeric-additions",
-        "patterns",
-        "associated-functions",
-        "record-variants",
-        "nested-functions",
-        "supertraits",
-        "std-text-unicode",
-        "transcendental-bits",
-        "api-additions",
-        "std-api-additions",
-        "std-url-forms",
-        "tensor-scalar-ops",
-        "tensor-map",
-        "tensor-scalar-grad",
-        "struct-grad",
-        "autodiff-parity",
-        "lru-generic",
-        "invariant-literals",
-        "task-zip",
-        "task-all-closures",
-        // Async closures, async methods and async routes (ADR 0199–0201).
-        "async-closures",
-        "async-methods",
-        "http-async-routes",
-        "numeric-review",
-        "text-review",
-        "sleep-limit",
-        "language-fixes",
-        "format-extensions",
-        "fixed-literal-patterns",
-        "scoped-variants",
-        "closure-mutable-captures",
-        "syntax-additions",
-        "trait-collect-compound",
-        "specialized-impls",
-        "int-arithmetic",
-        "collection-loops",
-        "int-euclid",
-        "aliasing-updates",
-        "review-regressions",
-        "user-effects",
-        "direct-structs-quantities",
-        "direct-methods-collections",
-        "direct-filled-shifts",
-        "direct-field-updates",
-        "full-runtime-scalars",
-        "js-std-additions",
-        "shared-cells",
-        "trait-associated-functions",
-        "bound-equalities",
-        "fixed-width-operator-bounds",
-        "explicit-type-arguments",
-        "explicit-type-arguments-imported",
-        "explicit-type-argument-lists",
-        "array-constants",
-        "trait-method-names",
-        "generic-traits",
-        "builtin-trait-impls",
-        "consuming-callbacks",
-        // std.crypto on node:crypto (ADR 0187).
-        "crypto",
-        "handed-values",
-        "task-cancellation",
-        "exact-numbers",
-        "json-codec",
-        "json-serde",
-        "codecs",
-        "generic-codecs",
-        "generic-codecs-only",
-        "lossless-conversions",
-        "map-set-from",
-        "csv",
-        "csv-serde",
-        "std-toml-codecs",
-        "std-yaml-codecs",
-        "std-yaml-text",
-        "std-time-patterns",
-        "std-time-zones",
-        "std-regex-engine",
-        "std-regex-json",
-        // Literal braces and error reasons (ADR 0222), parse_json in the
-        // host (ADR 0221) and Task.all worker patterns (ADR 0223).
-        "std-regex-braces",
-        "serde-parse-json",
-        "task-all-patterns",
-        "std-hash-digests",
-        "tensor-factorizations",
-        "std-linalg-dense",
-        "newtype-derives",
-        "syntax-ergonomics",
-        "error-conversion",
-        "affine-loops",
-        // Sorting, UTF-8 sizes, ranges and indexes on fast paths (ADR 0214).
-        "runtime-fast-paths",
-        // Early exits leave the callback, not the enclosing function.
-        "direct-callback-exits",
-        "direct-queries-and-counts",
-        // Enums, Option and Result methods on the native direct path
-        // (ADR 0250).
-        "direct-enums",
-        "direct-results",
-        // Plain variable arguments read after the others (ADR 0240).
-        "late-arguments",
-        "late-arguments-full",
-        // A string read one CSV record at a time (ADR 0241).
-        "csv-text-stream",
-        // Zero-copy views and local bindings (ADR 0252).
-        "local-views",
-    ] {
+    for fixture in CONFORMANCE.iter().skip(part).step_by(parts) {
         compare(&root, &format!("tests/conformance/{fixture}.shiki"), true);
     }
 }
 
-#[test]
-#[ignore = "requires Node.js 24"]
-fn examples_match_the_interpreter() {
+parts! { conformance_programs_match:
+    conformance_programs_match_the_interpreter_0
+    conformance_programs_match_the_interpreter_1
+    conformance_programs_match_the_interpreter_2
+    conformance_programs_match_the_interpreter_3
+    conformance_programs_match_the_interpreter_4
+    conformance_programs_match_the_interpreter_5
+    conformance_programs_match_the_interpreter_6
+    conformance_programs_match_the_interpreter_7
+}
+
+const EXAMPLES: &[&str] = &[
+    "hello",
+    "factorial",
+    "map",
+    "collections",
+    "modules/main",
+    "constants/main",
+    "verified",
+    "tree",
+    "neutrality",
+    "javascript/readings",
+    "effects",
+    "gpu_inference",
+    "iterators",
+    "ordered_data",
+    "queues",
+    "dijkstra",
+    "generator",
+    "science",
+    "units",
+    "numerics",
+    "traits",
+    "prove-arrays",
+    "induction",
+    "bitfields",
+    "prove-bitfields",
+    "layouts/main",
+    "reexports/main",
+    "price",
+    "portable_async",
+    "exact",
+    "bigfloat",
+    "exchange",
+    "dataframe",
+    "instrument-csv",
+    "current-ramp",
+    "concurrency",
+    "typed-channels",
+    "autodiff/main",
+    "tensor_grad",
+    "curvature",
+    "neural/main",
+    "classification",
+];
+
+fn examples_match(part: usize, parts: usize) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for fixture in [
-        "hello",
-        "factorial",
-        "map",
-        "collections",
-        "modules/main",
-        "constants/main",
-        "verified",
-        "tree",
-        "neutrality",
-        "javascript/readings",
-        "effects",
-        "gpu_inference",
-        "iterators",
-        "ordered_data",
-        "queues",
-        "dijkstra",
-        "generator",
-        "science",
-        "units",
-        "numerics",
-        "traits",
-        "prove-arrays",
-        "induction",
-        "bitfields",
-        "prove-bitfields",
-        "layouts/main",
-        "reexports/main",
-        "price",
-        "portable_async",
-        "exact",
-        "bigfloat",
-        "exchange",
-        "dataframe",
-        "instrument-csv",
-        "current-ramp",
-        "concurrency",
-        "typed-channels",
-        "autodiff/main",
-        "tensor_grad",
-        "curvature",
-        "neural/main",
-        "classification",
-    ] {
+    for fixture in EXAMPLES.iter().skip(part).step_by(parts) {
         compare(&root, &format!("examples/{fixture}.shiki"), true);
     }
 }
 
+parts! { examples_match:
+    examples_match_the_interpreter_0
+    examples_match_the_interpreter_1
+    examples_match_the_interpreter_2
+    examples_match_the_interpreter_3
+}
+
 #[test]
 #[ignore = "requires Node.js 24"]
-fn compare_execution_and_trap_spans() {
+fn task_and_channel_fixtures_match_the_interpreter() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Also compared on native and WASI by `backends.rs` (ADR 0181).
     compare(
@@ -2128,6 +2232,11 @@ fn compare_execution_and_trap_spans() {
         "crates/shiki-cli/tests/fixtures/depth-limits.shiki",
         false,
     );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn scalars_and_failed_assertions_match_the_interpreter() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
     fs::write(
@@ -2235,6 +2344,13 @@ fn main() effects { Console } {
     )
     .unwrap();
     compare(dir, "packed.shiki", true);
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn failed_results_and_task_traps_match_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
     fs::write(
         dir.join("exit.shiki"),
         r#"async fn main() -> Result[Unit, String] effects { Async } { Err("oops \nnext \n") }"#,
@@ -2270,39 +2386,6 @@ async fn failing(ms: Int) -> Int effects { Async, Clock, Console } {
         .unwrap();
         compare(dir, "tasks.shiki", false);
     }
-    // Exact operators trap as the interpreter does (ADR 0173).
-    for expr in [
-        "exact.bigint(\"1\").unwrap() / exact.bigint(\"0\").unwrap()",
-        "exact.bigint(\"5\").unwrap() % exact.bigint(\"0\").unwrap()",
-        "exact.ratio(1, 2).unwrap() / exact.ratio(0, 1).unwrap()",
-        "exact.bigint_from_int(9).pow(600000).unwrap() * exact.bigint_from_int(9).pow(600000).unwrap()",
-        "-exact.bigint_from_int(10).pow(1048575).unwrap()",
-    ] {
-        fs::write(
-            dir.join("exact.shiki"),
-            format!(
-                "import std.exact\nfn main() effects {{ Console }} {{\n  println({expr})\n}}\n"
-            ),
-        )
-        .unwrap();
-        compare(dir, "exact.shiki", false);
-    }
-    // Up to the 1 MiB cap the same values print (ADR 0245).
-    fs::write(
-        dir.join("exact.shiki"),
-        r#"import std.exact
-fn main() effects { Console } {
-  let x = exact.bigint("9".repeat(3000)).unwrap()
-  println((x * x).to_string().len())
-  println((-(exact.bigint_from_int(10).pow(1048574).unwrap() * exact.bigint_from_int(-9))).to_string().len())
-  println((exact.bigint_from_int(-97) * exact.bigint_from_int(10).pow(30).unwrap()).abs())
-  println(exact.bigint_from_int(10).pow(40).unwrap() / exact.bigint_from_int(-7))
-  println((exact.ratio(1, 3).unwrap() - exact.ratio(1, 2).unwrap()).abs())
-}
-"#,
-    )
-    .unwrap();
-    compare(dir, "exact.shiki", true);
     fs::write(
         dir.join("stderr.shiki"),
         r#"async fn main() -> Result[Unit, String] effects { Async, Console } {
@@ -2343,6 +2426,46 @@ import {main} from "./sync-exit.js";
 assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
 "#,
     );
+}
+
+#[test]
+#[ignore = "requires Node.js 24"]
+fn exact_operators_and_long_replacements_match_the_interpreter() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    // Exact operators trap as the interpreter does (ADR 0173).
+    for expr in [
+        "exact.bigint(\"1\").unwrap() / exact.bigint(\"0\").unwrap()",
+        "exact.bigint(\"5\").unwrap() % exact.bigint(\"0\").unwrap()",
+        "exact.ratio(1, 2).unwrap() / exact.ratio(0, 1).unwrap()",
+        "exact.bigint_from_int(9).pow(600000).unwrap() * exact.bigint_from_int(9).pow(600000).unwrap()",
+        "-exact.bigint_from_int(10).pow(1048575).unwrap()",
+    ] {
+        fs::write(
+            dir.join("exact.shiki"),
+            format!(
+                "import std.exact\nfn main() effects {{ Console }} {{\n  println({expr})\n}}\n"
+            ),
+        )
+        .unwrap();
+        compare(dir, "exact.shiki", false);
+    }
+    // Up to the 1 MiB cap the same values print (ADR 0245).
+    fs::write(
+        dir.join("exact.shiki"),
+        r#"import std.exact
+fn main() effects { Console } {
+  let x = exact.bigint("9".repeat(3000)).unwrap()
+  println((x * x).to_string().len())
+  println((-(exact.bigint_from_int(10).pow(1048574).unwrap() * exact.bigint_from_int(-9))).to_string().len())
+  println((exact.bigint_from_int(-97) * exact.bigint_from_int(10).pow(30).unwrap()).abs())
+  println(exact.bigint_from_int(10).pow(40).unwrap() / exact.bigint_from_int(-7))
+  println((exact.ratio(1, 3).unwrap() - exact.ratio(1, 2).unwrap()).abs())
+}
+"#,
+    )
+    .unwrap();
+    compare(dir, "exact.shiki", true);
     // A replacement makes up to 16 MiB. Both were over the earlier 1 MiB.
     fs::write(
         dir.join("replaced.shiki"),
@@ -2358,54 +2481,61 @@ assert.deepEqual(main(), {tag:"Err",error:"sync failure"});
     )
     .unwrap();
     compare(dir, "replaced.shiki", true);
-    for expression in [
-        "Int.MAX + 1",
-        "Int.MIN % -1",
-        "Int.MIN / -1",
-        "-Int.MIN",
-        "1 / 0",
-        "1 << 64",
-        "U8.MAX + 1u8",
-        "U128.MAX + 1u128",
-        "[42][-1]",
-        "'a'.to_digit(37)",
-        "'a'.is_digit(1)",
-        "\"a,b\".splitn(-1, \",\")",
-        "\"aa\".replacen(\"a\", \"b\", -1)",
-        // One byte over 16 MiB, and sizes that need more than 32 bits and more
-        // than the 53 bits of a double (#691).
-        "{ let s = text(16777216); (s + \"a\").replacen(\"b\", \"\", 1).len() }",
-        "{ let s = text(16777214); s.replacen(\"a\", \"式a\", 1).len() }",
-        "{ let s = text(16777216); (s + \"a\").to_upper().len() }",
-        "\"a\".repeat(65536).replacen(\"a\", \"b\".repeat(65536), 65536).len()",
-        "{ let s = text(100000001); s.replacen(\"a\", s, 100000001).len() }",
-        "{ assert false; 1 }",
-        "[1, 2].take(-1)",
-        "[\"a\"].skip(Int.MIN)",
-        "[3, 1].top_k(-1)",
-        "(0..<3).bottom_k_by_key(Int.MIN, fn(x: Int) { -x })",
-        "[1, 2, 3].binary_search_by_key(2, fn(x: Int) { 6 / (x - 2) })",
-        // Hybrid Int locals (ADR 0126) trap where BigInt values would.
-        "{ let mut k = Int.MAX - 1; k += 2; k }",
-        "{ let a = 9007199254740991; let b = a * 1024; b * a }",
-        "{ let z = 0; 7 % z }",
-        "{ let z = 0; let mut q = 9; q /= z; q }",
-        "{ let n = Int.MIN; n.abs() }",
-        "{ let n = 5; n.rem_euclid(0) }",
-        "{ let n = Int.MIN; n.div_euclid(-1) }",
-        "{ let mut s = 0; for j in 0..<10 { s += j * 1000000000000000000 }; s }",
-        "bad_pre(0)",
-        "bad_post(1)",
-        "bad_decrease(1)",
-        // Literals and updates check the invariant of the value (ADR 0166).
-        "mk(2).lo",
-        "R { hi: 0, ..mk(1) }.hi",
-        // Operators through a bound keep the width's rule (ADR 0163).
-        "total([200u8, 100u8], 0u8)",
-        "total([1u64], U64.MAX)",
-        "flip(I8.MIN)",
-        "{ let f = total; f([I16.MAX], 1i16) }",
-    ] {
+}
+
+const TRAPS: &[&str] = &[
+    "Int.MAX + 1",
+    "Int.MIN % -1",
+    "Int.MIN / -1",
+    "-Int.MIN",
+    "1 / 0",
+    "1 << 64",
+    "U8.MAX + 1u8",
+    "U128.MAX + 1u128",
+    "[42][-1]",
+    "'a'.to_digit(37)",
+    "'a'.is_digit(1)",
+    "\"a,b\".splitn(-1, \",\")",
+    "\"aa\".replacen(\"a\", \"b\", -1)",
+    // One byte over 16 MiB, and sizes that need more than 32 bits and more
+    // than the 53 bits of a double (#691).
+    "{ let s = text(16777216); (s + \"a\").replacen(\"b\", \"\", 1).len() }",
+    "{ let s = text(16777214); s.replacen(\"a\", \"式a\", 1).len() }",
+    "{ let s = text(16777216); (s + \"a\").to_upper().len() }",
+    "\"a\".repeat(65536).replacen(\"a\", \"b\".repeat(65536), 65536).len()",
+    "{ let s = text(100000001); s.replacen(\"a\", s, 100000001).len() }",
+    "{ assert false; 1 }",
+    "[1, 2].take(-1)",
+    "[\"a\"].skip(Int.MIN)",
+    "[3, 1].top_k(-1)",
+    "(0..<3).bottom_k_by_key(Int.MIN, fn(x: Int) { -x })",
+    "[1, 2, 3].binary_search_by_key(2, fn(x: Int) { 6 / (x - 2) })",
+    // Hybrid Int locals (ADR 0126) trap where BigInt values would.
+    "{ let mut k = Int.MAX - 1; k += 2; k }",
+    "{ let a = 9007199254740991; let b = a * 1024; b * a }",
+    "{ let z = 0; 7 % z }",
+    "{ let z = 0; let mut q = 9; q /= z; q }",
+    "{ let n = Int.MIN; n.abs() }",
+    "{ let n = 5; n.rem_euclid(0) }",
+    "{ let n = Int.MIN; n.div_euclid(-1) }",
+    "{ let mut s = 0; for j in 0..<10 { s += j * 1000000000000000000 }; s }",
+    "bad_pre(0)",
+    "bad_post(1)",
+    "bad_decrease(1)",
+    // Literals and updates check the invariant of the value (ADR 0166).
+    "mk(2).lo",
+    "R { hi: 0, ..mk(1) }.hi",
+    // Operators through a bound keep the width's rule (ADR 0163).
+    "total([200u8, 100u8], 0u8)",
+    "total([1u64], U64.MAX)",
+    "flip(I8.MIN)",
+    "{ let f = total; f([I16.MAX], 1i16) }",
+];
+
+fn trap_spans_match(part: usize, parts: usize) {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    for expression in TRAPS.iter().skip(part).step_by(parts) {
         fs::write(
             dir.join("traps.shiki"),
             format!(
@@ -2433,6 +2563,13 @@ fn main() effects {{ Console }} {{ println("before"); println({expression}) }}
         .unwrap();
         compare(dir, "traps.shiki", false);
     }
+}
+
+parts! { trap_spans_match:
+    trap_spans_match_the_interpreter_0
+    trap_spans_match_the_interpreter_1
+    trap_spans_match_the_interpreter_2
+    trap_spans_match_the_interpreter_3
 }
 
 // A call through `dyn Sized` dispatches only among implementations of
@@ -4176,12 +4313,19 @@ fn field_updates_mutate_in_place_and_preserve_shared_copies() {
 struct Bag { items: Array[Int], n: Int }
 struct Outer { inner: Bag }
 
-fn main() effects { Console } {
+pub fn grow(n: Int) -> Int { filled(n).items.len() }
+
+fn filled(n: Int) -> Bag {
   let mut b = Bag { items: [], n: 0 }
-  for i in 0..<100000 {
+  for i in 0..<n {
     b.items = b.items.push(i)
     b.n += 1
   }
+  b
+}
+
+fn main() effects { Console } {
+  let mut b = filled(100000)
   let snap_bag = b
   let snap_items = b.items
   b.items = b.items.push(999999)
@@ -4195,14 +4339,28 @@ fn main() effects { Console } {
 "#,
     )
     .unwrap();
+    success(cli(
+        dir,
+        &[
+            "build",
+            "field_push.shiki",
+            "--target",
+            "js",
+            "-o",
+            "push.mjs",
+        ],
+    ));
     let start = std::time::Instant::now();
-    let js = success(cli(dir, &["run", "field_push.shiki", "--target", "js"]));
-    let elapsed = start.elapsed();
-    assert_eq!(js, "(100001, 100001, 100000, 100000, 100000, 3, 1)\n");
-    assert!(
-        elapsed.as_secs_f64() < 5.0,
-        "field push took too long ({elapsed:?}), expected linear time"
+    let out = Command::new("node")
+        .arg(dir.join("push.mjs"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        success(out),
+        "(100001, 100001, 100000, 100000, 100000, 3, 1)\n"
     );
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
+    grows_linearly(dir, "push.mjs", 25000);
     let direct_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tests/conformance/direct-field-updates.shiki"

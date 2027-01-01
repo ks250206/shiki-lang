@@ -45,7 +45,8 @@ the longest tests of a shard first. It replaces the hash partition of
 [`ci_test_durations.json`](../scripts/ci_test_durations.json). `rust` runs in
 the development profile, where the times of the same tests have other
 proportions, so it has
-[its own file](../scripts/ci_test_durations_dev.json). An unknown
+[its own file](../scripts/ci_test_durations_dev.json), which `interop`
+shares (v0.15.2). An unknown
 test counts as one second. A wrong time makes a shard slower. It cannot
 hide a test: `test-shards-gate` compares the tests that ran, from the
 JUnit reports, with the tests that every shard listed. A missing, repeated
@@ -163,9 +164,9 @@ and run there as in `release-build`. The other 3,669 of the original
 On non-draft changes in interop scope, a second runner of `dev-build`
 archives just the six CLI test binaries with the original CLI-only Cargo
 feature selection. A workspace build also enables GPU dependencies through
-`shiki-gpu`. The first interop shard runs the 30 ignored component tests
-and the second the 55 other ignored binding tests. The latter also runs
-Chromium and the conditional plot check. The counts describe this revision.
+`shiki-gpu`. The first interop shard ran the 30 ignored component tests
+and the second the 55 other ignored binding tests until v0.15.2 (below).
+The latter also runs Chromium and the conditional plot check.
 Both shards discover the full binding list on every run. The same JUnit
 gate checks the two sets and the time-based shards for missing, duplicate
 and unexpected tests.
@@ -228,6 +229,58 @@ dependencies on the final packaging runner and slower machines can add
 time. GitHub Actions allows 40 concurrent jobs for this repository. With
 shards waiting for runners at that limit, the projected full run takes
 36–38 minutes. Only another full run can establish the wall time.
+
+## v0.15.2 single tests on the critical path
+
+[Run 53185546689](https://github.com/ks250206/shiki-lang/actions/runs/53185546689)
+on #1259 had shards that waited for one test. A shard cannot end before its
+longest test does, so neither more shards nor better times could help.
+
+**Emit with the compiled emitter in `pipeline_fallback`.** One test of `rust`
+took 729 seconds and another 229. Each WASI build of a CLI without an
+embedded Stage 2 interprets `compiler/main.shiki`, and these tests build the
+same few programs about 30 times. They now name the compiled emitter as the
+suites above do. In the `rust` and `release` shards it is the compiler of
+`SHIKI_TEST_JS_STAGE2`. The front end, the host, the cache and the route are
+still those of Stage 0, and every assertion stays. Four tests interpret the
+emitter for a plain module, a module with a provider and both refusals, and
+compare the bytes, the diagnostics and the route with the compiled one. On a
+Mac the two tests went from 205 and 123 seconds to less than one each, and the
+suite with four workers from 205 to 26.
+
+**Split the JavaScript comparisons.** Three tests compared 131 conformance
+programs, 42 examples and about 70 programs of their own, one after the other.
+They took 615, 299 and 278 seconds in `interop` and also ran in
+`selfhost-wasi`. They are 20 tests now. The macro `parts!` derives the part of
+a test from the list of all names, so no program can be left out. The longest
+part takes about 90 seconds.
+
+**Split `interop` by time.** It was split by binary and its tests had no
+recorded times, so nextest could start the longest one late. It now uses the
+same plan as the other suites. A shard still fails before it runs anything if
+the list has no component tests or no other binding tests: the gate compares
+with that list and would not miss the group. All recorded times include two
+more runs.
+
+The replay below gives each shard four workers and uses the seconds of that
+run. The new tests take the share of the old ones that they had on the Mac.
+Columns show the slowest shard in seconds.
+
+| Suite | Before | After |
+| --- | ---: | ---: |
+| Rust | 729 | 380 |
+| Release | 853 | 705 |
+| Interop | 656 | 515 |
+
+**Compare growth, not seconds.** `format_grows_a_text_in_linear_time` allowed
+five seconds. Quadratic work took 1.4 seconds on an idle machine and passed,
+and took 5.4 in a busy shard and failed. This test and the one for field
+updates now require that four times the input takes less than eight times as
+long in the same process. Linear work takes about four times as long and
+quadratic work sixteen. Both sizes repeat equally often, so often that the
+small one takes at least 10 ms, and the median of five alternating rounds
+decides. A test of its own checks that quadratic work of less than a
+millisecond is found. A limit of 30 seconds stays as a backstop.
 
 ## Pure Shiki standard library changes (#1200)
 
