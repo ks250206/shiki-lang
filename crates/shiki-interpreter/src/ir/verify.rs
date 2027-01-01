@@ -2087,76 +2087,90 @@ fn dominators(blocks: &[BasicBlock]) -> Vec<Option<usize>> {
     dominators_of(&succ)
 }
 
-/// Cooper, Harvey and Kennedy, "A Simple, Fast Dominance Algorithm", over
-/// a graph whose node 0 is the entry and whose successors are in range.
+/// Lengauer and Tarjan, "A Fast Algorithm for Finding Dominators in a
+/// Flowgraph", with path compression alone: O(m log n) also for loops with
+/// many latches or exits. Node 0 is the entry and successors are in range.
 /// Entry is its own immediate dominator; unreachable nodes get None.
 pub(in crate::ir) fn dominators_of(succ: &[Vec<usize>]) -> Vec<Option<usize>> {
+    const NONE: usize = usize::MAX;
     let n = succ.len();
     if n == 0 {
         return Vec::new();
     }
-    // Iterative depth-first postorder from entry.
-    let mut order = Vec::with_capacity(n);
-    let mut visited = vec![false; n];
+    // Iterative depth-first preorder from entry. Everything below except
+    // `succ` and the result uses these numbers.
+    let mut order = vec![0];
+    let mut number = vec![NONE; n];
+    let mut parent = vec![0];
     let mut stack = vec![(0usize, 0usize)];
-    visited[0] = true;
+    number[0] = 0;
     while let Some(&mut (node, ref mut next)) = stack.last_mut() {
         if let Some(&s) = succ[node].get(*next) {
             *next += 1;
-            if !visited[s] {
-                visited[s] = true;
+            if number[s] == NONE {
+                number[s] = order.len();
+                order.push(s);
+                parent.push(number[node]);
                 stack.push((s, 0));
             }
         } else {
-            order.push(node);
             stack.pop();
         }
     }
-    let mut rank = vec![usize::MAX; n];
-    for (i, &b) in order.iter().enumerate() {
-        rank[b] = i;
-    }
-    let mut preds = vec![Vec::new(); n];
-    for (b, ss) in succ.iter().enumerate() {
-        if visited[b] {
-            for &s in ss {
-                preds[s].push(b);
-            }
+    let count = order.len();
+    let mut preds = vec![Vec::new(); count];
+    for (b, &node) in order.iter().enumerate() {
+        for &s in &succ[node] {
+            preds[number[s]].push(b);
         }
     }
-    let mut idom: Vec<Option<usize>> = vec![None; n];
-    idom[0] = Some(0);
-    let intersect = |idom: &[Option<usize>], mut a: usize, mut b: usize| {
-        while a != b {
-            while rank[a] < rank[b] {
-                a = idom[a].expect("processed");
-            }
-            while rank[b] < rank[a] {
-                b = idom[b].expect("processed");
-            }
+    let mut semi: Vec<_> = (0..count).collect();
+    let mut label = semi.clone();
+    let mut above = vec![NONE; count];
+    let mut path = Vec::new();
+    // The node with the least semidominator on the linked path to `v`.
+    let mut eval = |above: &mut [usize], semi: &[usize], v: usize| {
+        if above[v] == NONE {
+            return v;
         }
-        a
+        let mut x = v;
+        while above[above[x]] != NONE {
+            path.push(x);
+            x = above[x];
+        }
+        while let Some(x) = path.pop() {
+            let up = above[x];
+            if semi[label[up]] < semi[label[x]] {
+                label[x] = label[up];
+            }
+            above[x] = above[up];
+        }
+        label[v]
     };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &b in order.iter().rev().skip(1) {
-            let mut new = None;
-            for &p in &preds[b] {
-                if idom[p].is_some() {
-                    new = Some(match new {
-                        None => p,
-                        Some(cur) => intersect(&idom, p, cur),
-                    });
-                }
-            }
-            if new.is_some() && idom[b] != new {
-                idom[b] = new;
-                changed = true;
-            }
+    let mut idom = vec![0; count];
+    let mut waiting = vec![Vec::new(); count];
+    for w in (1..count).rev() {
+        for &v in &preds[w] {
+            let u = eval(&mut above, &semi, v);
+            semi[w] = semi[w].min(semi[u]);
+        }
+        waiting[semi[w]].push(w);
+        let up = parent[w];
+        above[w] = up;
+        for v in std::mem::take(&mut waiting[up]) {
+            let u = eval(&mut above, &semi, v);
+            idom[v] = if semi[u] < semi[v] { u } else { up };
         }
     }
-    idom
+    let mut result = vec![None; n];
+    result[0] = Some(0);
+    for w in 1..count {
+        if idom[w] != semi[w] {
+            idom[w] = idom[idom[w]];
+        }
+        result[order[w]] = Some(order[idom[w]]);
+    }
+    result
 }
 
 #[cfg(test)]

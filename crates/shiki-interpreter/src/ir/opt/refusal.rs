@@ -201,6 +201,32 @@ pub(crate) fn restart(pass: Pass) {
     update(pass, |e| e.refused.clear());
 }
 
+/// Return to function `id` after others, and forget its refusals like
+/// [`restart`]. The inliner looks at the loops of a function one by one.
+pub(crate) fn revisit(pass: Pass, id: usize) {
+    with(|r| {
+        r.current.insert(pass, id);
+    });
+    restart(pass);
+}
+
+/// Keep the report for [`restore`], because a pass may undo its next steps.
+pub(crate) fn save() -> Option<Box<Report>> {
+    REPORT.with_borrow(|r| {
+        r.as_ref().map(|r| {
+            working();
+            r.clone()
+        })
+    })
+}
+
+/// Forget what the passes reported since [`save`].
+pub(crate) fn restore(saved: Option<Box<Report>>) {
+    if let Some(saved) = saved {
+        with(|r| *r = *saved);
+    }
+}
+
 pub(crate) fn budget(name: &'static str, spent: usize, limit: usize) {
     with(|r| {
         r.budgets.insert(name, (spent, limit));
@@ -555,6 +581,14 @@ fn main() {
         assert_eq!(count(&r, "inline", "greedy", "caller-budget"), 10, "{r}");
         assert_eq!(count(&r, "inline", "f0", "module-reserve"), 0, "{r}");
         assert_eq!(count(&r, "inline", "f59", "module-reserve"), 2, "{r}");
+        // An attempt to take every call comes first. Once undone, it leaves no
+        // count, and each call is either accepted or refused once.
+        let site = |name| {
+            let mut all = r["functions"].as_array().unwrap().iter();
+            let f = all.find(|f| f["pass"] == "inline" && f["function"] == name);
+            f.unwrap()["accepted"].as_u64().unwrap()
+        };
+        assert_eq!(["greedy", "f0", "f59"].map(site), [2, 2, 0], "{r}");
         let budget = &r["budgets"]["inline-program"];
         let [spent, limit] = ["spent", "limit"].map(|k| budget[k].as_u64().unwrap());
         // A reserve of 1/8 remains for the leaves of later callers.
