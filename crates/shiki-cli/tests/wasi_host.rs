@@ -534,10 +534,44 @@ fn a_program_cannot_replace_the_runtime_module() {
                 assert!(!out.status.success(), "{target}: {out:?}");
                 let d: Value = serde_json::from_slice(&out.stderr).unwrap();
                 let message = d["message"].as_str().unwrap();
-                // Stage 2 never looks for a `std` module in the project.
                 assert!(
-                    message.contains("std.wasi_host: it belongs to the compiler")
-                        || d["code"] == "SHK-I002" && !guest.seed,
+                    message.contains("std.wasi_host: it belongs to the compiler"),
+                    "{target}: {d}"
+                );
+                assert!(!dir.join("guest.wasm").exists());
+            }
+            // A dependency cannot bring the module either.
+            for target in &TARGETS[1..] {
+                let dir = prepare(&guest, target, "", "{}");
+                fs::create_dir_all(dir.join("src")).unwrap();
+                fs::create_dir_all(dir.join("dep/src/std")).unwrap();
+                let package = "version = \"0.1.0\"\nedition = \"2026\"\n";
+                for (name, text) in [
+                    (
+                        "shiki.toml",
+                        format!(
+                            "[package]\nname = \"app\"\n{package}[dependencies]\ndep = {{ path = \"dep\" }}\n"
+                        ),
+                    ),
+                    ("dep/shiki.toml", format!("[package]\nname = \"dep\"\n{package}")),
+                    ("dep/src/std/wasi_host.shiki", library.into()),
+                    (
+                        "dep/src/lib.shiki",
+                        "import std.wasi_host as host\npub fn read() -> String { host.new_fake(42) }\n".into(),
+                    ),
+                    ("src/main.shiki", format!("import dep\n{main} {{ println(dep.read()) }}\n")),
+                ] {
+                    fs::write(dir.join(name), text).unwrap();
+                }
+                let mut cmd = guest.command(env!("CARGO_BIN_EXE_shiki"));
+                cmd.current_dir(&dir).args(["build", "--target", target]);
+                let out = cmd.args(["-o", "guest.wasm", "--format=json"]).output();
+                let out = out.unwrap();
+                assert!(!out.status.success(), "{target}: {out:?}");
+                let d: Value = serde_json::from_slice(&out.stderr).unwrap();
+                let message = d["message"].as_str().unwrap();
+                assert!(
+                    message.contains("std.wasi_host: it belongs to the compiler"),
                     "{target}: {d}"
                 );
                 assert!(!dir.join("guest.wasm").exists());

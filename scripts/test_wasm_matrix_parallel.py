@@ -113,8 +113,35 @@ class Driver(unittest.TestCase):
                 self.assertIs(threads[1], threading.current_thread())
                 self.assertTrue(any(reason in call.args[0] for call in log.call_args_list))
 
+    def test_a_peer_port_in_use_is_measured_again_after_the_pool_drains(self):
+        """The reference and the target are separate rows, and either can meet the listener of an earlier peer."""
+        busy = {"exit": None, "error": "peer: [Errno 98] Address already in use"}
+        ok = {"exit": 0, "stdout": "Hello"}
+        cases = {"reference": ({"reference": busy}, {"reference": ok}),
+                 "run": ({"raw": {"build": {"exit": 0}, "run": busy}}, {"raw": {"build": {"exit": 0}, "run": ok}}),
+                 "probe": ({"probe": {**busy, "calls": 0}}, {"probe": {"calls": 1}})}
+        for phase, (first, good) in cases.items():
+            with self.subTest(phase=phase), patch("builtins.print") as log:
+                threads = []
+
+                def measure():
+                    threads.append(threading.current_thread())
+                    return first if len(threads) == 1 else good
+
+                self.assertEqual(parallel.measure([("http-client", True, measure)], 2, {}), [good])
+                self.assertEqual(len(threads), 2)
+                self.assertIs(threads[1], threading.current_thread())
+                self.assertIn(f"{phase}: {busy['error']}, retrying serially", log.call_args_list[0].args[0])
+                # A port that stays in use is reported, not tried for ever.
+                lasting = Mock(return_value=first)
+                self.assertEqual(parallel.measure([("http-client", True, lasting)], 2, {}), [first])
+                self.assertEqual(lasting.call_count, 2)
+
     def test_no_retry_for_serial_timeout_or_unrelated_environment_error(self):
-        for jobs, error in ((1, {"timeout": True}), (2, {"error": "missing tool"})):
+        for jobs, error in ((1, {"timeout": True}), (2, {"error": "missing tool"}),
+                            (1, {"error": "peer: [Errno 98] Address already in use"}),
+                            (2, {"error": "guest: [Errno 98] Address already in use"}),
+                            (2, {"error": "peer: [Errno 13] Permission denied"})):
             row = {"raw": {"build": error}}
             task = Mock(return_value=row)
             self.assertEqual(parallel.measure([("x", False, task)], jobs, {}), [row])

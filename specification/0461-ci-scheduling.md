@@ -93,6 +93,12 @@ only the individual measurements that timed out or reported a transient
 precedence over a timeout. A failed comparison or compiler diagnostic never
 triggers a retry. Retrying a reference leaves its target measurements intact.
 
+The port of a peer can be busy although its inputs never overlap (v0.15.0).
+A process that another worker starts holds a copy of the listening socket
+until it calls `exec`, so the next peer on that port can fail to bind with
+`peer: [Errno 98] Address already in use`. The driver retries this error
+under the same rule. No other process is starting by then.
+
 **Emit with the compiled emitter in tests of Stage 0** (#878, 2026-12-28).
 A source build interprets `compiler/main.shiki` for each WASI module, about
 a hundred times slower than Stage 2 runs the same source. Four suites did

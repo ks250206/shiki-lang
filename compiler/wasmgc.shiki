@@ -6840,10 +6840,16 @@ fn support_modules(g: resolve.Globals, host_needed: Bool, assertions_needed: Boo
 }
 
 // Lowering trusts the calls inside this module, so a program cannot bring it.
+// The loaders qualify the `std` modules of a package: `#local.std.x` in the
+// entry's package, and `dep.std.x` or `#1.std.x` in a dependency.
 fn reserved(g: resolve.Globals) -> Result[Unit, resolve.Problem] {
   for (file, m) in g.modules.iter().enumerate() {
-    if m.path == wasi_host.PATH {
-      return Err(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "unsupported WASI module name " + m.path + ": it belongs to the compiler"))
+    let local = match m.path.split_once(".") {
+      Some((owner, name)) => name == wasi_host.PATH && (owner == "#local" || m.package != ""),
+      None => false,
+    }
+    if local || m.path == wasi_host.PATH {
+      return Err(resolve.problem("SHK-B001", resolve.Loc { file, start: 0, end: 0 }, "unsupported WASI module name " + wasi_host.PATH + ": it belongs to the compiler"))
     }
   }
   Ok(())

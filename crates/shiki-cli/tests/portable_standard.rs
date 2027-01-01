@@ -1618,6 +1618,45 @@ fn streaming_compression_over_files_agrees_in_bundled_builds() {
     }
 }
 
+/// A bundled build must not turn the library's modules into local ones, nor a
+/// package's own `std` module into the library's.
+#[test]
+fn bundled_builds_keep_local_and_library_modules_apart() {
+    let dir = tempdir().unwrap();
+    fs::create_dir(dir.path().join("std")).unwrap();
+    for (name, text) in [
+        (
+            "std/path.shiki",
+            "module std.path\npub fn join(a: String, b: String) -> String { \"own\" }\n",
+        ),
+        (
+            "main.shiki",
+            "import std.bytes\nimport std.path\nfn main() effects { Console } {\n  \
+             println(bytes.hex(bytes.utf8(\"ab\").unwrap()))\n  println(path.join(\"a\", \"b\"))\n}\n",
+        ),
+    ] {
+        fs::write(dir.path().join(name), text).unwrap();
+    }
+    let build = shiki_command()
+        .current_dir(dir.path())
+        .args(["build", "main.shiki", "--target", "native"])
+        .args(["--pipeline", "legacy", "-o", "out"])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    // The runner needs none of the files that the build read.
+    fs::remove_dir_all(dir.path().join("std")).unwrap();
+    let native = std::process::Command::new(dir.path().join("out"))
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(native.status.success(), "{native:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&native.stdout),
+        "Ok(\"6162\")\nown\n"
+    );
+}
+
 /// ADR 0382. Generated code has no streaming codecs. The buffered functions of
 /// the same modules still build; `wasm_provider_contract` covers them on Wasm.
 #[test]
