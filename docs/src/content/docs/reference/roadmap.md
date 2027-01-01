@@ -1,6 +1,6 @@
 ---
 title: ロードマップと開発計画
-description: 0.15.0 開発版までに完了したマイルストーン、v0.16.0 の計画、科学計算・機械学習・標準ライブラリの今後の課題を整理します。
+description: 0.15.1 開発版までに完了したマイルストーン、v0.16.0 の計画、科学計算・機械学習・標準ライブラリの今後の課題を整理します。
 ---
 
 ## 現在の到達点と v0.16.0 の計画
@@ -16,6 +16,7 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 - **`0.14.2`** で JavaScript と WasmGC の科学計算・データ形式の対応を広げ、後置の `.await` とトレイトのエフェクトパラメータを追加し、起動・`shiki check`・SQLite を高速化しました。
 - **`0.14.3`** で Native と Wasm のループを高速化し、JavaScript の出力を小さくしました。配列の演算子と依存関係の差し替えも追加しました。
 - **`0.15.0`** で JavaScript の生成を検証済みの Core IR に一本化し、旧 AST 変換器を廃止しました。Stage 2 コンパイラの Core 関数を 7,126 から 6,218 に減らし、Native の実行と JSON の出力を高速化しました。`BigInt` のキーは全ターゲットで数値順に並びます。詳細は [ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md) と[リリースノート](../status/)を参照してください。
+- **`0.15.1`** で Native のレコード・配列・ヒープ・文字列処理と JSON の読み込みを高速化しました。タスクを使うプログラムでも、実行できるタスクが 1 つだけの間は参照カウントをアトミックに更新しません。Linux では C ランタイムのビルドに Clang を優先して使います。Stage 2 コンパイラの Core 関数は 6,218 のままです。詳細は [Epic #1248](https://github.com/ks250206/shiki-lang/issues/1248) と[リリースノート](../status/)を参照してください。
 
 ### 次のマイルストーン: `0.16.0`（[Epic #1201](https://github.com/ks250206/shiki-lang/issues/1201)）
 
