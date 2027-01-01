@@ -1491,7 +1491,7 @@ impl<M: Module> Slots<'_, '_, M> {
             return None;
         };
         let width = match **element {
-            IrTy::Int | IrTy::F64 => 8,
+            IrTy::Int | IrTy::Char | IrTy::F64 => 8,
             IrTy::Bool => 1,
             _ => return None,
         };

@@ -1830,27 +1830,56 @@ static Header *allocate_built(Frame *f, size_t n) {
 }
 
 // A single Array[Char] part comes from array.iter().collect_string().
-// Char elements occupy Slots. Size the result exactly, even for ASCII,
-// and borrow only the visible range of a shared array.
+// Size the result exactly, even for ASCII, and borrow only the visible
+// range of a shared array. An array with other lanes holds Slots.
 static int collect_chars(Frame *f, Slot xs, Slot *out) {
-  const Slot *chars = xs.ptr;
-  size_t total = 0;
-  if (xs.u.len > SIZE_MAX / 4) return 0;
-  for (size_t i = 0; i < xs.u.len; ++i) {
-    assert(chars[i].kind == CHARACTER);
-    total += char_width((U)chars[i].word);
+  const int64_t *words = xs.owner && storage(xs.owner) == char_lanes ? xs.ptr : NULL;
+  size_t total = 0, n = xs.u.len;
+  if (n > SIZE_MAX / 4) return 0;
+  if (words) {
+    for (size_t i = 0; i < n; ++i) total += char_width((U)words[i]);
+  } else {
+    for (size_t i = 0; i < n; ++i) {
+      assert(array_item(xs, i).kind == CHARACTER);
+      total += char_width((U)array_item(xs, i).word);
+    }
   }
   Header *h = allocate_built(f, total);
   if (!h) return 0;
   unsigned char *dst = (unsigned char *)h->fields;
-  for (size_t i = 0; i < xs.u.len; ++i)
-    dst += encode_char((U)chars[i].word, dst);
+  if (words && total == n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = (unsigned char)words[i];
+  } else {
+    for (size_t i = 0; i < n; ++i)
+      dst += encode_char((U)(words ? words[i] : array_item(xs, i).word), dst);
+  }
   record_copy(f->counts, total);
   *out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = total};
   return 1;
 }
 
+// `text += char` into a buffer with room that nothing else refers to.
+// Anything else, a run with counters included, returns 0 untouched.
+static RT_INLINE int append_char(Frame *f, const Site *s, Slot *out) {
+  if (s->n != 2 || !s->imm || f->counts) return 0;
+  Slot *a = &f->slots[s->ids[0]];
+  const Slot *c = &f->slots[s->ids[1]];
+  Header *h = a->owner;
+  size_t n = a->u.len;
+  if (c->kind != CHARACTER || a->kind != TEXT || a->borrowed || !h || !unique(h) ||
+      a->ptr != h->fields || n != buffer(h)->text_len || buffer(h)->capacity - n < 4) return 0;
+  unsigned char *to = (unsigned char *)h->fields + n;
+  U x = (U)c->word;
+  if (x < 128) { *to = (unsigned char)x; ++n; }
+  else n += encode_char(x, to);
+  buffer(h)->text_len = n;
+  memset(a, 0, sizeof(*a));
+  *out = (Slot){.kind = TEXT, .owner = h, .ptr = h->fields, .u.len = n};
+  return 1;
+}
+
 static int build_text(Frame *f, const Site *s, Slot *out) {
+  if (append_char(f, s, out)) return 1;
   Slot *r = f->slots;
   Slot first = r[s->ids[0]];
   if (first.kind == ARRAY) return collect_chars(f, first, out);
@@ -1912,7 +1941,7 @@ static int build_text(Frame *f, const Site *s, Slot *out) {
     (x) == 0xa0 || (x) == 0x1680 || ((x) >= 0x2000 && (x) <= 0x200a) || \
     (x) == 0x2028 || (x) == 0x2029 || (x) == 0x202f || (x) == 0x205f || (x) == 0x3000)
 
-#ifndef SHIKI_NO_VIEW
+#if !defined(SHIKI_NO_VIEW) || !defined(SHIKI_NO_TEXT)
 static int white_space(int64_t x) { return SHIKI_WHITE_SPACE(x); }
 #endif
 
@@ -2203,6 +2232,105 @@ static inline Header *reserve_octets(Frame *f, Slot a, size_t used, size_t total
   return h;
 }
 
+#ifndef SHIKI_NO_TEXT
+// The text kernels of the prelude (#1247). A String is valid UTF-8, so a
+// scalar starts at every index these scanners stop at.
+static RT_INLINE size_t scalar_width(unsigned char c) {
+  return c < 128 ? 1 : c < 224 ? 2 : c < 240 ? 3 : 4;
+}
+static RT_INLINE int space_from(const unsigned char *p) {
+  return *p < 128 ? *p == 32 || (*p >= 9 && *p <= 13) : white_space(decoded(p));
+}
+static void trim_range(Slot s, int start, int end, size_t *from, size_t *to) {
+  const unsigned char *p = s.ptr;
+  size_t lo = 0, hi = s.u.len;
+  while (start && lo < hi && space_from(p + lo)) lo += scalar_width(p[lo]);
+  while (end && hi > lo) {
+    size_t i = hi - 1;
+    while ((p[i] & 192) == 128) --i;
+    if (!space_from(p + i)) break;
+    hi = i;
+  }
+  *from = lo;
+  *to = hi;
+}
+// A whole operand passes its reference on. `text_part` decides whether a
+// shorter result may share the buffer. A key never outlives its probe.
+static int trim_text(Frame *f, Slot *a, int kernel, int moved, int loan, Slot *out) {
+  size_t lo, hi, key = kernel >= 57;
+  int side = key ? kernel - 57 : kernel - 49;
+  trim_range(*a, side != 2, side != 1, &lo, &hi);
+  if (loan || key || (!lo && hi == a->u.len)) {
+    *out = loan ? borrow_slot(*a) : moved && !a->borrowed ? take(a) : retain(f, *a);
+    out->ptr = (const char *)out->ptr + lo;
+    out->u.len = hi - lo;
+    return 1;
+  }
+  return text_part(f, *a, lo, hi, out);
+}
+// Count the words first: the array has its final size.
+static int split_words(Frame *f, Slot text, Slot *out) {
+  const unsigned char *p = text.ptr;
+  size_t n = text.u.len, count = 0;
+  Desc d;
+  for (size_t i = 0, space = 1; i < n; i += scalar_width(p[i])) {
+    size_t now = (size_t)space_from(p + i);
+    count += space && !now;
+    space = now;
+  }
+  Header *h = count && element_desc(text, &d) ? new_elements(f, d, count) : allocate(f, count, sizeof(Slot));
+  if (!h) return 0;
+  h->depth = 1;
+  int views = compact(storage(h));
+  for (size_t i = 0; h->len < count;) {
+    while (space_from(p + i)) i += scalar_width(p[i]);
+    size_t from = i;
+    while (i < n && !space_from(p + i)) i += scalar_width(p[i]);
+    Slot word;
+    if (!text_part(f, text, from, i, &word)) {
+      Slot partial = array_view(h);
+      release(f, &partial);
+      return 0;
+    }
+    if (views) ((View *)h->fields)[h->len++] = (View){word.owner, word.ptr, word.u.len};
+    else h->fields[h->len++] = word;
+    if (depth(word) >= h->depth) h->depth = depth(word) + 1;
+  }
+  *out = array_view(h);
+  return 1;
+}
+static int text_scalars(Frame *f, Slot text, Slot *out) {
+  const unsigned char *p = text.ptr;
+  size_t bytes = text.u.len, n = scalars(p, bytes);
+  Header *h = allocate_lanes(f, n, sizeof(int64_t));
+  if (!h) return 0;
+  h->desc->storage = char_lanes;
+  h->depth = 1;
+  int64_t *to = (int64_t *)h->fields;
+  if (n == bytes) {
+    for (size_t i = 0; i < n; ++i) to[i] = p[i];
+  } else {
+    for (size_t i = 0; i < n; ++i, p += scalar_width(*p)) to[i] = decoded(p);
+  }
+  *out = (Slot){.kind = ARRAY, .owner = h, .ptr = h->fields, .u.len = n};
+  return 1;
+}
+static Slot text_scalar(Slot text, int64_t index) {
+  int64_t at = char_offset(text, index);
+  if (at < 0 || (size_t)at == text.u.len) return (Slot){.kind = TAG, .ptr = "None"};
+  return (Slot){.kind = INLINE, .inner = CHARACTER, .word = 1, .ptr = "Some",
+                .u.len = decoded((const unsigned char *)text.ptr + at)};
+}
+static int text_slice(Frame *f, Slot text, int64_t start, int64_t end, Slot *out) {
+  size_t lo, hi, count;
+  if (!text_range(text, start, end, &lo, &hi, &count)) *out = (Slot){0};
+  else if (!text_part(f, text, lo, hi, out)) return 0;
+  else out->inner = TEXT;
+  out->kind = NICHE_OPT;
+  return 1;
+}
+#endif
+
 // The Map, Set and substring kernels of operation 124. They read their
 // operands in place: value_general copies three Slots before it looks at the
 // operation. NOT_PRELUDE leaves everything untouched. Otherwise the result is
@@ -2237,6 +2365,15 @@ static RT_HOT int prelude_value(Frame *f, const Site *s, U op) {
       out->word = 1;
     }
     break;
+#ifndef SHIKI_NO_TEXT
+  case 48: ok = split_words(f, *a, out); break;
+  case 49: case 50: case 51: case 57: case 58: case 59:
+    ok = trim_text(f, a, kernel, transfer[0] == 1, loan, out);
+    break;
+  case 52: ok = text_scalars(f, *a, out); break;
+  case 53: *out = text_scalar(*a, r[s->ids[1]].word); break;
+  case 54: ok = text_slice(f, *a, r[s->ids[1]].word, r[s->ids[2]].word, out); break;
+#endif
   default:
     if (kernel < 64 && kernel != 6 && (kernel < 32 || kernel > 36)) return NOT_PRELUDE;
     if (loan && kernel == 64 + 33) ++kernel; // borrowed niche payload
@@ -2348,7 +2485,7 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
   // the operation word. Decode it before interpreting ordinary Slot flags.
   U hint = 0;
   if (op & 0x80000000u) {
-    assert(!s->n && s->imm >= 14 && s->imm <= 17);
+    assert(!s->n && s->imm >= 14 && s->imm <= 19 && s->imm != 18);
     hint = op & 0x7fffffffu;
     op = 124;
   }
@@ -2720,7 +2857,7 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
 #endif
     case 18: ok = extreme_entry(f, a, y != 0, out); break;
     case 4: *out = (Slot){.kind = INTEGER, .word = char_offset(a, y)}; break;
-    case 14: case 15: case 16: case 17: {
+    case 14: case 15: case 16: case 17: case 19: {
       // collect_buffer(lo, hi). Unsigned subtraction handles windows
       // spanning Int.MIN..Int.MAX without introducing an earlier trap.
       uint64_t count = !s->n ? hint : y > x ? (uint64_t)y - (uint64_t)x : 0;
@@ -2730,7 +2867,7 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
       h = cap ? allocate_lanes(f, cap, width) : NULL;
       if (h) {
         h->desc->storage = kernel == 14 ? int_lanes : kernel == 15 ? wide_lanes :
-                           kernel == 16 ? f32_lanes : bool_lanes;
+                           kernel == 16 ? f32_lanes : kernel == 17 ? bool_lanes : char_lanes;
       } else {
         // A hint is optional. A tight memory limit may still allow
         // incremental growth or a trap in the first callback.

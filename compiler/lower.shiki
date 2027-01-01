@@ -4442,7 +4442,9 @@ fn fused(cx: Context, initial: State, id: Int, name: String, c: Array[Int]) -> O
     // Only reserve lanes whose storage is fixed before the first push.
     // Compact rows, options and strings choose their descriptor at runtime.
     let lanes = match ty { Ty.Array(t) => t == Ty.Int || t == Ty.F64 || t == Ty.F32 || t == Ty.Bool, _ => false }
-    let (next, start) = if name != "collect" { number(s, at, 0) } else if chain.exact && chain.full < 0 && !cx.p.table.bootstrap && (cx.p.table.wasm || (cx.p.table.native.slot_assertions && lanes)) {
+    // The bytes of a text bound its characters (#1247).
+    let text = chain.kind == "chars" && chain.stages.is_empty() && ty == Ty.Array(Ty.Char)
+    let (next, start) = if name != "collect" { number(s, at, 0) } else if (chain.exact && (cx.p.table.wasm || lanes) || text && !cx.p.table.wasm) && chain.full < 0 && !cx.p.table.bootstrap && (cx.p.table.wasm || cx.p.table.native.slot_assertions) {
       prelude_apply(cx, s, at, "collect_buffer", [types.Ty.TyInt, types.Ty.TyInt], [chain.first, chain.last], inferred(cx, id)?)?
     } else { emit(cx, s, at, ty, Op.Array([]))? }
     slot = s.locals.len()

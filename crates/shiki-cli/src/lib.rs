@@ -353,6 +353,26 @@ fn emit_input_at(
     {
         prefix.push_str("#define SHIKI_NO_VIEW 1\n");
     }
+    if !input.core.functions.iter().any(|f| {
+        let name = f.signature.item.name.as_str();
+        let prelude = name
+            .strip_prefix("<prelude>::")
+            .or_else(|| name.strip_prefix("std::wasmgc_prelude::"));
+        matches!(
+            prelude,
+            Some(
+                "string_split_whitespace"
+                    | "string_trim"
+                    | "string_trim_start"
+                    | "string_trim_end"
+                    | "string_get"
+                    | "string_substring"
+                    | "char_list"
+            )
+        )
+    }) {
+        prefix.push_str("#define SHIKI_NO_TEXT 1\n");
+    }
     let adapter = user_c::stage(dir, &input.core, policy).map_err(|(span, message)| {
         location(span);
         (7, message)

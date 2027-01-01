@@ -1847,6 +1847,34 @@ fn prelude_call<'a>(p: &'a Program<Function>, f: &Function, name: &str) -> Optio
     })
 }
 
+// The text functions of the prelude whose result owns its bytes (#1247).
+fn text_kernel(name: &str, params: &[ir::Param], result: &IrTy, repr: Repr) -> Option<i64> {
+    let of = |t: &IrTy, item| matches!(t, IrTy::Array(t) if **t == item);
+    let option = |item| matches!(result, IrTy::Adt(_, ts) if ts.as_slice() == [item]);
+    match (name, params) {
+        (_, [s, ..]) if s.ty != IrTy::String => None,
+        ("string_split_whitespace", [_]) if of(result, IrTy::String) => Some(48),
+        ("string_trim", [_]) if *result == IrTy::String => Some(49),
+        ("string_trim_start", [_]) if *result == IrTy::String => Some(50),
+        ("string_trim_end", [_]) if *result == IrTy::String => Some(51),
+        ("char_list", [_]) if of(result, IrTy::Char) => Some(52),
+        ("string_get", [_, k])
+            if k.ty == IrTy::Int && option(IrTy::Char) && matches!(repr, Repr::InlineOption(_)) =>
+        {
+            Some(53)
+        }
+        ("string_substring", [_, a, b])
+            if a.ty == IrTy::Int
+                && b.ty == IrTy::Int
+                && option(IrTy::String)
+                && repr == Repr::NicheOption =>
+        {
+            Some(54)
+        }
+        _ => None,
+    }
+}
+
 fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Option<i64> {
     let sig = &callee.signature;
     if repr == Repr::UnboxedResult
@@ -1879,11 +1907,15 @@ fn prelude_kernel(p: &Program<Function>, callee: &Function, repr: Repr) -> Optio
             IrTy::F64 => 15,
             IrTy::F32 => 16,
             IrTy::Bool => 17,
+            IrTy::Char => 19,
             _ => return None,
         });
     }
     if name == "char_offset" {
         return matches!(args, [s, k] if s.ty == IrTy::String && k.ty == IrTy::Int && sig.result == IrTy::Int).then_some(4);
+    }
+    if let Some(kernel) = text_kernel(name, args, &sig.result, repr) {
+        return Some(kernel);
     }
     let root = &args.first()?.ty;
     let get = || match repr {
@@ -2361,9 +2393,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let mut loans = plan.local_borrows(
         f,
         &probes.chains,
-        |d| matches!(kernels.get(&d).copied(), Some(10 | 12 | 13 | MAP_GET_NICHE)),
+        |d| {
+            matches!(
+                kernels.get(&d).copied(),
+                Some(10 | 12 | 13 | 57..=59 | MAP_GET_NICHE)
+            )
+        },
         |d, k| match kernels.get(&d).copied() {
-            Some(10 | 11) => k == 0,
+            Some(10 | 11 | 57..=59) => k == 0,
             // Map and Set edits detach compact row keys on insertion.
             Some(5 | 7 | 8 | 9) => k == 1,
             // Boxed / inline / niche get, contains_key and get_or. A
@@ -3438,7 +3475,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             // capacity directly in the value operation so neither bound
             // needs a Slot store. Non-scalar plans use the normal kernel.
             if layout.is_none()
-                && let Some(&kernel @ 14..=17) = kernels.get(&d.id)
+                && let Some(&kernel @ (14..=17 | 19)) = kernels.get(&d.id)
                 && let [lo, hi] = args.as_slice()
                 && s.regs.contains_key(lo)
                 && s.regs.contains_key(hi)

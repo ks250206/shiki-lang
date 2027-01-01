@@ -72,7 +72,8 @@ enum {
 typedef enum {
   SLOT_STORAGE, int_lanes, bool_lanes, wide_lanes, narrow_lanes, f32_lanes,
   complex_lanes, opt_int, opt_bool, opt_float, opt_text, selected_text,
-  short_text, hash_tree, hash_node, TYPED, ROWS, STRINGS, OPTIONS, LIMBS
+  short_text, hash_tree, hash_node, TYPED, ROWS, STRINGS, OPTIONS, LIMBS,
+  char_lanes // Unicode scalars in words, like int_lanes (#1247)
 } Storage;
 enum { FINAL_NONE, FINAL_HOST, FINAL_TASK, FINAL_NET, FINAL_STREAM };
 typedef struct {
@@ -1037,6 +1038,8 @@ static Slot array_item(Slot a, size_t i) {
     return (Slot){.kind = INTEGER, .word = ((const int64_t *)a.ptr)[i]};
   if (a.kind == ARRAY && storage(a.owner) == bool_lanes)
     return (Slot){.kind = BOOLEAN, .word = ((const uint8_t *)a.ptr)[i]};
+  if (a.kind == ARRAY && storage(a.owner) == char_lanes)
+    return (Slot){.kind = CHARACTER, .word = ((const int64_t *)a.ptr)[i]};
   return ((const Slot *)a.ptr)[i];
 }
 // ADR 0343. Packed pairs own no child Slots. The address of this private
@@ -1065,14 +1068,15 @@ static RT_INLINE size_t lane_width(Slot v) {
   return description(v.owner)->stride;
 }
 static Storage integer_lanes(U kind) {
-  return kind == INTEGER ? int_lanes : kind == BOOLEAN ? bool_lanes : SLOT_STORAGE;
+  return kind == INTEGER ? int_lanes : kind == BOOLEAN ? bool_lanes :
+         kind == CHARACTER ? char_lanes : SLOT_STORAGE;
 }
 static size_t integer_width(U kind) {
-  return kind == INTEGER ? sizeof(int64_t) : sizeof(uint8_t);
+  return kind == BOOLEAN ? sizeof(uint8_t) : sizeof(int64_t);
 }
 static void write_integer(Header *h, size_t i, int64_t word) {
-  if (storage(h) == int_lanes) ((int64_t *)h->fields)[i] = word;
-  else ((uint8_t *)h->fields)[i] = (uint8_t)word;
+  if (storage(h) == bool_lanes) ((uint8_t *)h->fields)[i] = (uint8_t)word;
+  else ((int64_t *)h->fields)[i] = word;
 }
 // Every reader and writer of packed real lanes uses one effective type, float
 // or double. Slot words are int64_t, and memcpy from an int64_t object would

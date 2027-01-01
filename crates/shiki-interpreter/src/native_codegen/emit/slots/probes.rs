@@ -54,6 +54,17 @@ fn byte_key(p: &Program<Function>, op: &Op, repr: Repr) -> Option<i64> {
     }
 }
 
+// A trim whose result is only a key. Like kernel 10 it keeps a view of its
+// operand, whatever the size of the buffer, and the insertion detaches it.
+fn trim_key(name: &str) -> Option<i64> {
+    Some(match name {
+        "string_trim" => 57,
+        "string_trim_start" => 58,
+        "string_trim_end" => 59,
+        _ => return None,
+    })
+}
+
 #[derive(Default)]
 pub(super) struct Probes {
     pub paired: BTreeSet<ValueId>,
@@ -82,7 +93,10 @@ impl Probes {
                         | "map_contains_key"
                         | "map_insert"
                         | "map_put"
-                        | "string_substring",
+                        | "string_substring"
+                        | "string_trim"
+                        | "string_trim_start"
+                        | "string_trim_end",
                     _
                 ))
             )
@@ -90,6 +104,7 @@ impl Probes {
             return out;
         }
         let mut substrings = Vec::new();
+        let mut trims = Vec::new();
         // In these prelude bodies the one entry probe dominates both arms
         // of the match, including the callback. A nested call has its own
         // frame. No user function can opt in by using the same short name.
@@ -157,6 +172,10 @@ impl Probes {
                     {
                         read = None;
                         substrings.push((id, 10));
+                    }
+                    Some((name, [_])) if let Some(kernel) = trim_key(name) => {
+                        read = None;
+                        trims.push((id, kernel));
                     }
                     None if let Some(kernel) = byte_key(p, &inst.op, plan.values[&id]) => {
                         read = None;
@@ -233,6 +252,8 @@ impl Probes {
                 }
             }
         }
+        // A trim inside the chain of a substring belongs to that chain.
+        substrings.append(&mut trims);
         if !substrings.is_empty() {
             let mut blocked = barriers;
             blocked.extend((0..pred.len()).filter(|&i| pred[i].len() != 1 || pred[i][0].0 >= i));
@@ -256,7 +277,7 @@ impl Probes {
         enum Use {
             Key,
             Forward(ValueId),
-            Unwrap(ValueId),
+            Kernel(ValueId, i64),
             Escape,
         }
         let mut uses: HashMap<ValueId, Vec<Use>> = HashMap::new();
@@ -269,13 +290,17 @@ impl Probes {
                 let callee = call(p, &inst.op);
                 for (i, v) in seq::operands(&inst.op).into_iter().enumerate() {
                     let kind = match (callee, i) {
-                        (Some(("option_unwrap", [_])), 0) => Use::Unwrap(inst.result.id),
+                        (Some(("option_unwrap", [_])), 0) => Use::Kernel(inst.result.id, 11),
+                        (Some((name, [_])), 0) if let Some(kernel) = trim_key(name) => {
+                            Use::Kernel(inst.result.id, kernel)
+                        }
                         (Some(("result_unwrap", [_])), 0) => Use::Forward(inst.result.id),
                         (
                             Some((
                                 "map_get" | "tree_get" | "map_get_or" | "map_contains_key"
                                 | "map_insert" | "map_put" | "map_update" | "map_upsert"
-                                | "map_update_or" | "map_remove",
+                                | "map_update_or" | "map_remove" | "set_contains" | "set_insert"
+                                | "set_remove",
                                 _,
                             )),
                             1,
@@ -316,9 +341,12 @@ impl Probes {
             }
         }
         'source: for (id, kernel) in substrings {
+            if self.slices.contains_key(&id) {
+                continue;
+            }
             let mut todo = vec![id];
             let mut seen = BTreeSet::new();
-            let mut unwraps = vec![];
+            let mut parts = vec![];
             let mut key = false;
             while let Some(v) = todo.pop() {
                 if !seen.insert(v) {
@@ -328,8 +356,8 @@ impl Probes {
                     match *u {
                         Use::Key => key = true,
                         Use::Forward(w) => todo.push(w),
-                        Use::Unwrap(w) => {
-                            unwraps.push(w);
+                        Use::Kernel(w, kernel) => {
+                            parts.push((w, kernel));
                             todo.push(w);
                         }
                         Use::Escape => continue 'source,
@@ -341,7 +369,7 @@ impl Probes {
                     self.chains.insert(id, seen);
                 }
                 self.slices.insert(id, kernel);
-                self.slices.extend(unwraps.into_iter().map(|w| (w, 11)));
+                self.slices.extend(parts);
             }
         }
     }

@@ -1016,7 +1016,8 @@ fn switch_loop(
 
 pub(super) fn lane(p: &Program<Function>, ty: &IrTy) -> Option<Lane> {
     Some(match ty {
-        IrTy::Int => Lane::Int,
+        // A scalar value fills a word, too.
+        IrTy::Int | IrTy::Char => Lane::Int,
         IrTy::Bool => Lane::Bool,
         IrTy::F64 => Lane::F64,
         IrTy::F32 => Lane::F32,

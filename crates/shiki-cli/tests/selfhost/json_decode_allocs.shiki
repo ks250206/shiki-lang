@@ -9,6 +9,7 @@ fn record(shape: String, i: Int) -> String {
   match shape {
     "escaped" => "{" + id + ",\"name\":\"a\\n\\u00e9\\\"" + i.to_string() + "\"," + xs + "}",
     "reordered" => "{" + xs + ",\"name\":\"user" + i.to_string() + "\"," + id + "}",
+    "ignored" => "{\"kind\":\"x\"," + id + ",\"more\":[{\"a\\u0062\":[1,null]},-2.5e3,\"\\n\"],\"name\":\"user" + i.to_string() + "\",\"at\":{}," + xs + ",\"tail\" : true }",
     _ => "{" + id + ",\"name\":\"user" + i.to_string() + "\"," + xs + "}",
   }
 }
@@ -19,7 +20,7 @@ async fn main() -> Result[Unit, String] effects { Async, Console, Process } {
   let shape = args[2]
   let text = "[" + Array.from_fn(records, fn(i: Int) { record(shape, i) }).join(",") + "]"
   for _ in 0..<args[1].to_int().unwrap() {
-    let back: Array[P] = Json.decode(text)?
+    let back: Array[P] = if shape == "ignored" { Json.decode_lenient(text)? } else { Json.decode(text)? }
     let last = back[back.len() - 1]
     println((back.len(), last.id, last.name, last.xs))
   }

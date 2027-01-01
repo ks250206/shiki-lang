@@ -788,7 +788,7 @@ static int seq_reverse(Frame *f, const Site *s, Slot xs, size_t n) {
     const uint8_t *from = xs.ptr;
     uint8_t *to = (uint8_t *)h->fields;
     for (size_t i = 0; i < n; ++i) to[i] = from[n - 1 - i];
-  } else if (description(h)->stride == sizeof(int64_t) && d == int_lanes) {
+  } else if (d == int_lanes || d == char_lanes) {
     const int64_t *from = xs.ptr;
     int64_t *to = (int64_t *)h->fields;
     for (size_t i = 0; i < n; ++i) to[i] = from[n - 1 - i];
@@ -981,7 +981,7 @@ static int seq_concat(Frame *f, const Site *s, Slot a, Slot b) {
   if (d != other)
     d = (d == narrow_lanes && other == wide_lanes) ||
         (d == wide_lanes && other == narrow_lanes) ? wide_lanes : SLOT_STORAGE;
-  size_t width = !d ? sizeof(Slot) : d == int_lanes ? sizeof(int64_t) :
+  size_t width = !d ? sizeof(Slot) : d == int_lanes || d == char_lanes ? sizeof(int64_t) :
                  d == wide_lanes ? sizeof(double) : lane_width(a);
   Header *h = a.owner;
   /* As for push, a Slot view must cover every owned child. Never invalidate

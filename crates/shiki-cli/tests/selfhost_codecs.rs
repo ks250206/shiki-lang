@@ -728,7 +728,13 @@ fn json_decode_allocations(dir: &Path, stage: Option<&Path>) {
     // empty one and the first push) are 7. The name is a view of an input up to
     // 4 KiB. These inputs are larger, so a short name has its own bytes (#660).
     // Before #661 the first was 127. Three escapes add 7 pieces of the name.
-    for (shape, most) in [("plain", 7), ("escaped", 13), ("reordered", 7)] {
+    // Up to eight unknown keys and their values add nothing (#1247).
+    for (shape, most) in [
+        ("plain", 7),
+        ("escaped", 13),
+        ("reordered", 7),
+        ("ignored", 7),
+    ] {
         let decode = |records| {
             run(shape, records, 2)
                 .checked_sub(run(shape, records, 1))

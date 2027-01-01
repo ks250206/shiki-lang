@@ -1,0 +1,119 @@
+// Issue #1247. Text kernels, borrowed keys and packed Char arrays.
+struct Token { c: Char, text: String, cs: Array[Char] }
+
+fn spaces() -> Array[String] {
+  ["", " ", "\t\n\u{b}\u{c}\r", "\u{85}\u{a0}", "\u{1680}", "\u{2000}\u{200a}", "\u{2028}\u{2029}\u{202f}", "\u{205f}\u{3000} "]
+}
+fn words() -> Array[String] {
+  ["a", "é", "雪", "🦀", "\u{1c}", "\u{200b}", "\u{180e}", "\u{feff}", "x y", "a\u{3000}é", "\u{0}", "\u{10ffff}", "\u{7ff}\u{800}"]
+}
+fn codes(s: String) -> String {
+  let mut out = ""
+  for c in s.chars() { out += "." + c.to_int().to_string() }
+  out
+}
+
+fn trims() effects { Console } {
+  for a in spaces() {
+    for b in spaces() {
+      println("[" + codes((a + b).trim()) + "|" + (a + b).split_whitespace().len().to_string() + "]")
+      for w in words() {
+        let s = a + w + b
+        let parts = s.split_whitespace()
+        println((codes(s.trim()), codes(s.trim_start()), codes(s.trim_end()), parts.iter().map(codes).collect(), parts.join("/").byte_len()))
+      }
+    }
+  }
+}
+
+// A slice of a slice, a shared text, and a result that outlives both.
+fn escapes(text: String) -> Array[String] {
+  let whole = text.trim()
+  let part = text.substring(1, text.len() - 1).unwrap()
+  let inner = part.trim()
+  let again = inner.trim_start().trim_end()
+  [text, whole, part, inner, again, again + "!", text.substring(0, 0).unwrap(), text.substring(text.len(), text.len()).unwrap()]
+}
+
+fn positions(s: String) -> String {
+  let cs: Array[Char] = s.chars().collect()
+  let mut ok = cs.len() == s.len()
+  for i in 0..=cs.len() {
+    ok = ok && (match s.get(i) { Some(c) => i < cs.len() && c == cs[i], None => i == cs.len() })
+    for j in 0..=cs.len() {
+      match s.substring(i, j) {
+        Some(t) => { ok = ok && i <= j && t == cs[i..<j].iter().collect_string() },
+        None => { ok = ok && i > j },
+      }
+    }
+  }
+  (ok, s.get(-1), s.get(cs.len() + 1), s.get(Int.MAX), s.substring(-1, 1), s.substring(0, cs.len() + 1), s.substring(Int.MIN, Int.MAX)).to_string()
+}
+
+// The keys are views of a buffer that is far larger than they are.
+fn keys(n: Int, pad: String) effects { Console } {
+  let mut text = ""
+  for i in 0..<n { text += pad + "k" + (i % 97).to_string() + "é" + pad + ";" }
+  let mut counts: Map[String, Int] = Map.new()
+  let mut seen: Set[String] = Set.new()
+  let mut hits = 0
+  let mut from = 0
+  while from < text.len() {
+    let mut to = from
+    while text.get(to) != Some(';') { to += 1 }
+    let old = counts.get(text.substring(from, to).unwrap().trim()).unwrap_or(0)
+    counts = counts.insert(text.substring(from, to).unwrap().trim(), old + 1)
+    if seen.contains(text.substring(from, to).unwrap().trim()) { hits += 1 }
+    seen = seen.insert(text.substring(from, to).unwrap().trim_end().trim_start())
+    counts = counts.upsert(text.substring(from, to).unwrap().trim_start(), 1, fn(x: Int) { x + 1 })
+    if counts.contains_key(text.substring(from, to).unwrap().trim_end()) { hits += 1000 }
+    from = to + 1
+  }
+  let keep = counts.remove(text.substring(0, from / n).unwrap_or("").trim()).remove("missing")
+  text = ""
+  println((hits, seen.len(), counts.len(), keep.len(), counts.get("k5é"), counts.keys().count(), counts.get("")))
+}
+
+fn chars() effects { Console } {
+  let empty: Array[Char] = []
+  let mut xs: Array[Char] = "aé雪🦀\u{0}z".chars().collect()
+  let old = xs
+  xs = xs.push('q').push('雪')
+  xs[0] = 'B'
+  let ys = xs[1..<5]
+  println((old, xs, ys, empty, "".chars().collect()))
+  println((xs.reverse(), xs.sorted(), old.concat(ys), empty.concat(ys), ys.concat(empty), [ys, empty, old].flatten()))
+  println((xs == old, xs[1..<6] == old[1..<6], xs.contains('雪'), ys.iter().collect_string(), xs.iter().rev().collect_string(), xs.pop()))
+  println((xs.iter().map(fn(c: Char) { c.to_int() }).collect(), xs.iter().filter(fn(c: Char) { c.is_ascii() }).collect(), xs.iter().enumerate().collect(), xs.iter().zip(old.iter()).collect()))
+  let mut table: Map[String, Array[Char]] = Map.new()
+  for w in ["ab", "é", "ab", ""] { table = table.insert(w, table.get(w).unwrap_or(empty).concat(w.chars().collect()).push('.')) }
+  println(table)
+  let t = Token { c: 'é', text: xs.iter().collect_string(), cs: xs }
+  let u = Token { c: t.cs[1], cs: t.cs.push('!'), ..t }
+  println((t.c == u.c, t.cs.len(), u.cs.len(), u.text, [t, u].iter().map(fn(v: Token) { v.cs.last() }).collect()))
+  let mut grid = Array.filled(3, Array.filled(4, '.'))
+  grid[1][2] = '#'
+  let row = grid[1]
+  grid[1][0] = '🦀'
+  println((grid, row, grid.iter().map(fn(r: Array[Char]) { r.iter().collect_string() }).collect().join("\n")))
+  let mut out = ""
+  for c in old { out += c.to_string() }
+  let shared = out
+  for _ in 0..<40 {
+    for c in old { out += c.to_string() }
+  }
+  println((out.len(), out.byte_len(), shared, out.substring(234, 246)))
+}
+
+fn main() effects { Console } {
+  trims()
+  for s in [" ab ", "  é雪  ", "\u{3000}🦀 x🦀\u{3000}", "    ", "ab", "   " + "長い文".repeat(3000) + "   "] {
+    let all = escapes(s)
+    println((all.iter().map(fn(t: String) { t.byte_len() }).collect(), codes(all[4].substring(0, 1).unwrap_or(""))))
+  }
+  for s in ["", "a", "abc def ghi jkl", "é", "aé雪🦀", "ascii then é", "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀a"] { println(positions(s)) }
+  keys(400, " ")
+  keys(300, "\u{3000}\t")
+  keys(3, "")
+  chars()
+}
