@@ -305,9 +305,11 @@ fn snapshot(sources: &[(String, String)]) -> Fallible<(String, Option<usize>)> {
     if let Some(index) = text {
         use shiki_compiler::compiler_host::provider_source;
         sources[index].1 = provider_source("std.text").unwrap().into();
+        crate::mark_bundled(&mut sources[0].0, "std.text");
         for name in ["std.octets", "std.wire"] {
             if !sources.iter().any(|(key, _)| key == name) {
                 sources.push((name.into(), provider_source(name).unwrap().into()));
+                crate::mark_bundled(&mut sources[0].0, name);
             }
         }
     }

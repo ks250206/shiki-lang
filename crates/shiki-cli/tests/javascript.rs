@@ -81,7 +81,7 @@ fn core_tuple_and_quantity_order_signed_zeros() {
     let expected = success(cli(dir, &["run", "--target", "interpreter", "zeros.shiki"]));
     assert_eq!(
         expected,
-        "(true, true, false)\n(true, false, true)\n(false, false, false)\n"
+        "(false, false, false)\n(false, false, true)\n(false, false, false)\n"
     );
     for pipeline in ["auto", "core"] {
         let js = cli(
@@ -100,6 +100,43 @@ fn core_tuple_and_quantity_order_signed_zeros() {
 }
 
 #[test]
+fn stage0_collection_half_float_display() {
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"fn main() effects { Console } {
+  let h = 0.1.to_f16()
+  let b = 0.2.to_bf16()
+  let m: Map[String, F16] = Map.new().insert("h", h)
+  let d: Deque[BF16] = Deque.new().push_back(b)
+  let q: BinaryHeap[F16] = BinaryHeap.min().push(h)
+  println(m)
+  println(d)
+  println(q)
+  println(format("{}|{}|{}", m, d, q))
+}
+"#,
+    )
+    .unwrap();
+    let out = cli(
+        dir,
+        &[
+            "--frontend",
+            "stage0",
+            "run",
+            "main.shiki",
+            "--target",
+            "js",
+        ],
+    );
+    assert_eq!(
+        success(out),
+        "Map{\"h\": 0.1}\nDeque[0.2]\nBinaryHeap[0.1]\nMap{\"h\": 0.1}|Deque[0.2]|BinaryHeap[0.1]\n"
+    );
+}
+
+#[test]
 fn shadowed_bigint_keys_use_lexicographic_field_order() {
     let temp = tempdir().unwrap();
     let dir = temp.path();
@@ -113,12 +150,26 @@ fn main() effects { Console } {
   let mut map: Map[K, String] = Map.new()
   for s in ["2", "10"] { map = map.insert(K { n: exact.make(s) }, s) }
   for (k, value) in map.entries() { println(value) }
+  println(exact.dec())
 }
 "#,
     )
     .unwrap();
+    let mut targets = vec!["interpreter", "js"];
+    if cfg!(shiki_embedded_stage2)
+        || std::env::var_os("SHIKI_STAGE2_BIN").is_some()
+        || std::env::var_os("SHIKI_TEST_JS_STAGE2").is_some()
+    {
+        targets.extend(["native", "wasm-gc"]);
+        if Command::new("wasmtime").arg("--version").output().is_ok() {
+            targets.push("wasm");
+        }
+    }
+    let expected = "10\n2\nDecimal { v: 7 }\n";
     for (fields, init) in [
         ("value: String", "value: s"),
+        // Even a local record with the exact same layout and valid digits is structural.
+        ("canonical: String", "canonical: s"),
         ("canonical: String, extra: Int", "canonical: s, extra: 0"),
         ("canonical: String", r#"canonical: "0" + s"#),
     ] {
@@ -126,20 +177,18 @@ fn main() effects { Console } {
             dir.join("std/exact.shiki"),
             format!(
                 "module std.exact\n@derive(Eq, Hash)\npub struct BigInt {{ {fields} }}\n\
-                 pub fn make(s: String) -> BigInt {{ BigInt {{ {init} }} }}\n"
+                 pub fn make(s: String) -> BigInt {{ BigInt {{ {init} }} }}\n\
+                 pub struct Decimal {{ v: Int }}\npub fn dec() -> Decimal {{ Decimal {{ v: 7 }} }}\n"
             ),
         )
         .unwrap();
-        for target in ["interpreter", "js"] {
-            let args = [
-                "--frontend",
-                "stage0",
-                "run",
-                "--target",
-                target,
-                "main.shiki",
-            ];
-            assert_eq!(success(cli(dir, &args)), "10\n2\n", "{target}: {init}");
+        for &target in &targets {
+            let args = ["run", "--target", target, "main.shiki"];
+            if matches!(target, "interpreter" | "js") {
+                let seed = [&["--frontend", "stage0"][..], &args].concat();
+                assert_eq!(success(cli(dir, &seed)), expected, "{target}: {init}");
+            }
+            assert_eq!(success(cli(dir, &args)), expected, "{target}: {init}");
         }
     }
 }

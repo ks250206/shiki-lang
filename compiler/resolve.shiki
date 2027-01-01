@@ -99,6 +99,7 @@ pub fn erased(arena: Array[ast.Expr], id: Int, proof: fn(ast.Name) -> Bool) -> B
 }
 
 pub struct Module {
+  pub bundled: Bool,
   pub file: Int,
   // The dotted import path, `@` for the entry.
   pub path: String,
@@ -234,6 +235,7 @@ pub struct Globals {
 // ------------------------------------------------------------- loading
 
 struct Loader {
+  bundled: Set[String],
   libraries: Map[String, comptime.Library],
   // The package id of every module outside the entry's package.
   packages: Map[String, String],
@@ -249,6 +251,30 @@ struct Loader {
   ids: Map[String, Int],
 }
 
+// Keep provenance beside the package edges on the entry. These tags
+// survive reparsing, cache hits, codec rewrites and file renumbering.
+// Import syntax cannot supply a tag, and parse_edges ignores non-edges.
+pub fn with_bundled(sources: Array[(String, String)], names: Set[String]) -> Array[(String, String)] {
+  if names.is_empty() {
+    return sources
+  }
+  let mut out = sources
+  let (key, text) = sources[0]
+  let tags = names.iter().map(fn(name: String) { "+" + name }).collect().sort_by_key(fn(tag: String) { tag })
+  out[0] = (key + (if key.contains("\0") { "," } else { "\0" }) + tags.join(","), text)
+  out
+}
+
+fn bundled_paths(key: String) -> Set[String] {
+  let mut names: Set[String] = Set.new()
+  if let Some((_, rest)) = key.split_once("\0") {
+    for item in rest.split(",") {
+      if let Some(name) = item.strip_prefix("+") { names = names.insert(name) }
+    }
+  }
+  names
+}
+
 fn parse_edges(key: String) -> Map[String, String] {
   let mut edges: Map[String, String] = Map.new()
   if let Some((_, rest)) = key.split_once("\0") {
@@ -261,7 +287,7 @@ fn parse_edges(key: String) -> Map[String, String] {
   edges
 }
 
-fn build_package_tables(sources: Array[(String, String)]) -> (Map[String, String], Map[String, String]) {
+fn build_package_tables(sources: Array[(String, String)], bundled: Set[String]) -> (Map[String, String], Map[String, String]) {
   let mut packages: Map[String, String] = Map.new()
   let mut by_pkg: Map[String, String] = Map.new()
   for (i, (key, _)) in sources.iter().enumerate() {
@@ -282,13 +308,20 @@ fn build_package_tables(sources: Array[(String, String)]) -> (Map[String, String
         own = id + "\0" + local
       }
     }
-    by_pkg = by_pkg.insert(own, path)
+    // A shared library is the fallback. It must never overwrite a local
+    // binding, regardless of which package imported it first.
+    if !bundled.contains(path) { by_pkg = by_pkg.insert(own, path) }
   }
   (packages, by_pkg)
 }
 
 fn resolve_target(edges: Map[String, String], by_pkg: Map[String, String], from_pkg: String, requested: String) -> Option[String] {
-  if requested.starts_with("std.") || requested.starts_with("wit.") || requested == "<prelude>" {
+  if requested.starts_with("std.") && !edges.contains_key(from_pkg + ":std") {
+    // A package-local override has its own canonical path. Only the
+    // bundled fallback shares a name across packages.
+    return Some(by_pkg.get(from_pkg + "\0" + requested).unwrap_or(requested))
+  }
+  if requested.starts_with("wit.") || requested == "<prelude>" {
     return Some(requested)
   }
   if edges.is_empty() {
@@ -1130,7 +1163,8 @@ pub fn order_with(sources: Array[(String, String)], cached: Map[String, Program]
   let mut trees: Map[String, Program] = Map.new()
   let mut index: Map[String, Int] = Map.new()
   let edges = if sources.is_empty() { Map.new() } else { parse_edges(sources[0].0) }
-  let (packages, by_pkg) = build_package_tables(sources)
+  let bundled = if sources.is_empty() { Set.new() } else { bundled_paths(sources[0].0) }
+  let (packages, by_pkg) = build_package_tables(sources, bundled)
   for (i, (key, _)) in sources.iter().enumerate() {
     let path = key.split("\0")[0]
     if !index.contains_key(path) { index = index.insert(path, i) }
@@ -1415,7 +1449,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
     let site = at(file, imp.alias.span)
     // Its packet functions trust the bundled modules to pass valid UTF-8.
     // Other code only gets the Bytes and ByteBuf that with_octets adds.
-    if imp.path == "std.octets" && imp.alias.text != "#octets" && !path.starts_with("std.") {
+    if imp.path == "std.octets" && imp.alias.text != "#octets" && !l.bundled.contains(path) {
       return Err(problem("SHK-I002", site, "cannot import 'std.octets': not found"))
     }
     let target = match resolve_target(l.edges, l.by_pkg, package, imp.path) {
@@ -1559,7 +1593,7 @@ fn visit(l: Loader, source: String, file: Int, path: String, expected: Option[(S
   let program = add_imported_witnesses(l, program, aliases, selected)
   let (kinds, values) = declared(program)
   let prefix = if file == 0 { "" } else { path + "." }
-  let md = Module { file, path, prefix, program, defines_macros, aliases, selected, reexports, package, types: kinds, values }
+  let md = Module { bundled: l.bundled.contains(path), file, path, prefix, program, defines_macros, aliases, selected, reexports, package, types: kinds, values }
   let mut modules = l.modules
   modules[file] = Some(md)
   let l = Loader { modules, ..l }
@@ -2338,11 +2372,12 @@ pub fn load_with(sources: Array[(String, String)], parsed: Map[String, Program])
   let sources = with_builtin_sources(sources)
   let (root_key, entry) = sources[0]
   let edges = parse_edges(root_key)
-  let (packages, by_pkg) = build_package_tables(sources)
+  let bundled = bundled_paths(root_key)
+  let (packages, by_pkg) = build_package_tables(sources, bundled)
   let root_path = if root_key.starts_with("std.") { root_key.split("\0")[0] } else { "@" }
   let init_ids = if root_path == "@" { Map.new() } else { Map.new().insert(root_path, 0) }
   let init_active = if root_path == "@" { Set.new() } else { Set.new().insert(root_path) }
-  let l = Loader { parsed, sources, packages, edges, by_pkg, libraries: Map.new(), constants: Map.new(), modules: [None], active: init_active, ids: init_ids }
+  let l = Loader { bundled, parsed, sources, packages, edges, by_pkg, libraries: Map.new(), constants: Map.new(), modules: [None], active: init_active, ids: init_ids }
   let mut l = visit(l, entry, 0, root_path, None)?
   if let Some(prelude) = source_of(l, "<prelude>") {
     let id = l.modules.len()
@@ -2515,7 +2550,9 @@ fn only_bundled_modules_import_octets() {
   let octets = ("std.octets", "module std.octets\npub struct Bytes { raw: Int }\npub struct ByteBuf { raw: Int }\npub fn packet_text(data: Bytes) -> String { \"\" }")
   let wire = ("std.wire", "module std.wire\nimport std.octets\npub fn text(data: Bytes) -> String { octets.packet_text(data) }")
   let dep = ("dep", "module dep\nimport std.octets.{packet_text}")
-  assert load([("@", "import std.wire\nfn f(x: Bytes) -> String { wire.text(x) }"), wire, octets]).is_ok()
+  let graph = [("@", "import std.wire\nfn f(x: Bytes) -> String { wire.text(x) }"), wire, octets]
+  assert load(graph).unwrap_err().code == "SHK-I002"
+  assert load(with_bundled(graph, Set.new().insert("std.wire"))).is_ok()
   for source in ["import std.octets", "import std.octets as o", "pub import std.octets.{Bytes}", "import dep"] {
     let err = load([("@", source), dep, octets]).unwrap_err()
     assert err.code == "SHK-I002" && err.message == "cannot import 'std.octets': not found"

@@ -1,0 +1,12 @@
+import std.battery
+
+@test
+fn one_hour_discharge() -> Result[Unit, String] {
+  let start = battery.Sample { time_s: 0.0, current_a: 2.0, voltage_v: 4.0 }
+  let end = battery.Sample { time_s: 3600.0, current_a: 2.0, voltage_v: 3.0 }
+  let totals = battery.integrate([start, end])?
+  assert (totals.discharge_ah == 2.0)
+  assert (totals.discharge_wh == 7.0)
+  assert (totals.charge_ah == 0.0)
+  Ok(())
+}

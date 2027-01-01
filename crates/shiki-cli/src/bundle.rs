@@ -16,7 +16,15 @@ pub fn encode(project: &Project, sources: &[(String, String)]) -> Vec<u8> {
                 .skip(1)
                 .filter_map(|(path, text)| {
                     let key = Path::new(path).strip_prefix(&p.src).ok()?;
-                    Some((key.to_string_lossy().replace('\\', "/"), text.clone()))
+                    let key = key.to_string_lossy().replace('\\', "/");
+                    // The runner has the same library. In a snapshot, a `std`
+                    // module is the package's own and shadows that library,
+                    // without access to its intrinsics.
+                    let own = match &p.snapshot {
+                        Some(files) => files.contains_key(&key),
+                        None => Path::new(path).is_file(),
+                    };
+                    (own || !key.starts_with("std/")).then(|| (key, text.clone()))
                 })
                 .collect::<BTreeMap<_, _>>();
             (&p.src, &p.deps, files)

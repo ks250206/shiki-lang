@@ -143,7 +143,7 @@ function groupedText(s, separator, size) {
 }
 // `[[fill]align][+][#][0][width][,|_][.precision][type]`, as basics::FormatSpec;
 // width and precision may be `N$`, taken from argument N (ADR 0123).
-function formatField(value, spec, args = []) {
+function formatField(value, spec, args = [], rendered = false) {
   // `{}`: the display text, as the general path below produces it.
   if (spec === "") {
     const s = value?.shaped !== undefined ? display(value.shaped, value.shape)
@@ -169,7 +169,7 @@ function formatField(value, spec, args = []) {
   const split = text => text.startsWith("-") ? (negative = true, text.slice(1)) : text;
   if (mode === "?") {
     if (precision !== undefined || plus || alternate || zero) return null;
-    s = value?.shaped !== undefined ? nested(value.shaped, value.shape)
+    s = rendered ? value : value?.shaped !== undefined ? nested(value.shaped, value.shape)
       : nested(value?.narrow !== undefined ? shown(value.narrow, value.dtype) : value);
   } else if (value?.shaped !== undefined
     && !(typeof value.shaped === "number" && typeof value.shape === "string" && value.shape !== "c")) {
@@ -233,7 +233,7 @@ function formatValues([template, ...args], span, widths = "") {
         if (Number(m[1]) >= args.length) invalid();
         used[Number(m[1])] = true;
       }
-      part = formatField(args[index], match[2] ?? "", args);
+      part = formatField(args[index], match[2] ?? "", args, widths[index] === "t");
       if (part === null) invalid();
     }
     if (exact) size += textSize(part);

@@ -57,7 +57,10 @@ def retry_reason(row):
         if result.get("timeout"):
             return f"{phase} timeout"
         error = result.get("error") or ""
-        if re.search(r"\bEAGAIN\b|\[Errno 11\] Resource temporarily unavailable", error):
+        # A process that another worker is starting holds a copy of every socket until it calls exec. The listener
+        # of the previous peer can live on in it for a moment. After the pool drains, nothing else starts processes.
+        if re.search(r"\bEAGAIN\b|\[Errno 11\] Resource temporarily unavailable"
+                     r"|^peer: \[Errno (?:48|98)\] Address already in use", error):
             return f"{phase}: {error}"
     stderr = run.get("stderr") or ""
     if (row.get("id", "").endswith("@wasm-gc") and run.get("exit") == 1 and not run.get("diagnostic")

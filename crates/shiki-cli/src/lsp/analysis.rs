@@ -150,12 +150,8 @@ impl Server {
                 let (source, standard) = if !external && let Some(text) = self.overlay(&path) {
                     (text.to_owned(), false)
                 } else {
-                    match project.read_module(id, &module, || self.read(&path)) {
-                        Ok(source)
-                            if shiki_interpreter::standard_module(&module) != Some(&source) =>
-                        {
-                            (source, false)
-                        }
+                    match project.read_module_origin(id, &module, || self.read(&path)) {
+                        Ok((source, false)) => (source, false),
                         _ => match bundled(&module) {
                             Some(text) => (text, true),
                             None => {
@@ -165,6 +161,9 @@ impl Server {
                         },
                     }
                 };
+                if standard {
+                    crate::mark_bundled(&mut modules[0].key, &module);
+                }
                 let path = if external || !path.is_absolute() || standard {
                     source_uri(&source)
                 } else {

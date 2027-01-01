@@ -235,7 +235,9 @@ impl Project {
                 .iter()
                 .find_map(|p| p.deps.iter().find(|(_, d)| **d == id).map(|(a, _)| a))
         };
-        let message = bindings::user_names(message);
+        let message = bindings::user_names(message)
+            .replace("#local.std.", "std.")
+            .replace("#local::std::", "std::");
         let mut out = String::with_capacity(message.len());
         let mut rest = message.as_str();
         while let Some(at) = rest.find('#') {
@@ -328,9 +330,22 @@ impl Project {
         module: &str,
         fallback: impl FnOnce() -> io::Result<String>,
     ) -> io::Result<String> {
+        self.read_module_origin(package, module, fallback)
+            .map(|(text, _)| text)
+    }
+
+    /// Keep the loader's decision even for a byte-for-byte copy of a library.
+    fn read_module_origin(
+        &self,
+        package: usize,
+        module: &str,
+        fallback: impl FnOnce() -> io::Result<String>,
+    ) -> io::Result<(String, bool)> {
         if let Some(generated) = self.generated(package, module) {
             let source = generated.get(module).cloned();
-            return source.ok_or_else(|| io::ErrorKind::NotFound.into());
+            return source
+                .map(|text| (text, false))
+                .ok_or_else(|| io::ErrorKind::NotFound.into());
         }
         let result = if let Some(sources) = &self.packages[package].snapshot {
             let key = format!("{}.shiki", module.replace('.', "/"));
@@ -341,7 +356,12 @@ impl Project {
         } else {
             fallback()
         };
-        shiki_interpreter::with_standard_module(module, result)
+        match result {
+            Ok(text) => Ok((text, false)),
+            Err(e) => {
+                shiki_interpreter::with_standard_module(module, Err(e)).map(|text| (text, true))
+            }
+        }
     }
 
     /// The directory of the package's shiki.toml when the project is a
@@ -3456,6 +3476,15 @@ const STAGE2_SYNC_EVENTS_SOURCE: &str =
     "module std.sync_events\n\npub enum BroadcastRecv[T] { Item(T), Lagged(Int), Closed }\n";
 
 #[cfg(not(target_family = "wasm"))]
+fn mark_bundled(entry: &mut String, module: &str) {
+    // Same source-graph metadata as resolve.with_bundled. The first field
+    // contains the package edges and stays intact when a provider is added.
+    entry.push(if entry.contains('\0') { ',' } else { '\0' });
+    entry.push('+');
+    entry.push_str(module);
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn gather_analysis_modules(
     project: &Project,
     entry_path: &str,
@@ -3469,6 +3498,7 @@ fn gather_analysis_modules(
     let mut inputs = vec![(entry_key.clone(), entry_path.to_owned(), entry_source)];
     let mut modules = BTreeMap::new();
     if !entry_key.starts_with('@') {
+        mark_bundled(&mut inputs[0].0, &entry_key);
         modules.insert((0usize, entry_key), 0usize);
     }
     let mut pending: Vec<_> = project
@@ -3537,8 +3567,10 @@ fn gather_analysis_modules(
             };
             let content = if module.starts_with("std.") && !path.is_file() {
                 if let Some(patched) = shiki_compiler::compiler_host::provider_source(&module) {
+                    mark_bundled(&mut inputs[0].0, &module);
                     Ok(patched.to_owned())
                 } else if let Some(base) = shiki_interpreter::standard_module(&module) {
+                    mark_bundled(&mut inputs[0].0, &module);
                     let mut text = base.to_owned();
                     if let Some(ext) = shiki_interpreter::standard_extension(&module) {
                         text.push_str(ext);
@@ -3587,6 +3619,36 @@ fn load_source(
     })
 }
 
+fn local_std_key(package: usize, module: &str) -> String {
+    if package == 0 {
+        format!("#local.{module}\0{module}#")
+    } else {
+        format!("#{package}.{module}\0{module}#{package}")
+    }
+}
+
+/// Keep the linker's diagnostics for malformed and mismatched headers.
+fn hide_matching_header(source: &mut String, module: &str) {
+    use shiki_syntax::Kind;
+    let (tokens, _) = shiki_syntax::lex_recovering(source);
+    let mut tokens = tokens
+        .iter()
+        .filter(|t| t.kind != Kind::Trivia)
+        .skip_while(|t| t.kind == Kind::Newline || t.text(source) == ";");
+    let Some(start) = tokens.next().filter(|t| t.text(source) == "module") else {
+        return;
+    };
+    let mut end = start.span.end;
+    let mut name = String::new();
+    for t in tokens.take_while(|t| t.kind != Kind::Newline && t.text(source) != ";") {
+        name.push_str(t.text(source));
+        end = t.span.end;
+    }
+    if name == module && imports::parse_imports(source).is_ok() {
+        source.replace_range(start.span.start..end, &" ".repeat(end - start.span.start));
+    }
+}
+
 fn load_snapshot(
     project: &Project,
     sources: &mut Vec<(String, String)>,
@@ -3601,6 +3663,7 @@ fn load_snapshot(
     let mut sync = shiki_interpreter::sync_api::Prelude::default();
     let mut inputs = vec![("@".to_owned(), source.clone())];
     let mut paths = vec![sources[0].0.clone()];
+    let mut bundled_inputs = vec![false];
     let mut modules = BTreeMap::new();
     let mut pending: Vec<_> = project
         .extra
@@ -3631,10 +3694,15 @@ fn load_snapshot(
             break;
         };
         let path = project.module_file(id, &module);
-        let content = project.read_module(id, &module, || read(&path));
-        let Ok(content) = content else { break };
+        let content = project.read_module_origin(id, &module, || read(&path));
+        let Ok((content, bundled)) = content else {
+            break;
+        };
+        bundled_inputs.push(bundled);
         // The key of `resolve.load_with`, with the id of the package.
-        let key = if id == 0 || name.starts_with("std.") {
+        let key = if !bundled && module.starts_with("std.") {
+            local_std_key(id, &module)
+        } else if id == 0 || name.starts_with("std.") {
             name
         } else {
             format!("{name}\0{module}#{id}")
@@ -3808,9 +3876,21 @@ fn load_snapshot(
             if prelude && name == prelude::MODULE {
                 return (0, name.into());
             }
-            project.resolve(from, name)
+            let resolved = project.resolve(from, name);
+            // The Rust evaluator and JS emitter use the frozen linker's names
+            // for exact arithmetic, ordering and display. Keep the same private
+            // namespace as cli.gather without changing package visibility.
+            if resolved.1.starts_with("std.")
+                && let Some(&index) = modules.get(&resolved)
+                && !bundled_inputs[index]
+            {
+                return (resolved.0, format!("#local.{}", resolved.1));
+            }
+            resolved
         },
         |package, module, id| {
+            let shadow = module.strip_prefix("#local.");
+            let module = shadow.unwrap_or(module);
             owners.resize(id + 1, package);
             if prelude && package == 0 && module == prelude::MODULE {
                 debug_assert_eq!(id, sources.len());
@@ -3826,15 +3906,15 @@ fn load_snapshot(
                 return Ok(text);
             }
             let path = project.module_file(package, module);
-            let mut content = if let Some(&index) = modules.get(&(package, module.to_owned())) {
-                ids[index] = Some(id);
-                inputs[index].1.clone()
-            } else {
-                project
-                    .read_module(package, module, || read(&path))
-                    .map_err(|e| project.not_found(package, module, &path, e))?
-            };
-            let bundled = shiki_interpreter::standard_module(module) == Some(content.as_str());
+            let (mut content, bundled) =
+                if let Some(&index) = modules.get(&(package, module.to_owned())) {
+                    ids[index] = Some(id);
+                    (inputs[index].1.clone(), bundled_inputs[index])
+                } else {
+                    project
+                        .read_module_origin(package, module, || read(&path))
+                        .map_err(|e| project.not_found(package, module, &path, e))?
+                };
             // The frozen syntax library must also load these modules on its
             // own. Link the wrappers that require the extended prelude here.
             if bundled && let Some(extension) = shiki_interpreter::standard_extension(module) {
@@ -3843,12 +3923,13 @@ fn load_snapshot(
             if let Some(r) = report.as_deref_mut() {
                 // Use the linker's identity even when the first import was
                 // unqualified (e.g. journal inside the plot dependency).
-                r.modules
-                    .push(if package == 0 || module.starts_with("std.") {
-                        module.to_owned()
-                    } else {
-                        format!("#{package}.{module}\0{module}#{package}")
-                    });
+                r.modules.push(if !bundled && module.starts_with("std.") {
+                    local_std_key(package, module)
+                } else if package == 0 || module.starts_with("std.") {
+                    module.to_owned()
+                } else {
+                    format!("#{package}.{module}\0{module}#{package}")
+                });
                 #[cfg(not(target_family = "wasm"))]
                 if project.packages[package].registry || bundled {
                     r.virtual_files.insert(id);
@@ -3873,10 +3954,23 @@ fn load_snapshot(
                 r.rewrites.push(rewrite);
             }
             sources.push((path.display().to_string(), content.clone()));
-            Ok(sync.prepare(&content))
+            let mut prepared = sync.prepare(&content);
+            // The linker compares the optional header with its internal key.
+            // Elide only a matching declaration in its private input, keeping
+            // byte offsets and the original source for diagnostics.
+            if shadow.is_some() {
+                hide_matching_header(&mut prepared, module);
+            }
+            Ok(prepared)
         },
     );
     let result = result.map_err(|mut d| {
+        // Import diagnostics are relocated before user_names runs.
+        if let Some(local) =
+            imports::mismatched(&d.message).and_then(|name| name.strip_prefix("#local."))
+        {
+            d.message = format!("module name does not match '{local}'");
+        }
         let package = owners.get(d.span.file).copied().unwrap_or(0);
         hints::import_item(project, package, &mut d, &read);
         d

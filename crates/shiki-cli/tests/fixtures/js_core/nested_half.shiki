@@ -1,0 +1,14 @@
+struct Measurements { h: F16, b: BF16, both: (F16, BF16) }
+enum Reading { Sample(BF16) }
+fn main() effects { Console } {
+  let h = 0.1.to_f16()
+  let b = 0.2.to_bf16()
+  let r = Measurements { h, b, both: (h, b) }
+  println([0.1.to_f16()])
+  println(Some(0.1.to_f16()))
+  println((h, b, 0.0999755859375, [Some(b)]))
+  println(r)
+  println(Reading.Sample(b))
+  println(format("{:>8}|{}", 0.1.to_f16(), [0.1.to_f16()]))
+  println(format("{}|{:?}|{}|{}|{:.8}", b, Some([h]), (b, h), r, h))
+}

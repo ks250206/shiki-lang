@@ -93,6 +93,12 @@ only the individual measurements that timed out or reported a transient
 precedence over a timeout. A failed comparison or compiler diagnostic never
 triggers a retry. Retrying a reference leaves its target measurements intact.
 
+The port of a peer can be busy although its inputs never overlap (v0.15.0).
+A process that another worker starts holds a copy of the listening socket
+until it calls `exec`, so the next peer on that port can fail to bind with
+`peer: [Errno 98] Address already in use`. The driver retries this error
+under the same rule. No other process is starting by then.
+
 **Emit with the compiled emitter in tests of Stage 0** (#878, 2026-12-28).
 A source build interprets `compiler/main.shiki` for each WASI module, about
 a hundred times slower than Stage 2 runs the same source. Four suites did
@@ -113,7 +119,7 @@ every case is interpreted as before.
 50 minutes, and Windows ran the longest jobs. Every check still runs once.
 
 - `platform-native` has two Windows shards. Each step runs in exactly one,
-  and macOS runs all. Shard 2/2 writes the `win-dev` cache. The unit graphs
+  and macOS originally ran all. Shard 2/2 writes the `win-dev` cache. The unit graphs
   of Cargo show that its commands build every dependency of shard 1/2, while
   shard 1/2 misses those of the GPU check, of the tests of
   `shiki-interpreter` alone and of the Stage 1 builder. With 1/2 as the
@@ -129,16 +135,153 @@ every case is interpreted as before.
   flags that no profile changes. Checking and lowering took 6 seconds. A
   release build would save only those and compile 25 more dependencies.
 
-On Linux, `selfhost-wasi` has four hash shards instead of two.
+On Linux, `selfhost-wasi` grew from two hash shards to four.
 `numerical_standard_modules` ran for up to 13.5 minutes, so no number of
 shards could make `backends` shorter. It is now one test for each of its four
 modules. The recorded times include two more runs. With them the slowest
 `selfhost` shard would have needed about 15 minutes of tests instead of 21.
 
-The shortest possible run is now a chain on Linux: `selfhost-bootstrap`,
-`package-linux`, then `backends`. From the times of those two runs we expect
-about 38 and 41 minutes for it. The bootstrap alone took 12 minutes in one and
-19 in the other. No run has measured the new schedule yet.
+## v0.15.0 critical path
+
+[Run 53036566684](https://github.com/ks250206/shiki-lang/actions/runs/53036566684)
+on #1208 took 49.3 minutes. Scope finished at minute 2.1, the WASI artifacts
+at 5.1 and bootstrap at 17.3. The last Rust shard spent over ten minutes
+compiling after bootstrap. Interop compiled for another 5.6 minutes on its
+own runner, then spent 11.4 minutes on components and 10.1 on JavaScript
+in sequence. These measurements include a failed run. In particular, one
+WASI shard stopped early.
+
+**Build development tests during bootstrap.** After `wasi-artifacts`,
+`dev-build` archives the workspace tests once for four Rust shards. It
+also supplies both native provider archives. Its workspace runner writes
+`linux-dev` on main and runs rustfmt, Clippy, doctests, the all-features
+runtime tests and the Shiki formatting check when proof is out of scope.
+The default-feature tests of `shiki-providers` and `shiki-rt` launch Cargo
+and run there as in `release-build`. The other 3,669 of the original
+3,777 development tests run from the archive.
+
+On non-draft changes in interop scope, a second runner of `dev-build`
+archives just the six CLI test binaries with the original CLI-only Cargo
+feature selection. A workspace build also enables GPU dependencies through
+`shiki-gpu`. The first interop shard runs the 30 ignored component tests
+and the second the 55 other ignored binding tests. The latter also runs
+Chromium and the conditional plot check. The counts describe this revision.
+Both shards discover the full binding list on every run. The same JUnit
+gate checks the two sets and the time-based shards for missing, duplicate
+and unexpected tests.
+
+Interop scope implies Rust and selfhost scope. Drafts with Rust changes
+still build and run the four Rust shards with Stage 1. Rust-only changes
+also use Stage 1. A skipped or failed development build cannot activate
+the fallback. Drafts still fail `ci-required`.
+
+**Start independent work after scope.**
+
+- `candidate-prepare-linux` builds the native providers and GPU-enabled
+  bridge. As on Windows, packaging validates the prepared bundle against
+  the revision, host and Cargo metadata before linking the embedded CLI.
+  Six backend shards and two portable shards still unpack the candidate ZIP
+  and remove the archive's unpackaged CLI before discovery. A standalone
+  compiler cannot verify the packaged installation.
+- `gpu-build` runs all-feature Clippy, builds the static GPU provider,
+  checks tensor lifetime and runs the seeded science command. `gpu` puts
+  the provider next to its CLI and retains the embedded Stage 2 integration
+  tests and CPU/GPU comparison on Lavapipe.
+- `wasi-https-host` builds the separate loopback host. The WASI archive
+  still needs Stage 2, the WASI modules and the native providers from
+  `linux-test-build`. The CLI build script links the object and sets
+  compile-time configuration that changes which route tests exist.
+  Four hash shards run the normal tests. Two more run the ignored
+  JavaScript tests concurrently. The first normal shard checks budgets.
+- Both macOS and Windows run each platform check once across two shards.
+  Shard 2/2 writes the platform's development cache on main.
+
+**Estimate before the next full run.** For each suite, run
+`shard_tests.plan` on the full test list with the checked-in times and
+one second per unknown test. Simulate four free workers by assigning the
+next test to the first worker to finish. The replay column keeps that
+order and substitutes individual elapsed times from #1208, including
+failed tests. All times below are seconds. The sum column counts work
+across workers, while the last two columns estimate elapsed test time.
+
+| Suite | Shards | Tests | Largest sum | Four workers | Replay |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust | 4 | 3,669 | 2,087 | 522 | 551 |
+| Selfhost | 16 | 1,362 | 2,558 | 661 | 931 |
+| Release | 3 | 3,724 | 2,760 | 690 | 624 |
+| Backends | 6 | 73 | 809 | 405 | 630 |
+
+The same replay took 1,266 seconds for the slowest of 12 selfhost shards.
+Release finished between minutes 29.6 and 33.0 with three shards. For
+backends, eight shards gave the same maximum as six because one test took
+630 seconds. Across the 1,822 Wasm matrix rows, moving from 12 to 16
+shards reduces the largest sum of baseline build, run and per-shard
+reference times from 2,119 to 1,392 seconds. The matrix gate still requires
+every shard, row and probe and checks fallback and regression policy.
+
+The target is 30–33 minutes. With the same bootstrap, selfhost projects
+to about minute 34 including a minute of setup. Rust and interop can
+finish around minutes 28–33 if the development build finishes by minute
+20. The package path is less certain. A package at minute 22 followed by
+the slowest backend test and setup would finish near minute 34. Rebuilding
+dependencies on the final packaging runner and slower machines can add
+time. GitHub Actions allows 40 concurrent jobs for this repository. With
+shards waiting for runners at that limit, the projected full run takes
+36–38 minutes. Only another full run can establish the wall time.
+
+## Pure Shiki standard library changes (#1200)
+
+On pull requests, [ci_scope.py](../scripts/ci_scope.py) compares the tested
+merge with its first parent. The fast route accepts changes to `std.battery`,
+`std.constants`, `std.crystal`, `std.semver` and standalone tests under
+`crates/shiki-syntax/tests/std/`. These suites use the test runner. They
+live with the library because [ADR 0363](0363-wasm-target-matrix.md)
+reserves the top-level `tests/` corpus for measured inputs and their
+modules. Mixed guide and library changes take the full route so `guide`
+still checks the documentation. Changes to sensitive pages, registrations
+or other modules take the normal route, as do deleted or redirected sources.
+Pushes to main and manual runs still verify the embedded library.
+
+The list is closed under reverse imports. Scope scans all standard modules,
+so an outside importer rules out the fast route. For example, `std.email`
+imports `std.mime`. The [scope tests](../scripts/test_ci_scope.py) also
+check compiler, syntax, interpreter, CLI, provider, runtime and proof
+references outside the two registries. Scope checks host calls and admits
+only reviewed pure imports. The two additional dependencies, `std.math`
+and `std.spectroscopy`, can be staged for `std.crystal`. Changes to those
+dependencies still require full CI.
+
+For a ready pull request, `stdlib-fast` installs the SHA-256-verified Linux
+release pinned to `v0.14.3`. The release embeds its own `std.*` modules.
+[stdlib_fast.py](../scripts/stdlib_fast.py) stages the working tree sources
+and their pure dependencies under `cistd/`, rewriting module declarations,
+imports and qualified references in code. A separate workspace changes the
+body of the existing `Version.compare` method. The job requires `shiki test`
+and all four run targets to observe the changed result.
+
+Write zero-argument `@test` functions under `crates/shiki-syntax/tests/std/`
+that call the imported module and assert expected results. Scope also discovers
+standalone programs under `tests/`, `examples/` and `crates/` that use the
+module and need no external fixtures or arguments. Every changed module
+must have behavioural coverage or scope selects full CI. The runner
+independently fails if coverage is missing. It checks formatting on changed Shiki files,
+follows reverse imports, type-checks affected modules and tests, and runs
+the dedicated tests first. It replays the cases reported by `shiki test`
+on the interpreter, Native, JavaScript and WasmGC. Returning `Err` or
+`None` fails replay. Unsupported signatures also fail. Standalone programs
+run on the same targets and their standard output must agree.
+
+When bumping the release, update the `setup-shiki` version in the
+[workflow](../.github/workflows/ci.yml), its assertion in the
+[workflow tests](../scripts/test_ci_workflow.py) and the pin here.
+Run the new binary against all listed modules, including the local-source
+probe. Check that a broken major-version comparison and tests returning
+`Err` or `None` still fail.
+
+[ci_gate.py](../scripts/ci_gate.py) requires `stdlib-fast` on this route
+and accepts only the three jobs `scope`, `stdlib-fast` and `ci-required`.
+All other jobs, including `audit` and `editor`, skip. Drafts cannot pass
+the gate. Documentation-only PRs still require `audit`, `editor` and `guide`.
 
 ## Not chosen
 

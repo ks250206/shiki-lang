@@ -941,6 +941,7 @@ fn package_snapshot(
         })
         .collect();
     let mut fields = Vec::new();
+    let mut providers = Vec::new();
     let mut modules = std::collections::HashSet::new();
     let mut pending = vec!["@".to_owned()];
     while let Some(module) = pending.pop() {
@@ -974,6 +975,9 @@ fn package_snapshot(
         } else {
             None
         };
+        if facade.is_some() {
+            providers.push(module.clone());
+        }
         // A module with its own source keeps the path that errors name.
         let facade = facade.filter(|text| inputs.get(module.as_str()).is_none_or(|i| i.2 != *text));
         let (local, path, text) = if let Some(text) = facade {
@@ -1004,17 +1008,33 @@ fn package_snapshot(
                 None if name.starts_with("std.") || name.starts_with("wit.") => ("", name.as_str()),
                 None => (owner, name.as_str()),
             };
-            pending.push(if id.is_empty() {
-                path.to_owned()
+            let local = if owner.is_empty() {
+                format!("#local.{name}")
             } else {
-                format!("#{id}.{path}")
-            });
+                format!("#{owner}.{name}")
+            };
+            pending.push(
+                if name.starts_with("std.") && inputs.contains_key(local.as_str()) {
+                    local
+                } else if id.is_empty() {
+                    path.to_owned()
+                } else {
+                    format!("#{id}.{path}")
+                },
+            );
         }
         let origin = crate::host_source::emitter_origin(&path, text);
         fields.extend([module, local.to_owned(), path, text.to_owned()]);
         if let Some(record) = origin {
             fields.extend(record);
         }
+    }
+    for provider in providers {
+        if !fields[1].is_empty() {
+            fields[1].push(',');
+        }
+        fields[1].push('+');
+        fields[1].push_str(&provider);
     }
     Ok(fields.join("\0"))
 }

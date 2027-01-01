@@ -1,0 +1,6 @@
+import std.constants
+
+@test
+fn speed_of_light() {
+  assert (constants.c().to(MeterPerSecond) == 299792458.0)
+}

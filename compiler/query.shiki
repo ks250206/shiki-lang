@@ -1035,7 +1035,7 @@ fn parse_fallback_modules(sources: Array[(String, String)], skip_req_files: Set[
   for (i, (key, code)) in sources.iter().enumerate() {
     if skip_req_files.contains(i) { continue }
     if let Ok(program) = parser.parse_syntax(code) {
-      mods = mods.push(Module { file: i, path: key, prefix: if key == "@" { "" } else { key + "." }, program, defines_macros: !program.macros.is_empty(), aliases: Map.new(), selected: Map.new(), reexports: Map.new(), package: "", types: Map.new(), values: Map.new() })
+      mods = mods.push(Module { bundled: false, file: i, path: key, prefix: if key == "@" { "" } else { key + "." }, program, defines_macros: !program.macros.is_empty(), aliases: Map.new(), selected: Map.new(), reexports: Map.new(), package: "", types: Map.new(), values: Map.new() })
     }
   }
   mods

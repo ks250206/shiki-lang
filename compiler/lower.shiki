@@ -1266,6 +1266,7 @@ fn negated(cx: Context, s: State, at: ir.Span, t: Ty, operand: types.Ty, value: 
 fn unordered(t: types.Ty) -> Bool {
   match t {
     types.Ty.TyF64 | types.Ty.TyNarrow(_) => true,
+    types.Ty.TyNamed("Quantity", _) => units.dim(t) != "",
     types.Ty.TyNamed(q, parts) if q == types.TUPLE => parts.iter().any(unordered),
     _ => false,
   }
@@ -1315,14 +1316,14 @@ fn scalar_binary(cx: Context, s: State, at: ir.Span, t: Ty, op: String, receiver
     }
     if ["<", ">", "<=", ">="].contains(op) {
       if cx.p.table.host.javascript {
-        // Tuple fields distinguish signed zeros. Keep an unordered result
+        // Tuple relations use IEEE partial order. Keep an unordered result
         // in F64 so NaN never reaches the Int order used by collections.
         if types.constructor(receiver) == types.TUPLE && holds_float(receiver) && structural_order(cx.p, receiver) {
           let (state, order) = emit(cx, s, at, Ty.F64, Op.Intrinsic("js.tuple_cmp", vs))?
           let (next, zero) = cfg.emit(state, at, Ty.F64, Op.Literal(Literal.F64(0)))
           return binary(cx, next, at, t, op, order, zero)
         }
-      } else if cx.p.table.language.operators && unordered(receiver) {
+      } else if (cx.p.table.language.operators || cx.p.table.wasm) && types.constructor(receiver) == types.TUPLE && unordered(receiver) {
         return tuple_order(cx, s, at, op, types.parts(receiver), vs)
       }
       let (state, order) = value_order(cx, s, at, receiver, vs)?
@@ -7908,20 +7909,33 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
   if cx.p.table.host.javascript {
     // Half values share the F64 carrier. Keep the width until the runtime
     // knows whether a field asks for shortest text or an exact precision.
-    let mut widths = ""
+    let mut arguments: Array[types.Ty] = []
     let mut narrow = false
     for child in cx.arena[id].children.iter().skip(1) {
-      widths += match inferred(cx, child) {
-        Ok(types.Ty.TyNarrow(w)) => {
-          narrow = true
-          if w == "F16" { "h" } else if w == "BF16" { "b" } else { "-" }
-        },
-        _ => "-",
-      }
+      let source = inferred(cx, child)?
+      if let types.Ty.TyNarrow(_) = source { narrow = true }
+      arguments = arguments.push(source)
     }
     if narrow || template_text.is_none() {
-      let (s, descriptor) = cfg.emit(initial, at, Ty.String, Op.Text(widths))
-      return emit(cx, s, at, Ty.String, Op.Intrinsic("js.format", [descriptor].concat(vs)))
+      // Render aggregates while their source type is known. Mark the result
+      // as already displayed so a debug placeholder does not quote it.
+      let mut s = initial
+      let mut values = vs
+      let mut widths = ""
+      for (i, source) in arguments.iter().enumerate() {
+        match source {
+          types.Ty.TyNarrow(w) => { widths += if w == "F16" { "h" } else if w == "BF16" { "b" } else { "-" } },
+          _ if hides_carrier(cx, source) => {
+            let (next, text) = value_text(cx, s, at, source, vs[i + 1])?
+            values[i + 1] = text
+            widths += "t"
+            s = next
+          },
+          _ => { widths += "-" },
+        }
+      }
+      let (s, descriptor) = cfg.emit(s, at, Ty.String, Op.Text(widths))
+      return emit(cx, s, at, Ty.String, Op.Intrinsic("js.format", [descriptor].concat(values)))
     }
   }
   let text = template_text.ok_or(hir.reject(at, "format template"))?
@@ -13420,7 +13434,7 @@ fn root_jobs(p: hir.Package, root: Option[String]) -> Result[mono.Queue, Problem
     }
     // Imported standard modules can contain contracts or host operations
     // unrelated to the target. Queue their callees on demand like the prelude.
-    if root.is_none() && p.g.modules[f.home].path.starts_with("std.") { continue }
+    if root.is_none() && p.g.modules[f.home].bundled { continue }
     let named = match root {
       Some(n) => p.functions[i].name == n || p.functions[i].name == "@::" + n,
       None => true,
@@ -13518,13 +13532,13 @@ fn requested(p: hir.Package, jobs: mono.Queue, functions: Array[ir.Function], in
   }
   while true {
     let in_prelude = p.g.modules.iter().any(fn(m: resolve.Module) { m.file == at.file && m.path == "<prelude>" })
-    let path = if jobs.items[target].source >= 0 { p.g.modules[p.functions[jobs.items[target].source].home].path } else { "" }
-    if !in_prelude && !((owners.any(p) || p.table.host.javascript) && path.starts_with("std.")) {
+    let bundled = jobs.items[target].source >= 0 && p.g.modules[p.functions[jobs.items[target].source].home].bundled
+    if !in_prelude && !((owners.any(p) || p.table.host.javascript) && bundled) {
       return Problem { at, message: d.message + via, ..d }
     }
-    if p.table.host.javascript && path.starts_with("std.") {
+    if p.table.host.javascript && bundled {
       let f = p.functions[jobs.items[target].source]
-      via = " (used by " + path + "." + f.function.signature.name.text + ")"
+      via = " (used by " + p.g.modules[f.home].path + "." + f.function.signature.name.text + ")"
     }
     let mut found: Option[(resolve.Loc, Int)] = None
     for k in 0..<target {

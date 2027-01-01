@@ -1,11 +1,178 @@
+import os
+import re
+import tempfile
 import unittest
 from pathlib import Path
 
-from ci_scope import ALL_JOBS, classify, docs_only, examples_changed, format_outputs
+from ci_scope import (
+    ALL_JOBS, PURE_IMPORTS, STD_PATHS, STD_ROOT, STD_TESTS, classify, docs_only, examples_changed,
+    format_outputs, host_calls, imports, module_path, std_graph, stdlib_only,
+)
 
 
 def _enabled(flags):
     return {k for k in ALL_JOBS if flags[k]}
+
+
+ROOT = Path(__file__).resolve().parents[1]
+COUPLING_ROOTS = (
+    "compiler", "crates/shiki-syntax/src", "crates/shiki-interpreter/src",
+    "crates/shiki-cli/src", "crates/shiki-providers/src",
+    "crates/shiki-host-providers/src", "crates/shiki-rt",
+)
+REGISTRIES = {
+    ROOT / "crates/shiki-syntax/src/link.rs",
+    ROOT / "crates/shiki-interpreter/src/extra_std.rs",
+}
+# Include import names, linked symbols and include_str! paths, even in comments.
+SEPARATOR = rb"\s*(?:\.|/|\\+|::)\s*"
+REFERENCE = re.compile(rb"\bstd(?:" + SEPARATOR + rb"\w+)+")
+
+
+def references(source):
+    for match in REFERENCE.finditer(source):
+        parts = re.split(SEPARATOR, match.group())
+        for end in range(2, len(parts) + 1):
+            yield b".".join(parts[:end]).decode()
+
+
+class StdlibScope(unittest.TestCase):
+    module = b"crates/shiki-syntax/std/semver.shiki"
+    test_path = os.fsencode(STD_TESTS / "semver.shiki")
+    page = b"docs/src/content/docs/guide/loops.md"
+
+    def test_fast_route(self):
+        for paths in ([self.module], [self.test_path], [self.module, self.test_path],
+                      [b"crates/shiki-syntax/std/crystal.shiki"]):
+            flags = classify("pull_request", paths)
+            self.assertTrue(flags["stdlib_only"])
+            self.assertFalse(flags["docs_only"])
+            self.assertEqual(_enabled(flags), set())
+            self.assertIn("stdlib_only=true\n", format_outputs(flags))
+            mixed = classify("pull_request", paths + [self.page])
+            self.assertFalse(mixed["stdlib_only"])
+            self.assertEqual(_enabled(mixed), set(ALL_JOBS))
+        self.assertFalse(classify("pull_request", [self.page])["stdlib_only"])
+
+    def test_coupled_or_mixed_changes_run_full_ci(self):
+        for other in [
+            *[f"crates/shiki-syntax/std/{name}.shiki".encode() for name in (
+                "nn", "numeric", "proof/int", "proof/array", "bytes", "collections",
+                "math", "plot/export", "xml", "sys", "eventstore", "unknown",
+                "mime", "units", "dsp", "special", "color", "plot/export/regular",
+                "spectroscopy", "db", "cron", "test", "gp",
+            )],
+            b"crates/shiki-syntax/std/cli/parse.shiki.in",
+            b"crates/shiki-interpreter/src/extra_std.rs", b"compiler/main.shiki",
+            b"crates/shiki-rt/c/maps.c", b"Cargo.toml", b"Cargo.lock", b"build.rs",
+            b".github/workflows/ci.yml", b"scripts/ci_scope.py", b"README.md",
+            b"docs/src/content/docs/en/guide/start.md", b"crates/shiki-syntax/tests/std/foo.rs",
+            b"crates/shiki-syntax/tests/std/../foo.shiki", b"crates/shiki-syntax/tests/std/foo\n.shiki",
+            b"tests/other.shiki", b"tests/std/semver.shiki",
+        ]:
+            flags = classify("pull_request", [self.module, other])
+            self.assertFalse(flags["stdlib_only"], other)
+            self.assertEqual(_enabled(flags), set(ALL_JOBS), other)
+
+    def test_examples_and_non_pr_events(self):
+        for event, examples in (("pull_request", {self.page}), ("push", set()),
+                                ("workflow_dispatch", set()), (None, set())):
+            flags = classify(event, [self.module, self.page], examples)
+            self.assertFalse(flags["stdlib_only"])
+            self.assertEqual(_enabled(flags), set(ALL_JOBS))
+
+    def test_reference_and_host_detection(self):
+        for ref in (b"import std.color as c", b"std::color::Rgb", b"../std/color.shiki",
+                    rb"std\color.shiki", b"import std . color"):
+            self.assertIn("std.color", references(ref))
+        self.assertIn("std.plot.export.svg", references(b"std/plot/export/svg.shiki"))
+        self.assertNotIn("std.color", references(b"std.colorful"))
+        for code in ('extern "C" fn f()', "Cnn.batch()", "Fs . read()", "Sql.query()",
+                     "Bytes.utf8()", "@intrinsic", "__host_call()", "import std.wire",
+                     'f"{Cnn.batch()}"'):
+            self.assertTrue(list(host_calls(code)), code)
+
+    def test_reverse_import_closure(self):
+        graph = std_graph(ROOT)
+        allowed = set(STD_PATHS.values())
+        self.assertEqual(len(graph), len(list((ROOT / STD_ROOT).rglob("*.shiki"))))
+        self.assertIn("std.mime", graph["std.email"])
+        for name, deps in graph.items():
+            if name not in allowed:
+                self.assertFalse(deps & allowed, (name, deps & allowed))
+        self.assertFalse(classify("pull_request", [os.fsencode(module_path("std.mime"))])["stdlib_only"])
+
+    def test_literals_and_comments(self):
+        source = r"""let quote = '"'
+        let escaped = '\''
+        let slash = '\\'
+        let hex = '\x22'
+        let uni = '\u{22}'
+        // import std.fs
+        /* " /* Clock.now_millis() */ import std.net */
+        let a = "Clock.now_millis() \" import std.fs"
+        let b = r##""Clock.now_millis()"#"##
+        let c = f"{{Clock.now_millis()}}"
+        'outer: loop { break 'outer }
+        """ + '"""multi\nClock.now_millis()""" r"""import std.fs"""'
+        self.assertEqual(list(host_calls(source)), [])
+        self.assertEqual(imports(source), set())
+        self.assertIn("Clock.now_millis", list(host_calls(source + "\nClock.now_millis()")))
+        self.assertIn("Clock.now_millis", list(host_calls('f"{foo("hi", Clock.now_millis())}"')))
+
+    def test_scope_rechecks_sources_and_coverage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in PURE_IMPORTS:
+                path = root / module_path(name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"module {name}\n")
+            semver = root / module_path("std.semver")
+            test = root / STD_TESTS / "new.shiki"
+            test.parent.mkdir(parents=True)
+
+            def eligible():
+                return stdlib_only("pull_request", [self.module], root=root)
+
+            self.assertFalse(eligible())
+            test.write_text("import std.semver\n@test fn empty() {}")
+            self.assertFalse(eligible())
+            test.write_text('import std.semver as s\n@test fn valid() { assert(s.parse("1.0.0").is_ok()) }')
+            self.assertTrue(eligible())
+            self.assertFalse(stdlib_only("pull_request", list(STD_PATHS), root=root))
+            outsider = root / module_path("std.outside")
+            outsider.write_text("module std.outside\npub import std.semver.{Version}")
+            self.assertFalse(eligible())
+            outsider.unlink()
+            for code in (
+                """let q = '"'
+                let t = Clock.now_millis()""",
+                'import std.fs as fs\nfn x() { fs.read_text("input") }',
+                "import std.process", "import std.ffi", "pub use std.http",
+                "from std.net import connect", "std.env.get()", "import std.time",
+                "import std.random", "import std.db", "import std.sqlite", "import std.unknown",
+            ):
+                semver.write_text("module std.semver\n" + code)
+                self.assertFalse(eligible(), code)
+
+    def test_allowlist_has_no_external_references(self):
+        files = [ROOT / "crates/shiki-cli/tests/proof.rs"]
+        for directory in COUPLING_ROOTS:
+            root = ROOT / directory
+            self.assertTrue(root.is_dir(), root)
+            files.extend(f for f in root.rglob("*") if f.is_file() and f not in REGISTRIES)
+        allowed = set(STD_PATHS.values())
+        for path in files:
+            hits = allowed.intersection(references(path.read_bytes()))
+            self.assertFalse(hits, f"{path} references {hits}, remove from the fast route")
+
+    def test_allowlist_has_no_host_operations(self):
+        for name in PURE_IMPORTS:
+            path = ROOT / module_path(name)
+            self.assertFalse(path.is_symlink(), path)
+            source = path.read_text(encoding="utf-8")
+            self.assertRegex(source, rf"(?m)^module {re.escape(name)}\s*$", name)
+            self.assertEqual(set(host_calls(source)), set(), name)
 
 
 class Scope(unittest.TestCase):

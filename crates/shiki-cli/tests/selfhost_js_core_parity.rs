@@ -348,6 +348,255 @@ fn never_in_a_value_branch() {
 }
 
 #[test]
+fn nested_half_display_preserves_scalar_precision() {
+    parity(
+        "nested_half",
+        concat!(
+            "[0.1]\nSome(0.1)\n(0.1, 0.2, 0.0999755859375, [Some(0.2)])\n",
+            "Measurements { b: 0.2, both: (0.1, 0.2), h: 0.1 }\nSample(0.2)\n",
+            "     0.1|[0.1]\n0.2|Some([0.1])|(0.2, 0.1)|",
+            "Measurements { b: 0.2, both: (0.1, 0.2), h: 0.1 }|0.09997559\n",
+        ),
+        None,
+    );
+}
+
+fn shadow_targets() -> Vec<&'static str> {
+    let mut targets = vec!["interpreter", "native", "js", "wasm-gc"];
+    if Command::new("wasmtime").arg("--version").output().is_ok() {
+        targets.push("wasm");
+    }
+    targets
+}
+
+#[test]
+fn local_standard_module_cannot_import_private_octets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("std")).unwrap();
+    fs::write(
+        dir.join("std/evil.shiki"),
+        "module std.evil\nimport std.octets\npub fn bad() -> String { octets.packet_text(Bytes.from_array([255]).unwrap()) }\n",
+    ).unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        "import std.evil\nfn main() effects { Console } { println(evil.bad()) }\n",
+    )
+    .unwrap();
+    for emitter in [Rust, Stage2, Embedded]
+        .into_iter()
+        .filter(|e| available(*e))
+    {
+        let out = shiki(dir, emitter)
+            .args(["check", "main.shiki", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{emitter:?}: {out:?}");
+        let diagnostic: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-I002", "{emitter:?}: {out:?}");
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("std.octets")
+        );
+    }
+}
+
+#[test]
+fn dependency_uses_bundled_text_despite_root_shadow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("src/std")).unwrap();
+    fs::create_dir_all(dir.join("dep/src")).unwrap();
+    fs::write(dir.join("shiki.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n[dependencies]\ndep = { path = \"dep\" }\n").unwrap();
+    fs::write(
+        dir.join("dep/shiki.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("dep/src/lib.shiki"),
+        "import std.text\npub fn read() -> String { text.to_snake_case(\"AbC\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/std/text.shiki"),
+        "module std.text\npub fn local() -> Int { 7 }\n",
+    )
+    .unwrap();
+    for (import, value) in [("", "7"), ("import std.text\n", "text.local()")] {
+        fs::write(dir.join("src/main.shiki"), format!("{import}import dep\nfn main() effects {{ Console }} {{ println((dep.read(), {value})) }}\n")).unwrap();
+        for emitter in [Stage2, Embedded].into_iter().filter(|e| available(*e)) {
+            for target in ["interpreter", "js", "native"] {
+                let out = shiki(dir, emitter)
+                    .args(["run", "--target", target])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{emitter:?} {target} {value}: {out:?}"
+                );
+                assert_eq!(
+                    out.stdout, b"(\"ab_c\", 7)\n",
+                    "{emitter:?} {target} {value}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn local_ident_recursion_obeys_js_call_depth_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("std")).unwrap();
+    fs::write(dir.join("std/ident.shiki"), "module std.ident\npub fn deep(n: Int) -> Int { if n == 0 { 0 } else { 1 + deep(n - 1) } }\n").unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        "import std.ident\nfn main() effects { Console } { println(ident.deep(1000000)) }\n",
+    )
+    .unwrap();
+    for emitter in [Stage2, Embedded].into_iter().filter(|e| available(*e)) {
+        let out = shiki(dir, emitter)
+            .args(["run", "main.shiki", "--target", "js", "--format=json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{emitter:?}: {out:?}");
+        let diagnostic: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(diagnostic["code"], "SHK-R005", "{emitter:?}: {out:?}");
+    }
+}
+
+#[test]
+fn standard_module_directory_does_not_override_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir_all(dir.join("std/path")).unwrap();
+    fs::write(
+        dir.join("std/path/mod.shiki"),
+        "module std.path\npub fn join(a: String, b: String) -> String { \"local\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        "import std.path\nfn main() effects { Console } { println(path.join(\"a\", \"b\")) }\n",
+    )
+    .unwrap();
+    for emitter in [Rust, Stage2, Embedded]
+        .into_iter()
+        .filter(|e| available(*e))
+    {
+        let out = shiki(dir, emitter)
+            .args(["run", "main.shiki", "--target", "interpreter"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{emitter:?}: {out:?}");
+        assert_eq!(out.stdout, b"a/b\n", "{emitter:?}");
+    }
+}
+
+#[test]
+fn local_standard_modules_shadow_bundled_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join("std")).unwrap();
+    fs::write(
+        dir.join("std/exact.shiki"),
+        "module std.exact\npub fn make() -> Int { 22 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("std/path.shiki"),
+        "module std.path\nimport std.exact\npub fn local() -> Int { 20 + exact.make() }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.shiki"),
+        "import std.path\nimport std.exact\n\
+         fn main() effects { Console } { println((path.local(), exact.make())) }\n",
+    )
+    .unwrap();
+    for emitter in [Stage2, Embedded].into_iter().filter(|e| available(*e)) {
+        for target in shadow_targets() {
+            let out = shiki(dir, emitter)
+                .args(["run", "main.shiki", "--target", target])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{emitter:?} {target}: {out:?}");
+            assert_eq!(out.stdout, b"(42, 22)\n", "{emitter:?} {target}");
+        }
+    }
+}
+
+#[test]
+fn signed_zero_tuple_relations_follow_ieee_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(
+        dir.join("main.shiki"),
+        r#"fn once(n: Int) -> (F64, Int) effects { Console } {
+  println(n)
+  (-0.0, n)
+}
+fn main() effects { Console } {
+  let a = (-0.0, 1)
+  let b = (0.0, 1)
+  println((a < b, a <= b, a > b, a >= b, a == b))
+  println(((-0.0, 2) < b, (-0.0, 2) > b, (1, a) < (1, b)))
+  let nan = 0.0 / 0.0
+  println(((nan, 1) < b, (nan, 1) >= b, (1, nan) < (2, nan)))
+  println(once(3) >= once(4))
+}
+"#,
+    )
+    .unwrap();
+    let reference = shiki(dir, Rust)
+        .args([
+            "run",
+            "main.shiki",
+            "--target",
+            "interpreter",
+            "--pipeline",
+            "legacy",
+        ])
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{reference:?}");
+    assert_eq!(
+        reference.stdout,
+        b"(false, true, false, true, true)\n(false, true, false)\n(false, false, true)\n3\n4\nfalse\n"
+    );
+    for emitter in [Rust, Stage2, Embedded]
+        .into_iter()
+        .filter(|e| available(*e))
+    {
+        for target in ["interpreter", "js", "native", "wasm-gc", "wasm", "wasip2"] {
+            if emitter == Rust && !matches!(target, "interpreter" | "js") {
+                continue;
+            }
+            if matches!(target, "wasm" | "wasip2")
+                && Command::new("wasmtime").arg("--version").output().is_err()
+            {
+                continue;
+            }
+            let out = shiki(dir, emitter)
+                .args([
+                    "run",
+                    "main.shiki",
+                    "--target",
+                    target,
+                    "--pipeline",
+                    "core",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(out, reference, "{emitter:?} {target}");
+        }
+    }
+}
+
+#[test]
 fn tuple_nan_relations_are_partial_and_collection_order_is_total() {
     parity(
         "tuple_nan",
@@ -366,7 +615,8 @@ fn tuple_nan_heap_iteration_sort_and_sortedness() {
         "tuple_nan_collections",
         "[(1.5, 1), (NaN, 2)]\n[(NaN, 2), (1.5, 1)]\n\
          [(0, (1.5, 1)), (0, (NaN, 2))]\n[(0, (NaN, 2)), (0, (1.5, 1))]\n\
-         [(NaN, 1), (1.5, 2), (0.5, 3)]\nfalse\n",
+         [(NaN, 1), (1.5, 2), (0.5, 3)]\nfalse\n\
+         BinaryHeap[(-0, 2), (0, 1)]\nBinaryHeap[(0, 1), (-0, 2)]\n",
         None,
         &[Stage2, Embedded],
     );

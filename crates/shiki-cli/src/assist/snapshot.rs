@@ -226,7 +226,11 @@ impl Snapshot {
                 }
             })
             .collect();
+        for name in self.analysis_overrides.keys() {
+            crate::mark_bundled(&mut modules[0].key, name);
+        }
         for (name, source) in &self.hidden_modules {
+            crate::mark_bundled(&mut modules[0].key, name);
             modules.push(AnalysisModuleInput {
                 key: name.clone(),
                 path: name.clone(),

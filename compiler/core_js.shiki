@@ -1445,14 +1445,14 @@ fn block(e: Emitter, start: Module, n: Int) -> Result[Module, Unsupported] {
   Ok(m)
 }
 
-fn function(e: Emitter, start: Module, id: Int) -> Result[Module, Unsupported] {
+fn function(e: Emitter, start: Module, id: Int, bundled: Set[String]) -> Result[Module, Unsupported] {
   let item = e.f.signature.item
   let s = item.span
   let name = quote(display_name(item.name))
   // The evaluator does not charge calls inside a builtin. Preserve the
   // authored consumer site through the prelude and its lifted closures.
   let module_name = e.p.modules[e.f.signature.module_id].name
-  let entry = site(s) + (if e.webgpu { "" } else if ["<prelude>", "std.webformat", "std.ident"].contains(module_name) { ",true" } else if module_name.starts_with("std.") { ",parent.builtin" } else { "" })
+  let entry = site(s) + (if e.webgpu { "" } else if module_name == "<prelude>" { ",true" } else if !bundled.contains(module_name) { "" } else if module_name == "std.webformat" || module_name == "std.ident" { ",true" } else { ",parent.builtin" })
   // The synthetic entry driver waits for the root group. Poll functions
   // return their suspended frame explicitly.
   let prefix = if !e.cooperative.is_empty() { "async function $a" } else if e.waiting.contains(id) { "async function $f" } else { "function $f" }
@@ -1856,7 +1856,9 @@ pub fn emit(pkg: hir.Package, p: ir.Program, tuning: wasm_opt.Tuning, last: Opti
   if last.is_none() && !numeric && !p.adts.iter().any(fn(a: ir.Adt) { a.item.name == "@Complex" || a.item.name.starts_with("@quantity:") || a.item.name.starts_with("@quantity_f32:") }) {
     check_portable_subset(p, tuning.scalars)?
   }
-  let mut m = functions(p, false, tuning)?
+  let mut bundled: Set[String] = Set.new()
+  for md in pkg.g.modules { if md.bundled { bundled = bundled.insert(md.path) } }
+  let mut m = functions(p, false, tuning, bundled)?
   let mut written: Set[String] = Set.new()
   let mut signatures: Array[types.Ty] = []
   if let Some(x) = last {
@@ -2242,7 +2244,7 @@ pub fn web_entry(p: ir.Program) -> Result[Int, resolve.Problem] {
 
 pub fn web_program(p: ir.Program) -> Result[String, resolve.Problem] {
   let entry = web_entry(p)?
-  let m = functions(p, true, wasm_opt.raw()).map_err(reject)?
+  let m = functions(p, true, wasm_opt.raw(), Set.new()).map_err(reject)?
   Ok(m.code + "function webEntry(ctx) { return $f" + ir.index_text(entry) + "(ctx); }\n")
 }
 
@@ -2365,7 +2367,7 @@ fn needs_host(p: ir.Program, op: ir.Op) -> Bool {
   }
 }
 
-fn functions(source: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Result[Module, Unsupported] {
+fn functions(source: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning, bundled: Set[String]) -> Result[Module, Unsupported] {
   let p = if webgpu || !tuning.scalars { source } else { ir.Program { functions: source.functions.iter().map(fn(f: ir.Function) { wasm_opt.fuse_text(f, false) }).collect(), ..source } }
   let mut m = preamble(p)
   // A tracked callback can escape through a closure or a trait table. Select
@@ -2427,9 +2429,9 @@ fn functions(source: ir.Program, webgpu: Bool, tuning: wasm_opt.Tuning) -> Resul
     }
     let base = emitter(p, f, webgpu, tuning, direct, modes[id], transfers)
     let e = Emitter { release: if channels && waiting.contains(id) { dead_handles(f, base.types) } else { [] }, tracked, waiting, slots: slots[id], cell_moves: moves.get(id).unwrap_or(Set.new()), ..base }
-    m = function(e, m, id)?
+    m = function(e, m, id, bundled)?
     if mirrors.contains(id) {
-      m = function(Emitter { cooperative: mirrors, ..e }, m, id)?
+      m = function(Emitter { cooperative: mirrors, ..e }, m, id, bundled)?
       m = line(m, ir.synthetic(), "$f" + ir.index_text(id) + ".$task=$a" + ir.index_text(id) + ";")
     }
   }
@@ -2524,8 +2526,8 @@ pub fn preamble(p: ir.Program) -> Module {
 @test fn web_helpers_are_only_used_in_the_worker() {
   let sources = [("@", "fn main() effects { Console } { println(1.25) }")]
   let p = lower.native_user(sources, []).unwrap()
-  assert functions(p, false, wasm_opt.raw()).unwrap().code.contains("=1.25;")
-  assert !functions(p, false, wasm_opt.raw()).unwrap().code.contains("webFloat(")
+  assert functions(p, false, wasm_opt.raw(), Set.new()).unwrap().code.contains("=1.25;")
+  assert !functions(p, false, wasm_opt.raw(), Set.new()).unwrap().code.contains("webFloat(")
   assert web_program(p).unwrap().contains("webFloat(")
 }
 

@@ -138,10 +138,11 @@ fn snapshot(name: &str) -> Result<Scope> {
         let mut modules = gather_analysis_modules(&project, module, checked);
         // Keep the standard module's resolver prefix, just like a package
         // module. The entry itself has an empty prefix in the impl table.
+        let metadata = std::mem::replace(&mut modules[0].key, module.to_owned());
         modules.insert(
             0,
             AnalysisModuleInput {
-                key: "@".into(),
+                key: metadata.replacen(module, "@", 1),
                 path: "<show>".into(),
                 source: format!("import {module} as lookup0\n"),
             },

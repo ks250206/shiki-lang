@@ -1005,12 +1005,12 @@ partialCompare = function (a, b) {
 showValue = function (out, value, shape) {
   return adPlain.showValue(out, adFloat(value), shape);
 };
-formatField = function (value, spec, args) {
+formatField = function (value, spec, args, rendered) {
   if (value instanceof AdTracked) {
     adUnsupported();
     value = value.x;
   }
-  return adPlain.formatField(value, spec, args);
+  return adPlain.formatField(value, spec, args, rendered);
 };
 // A conversion to a narrow float detaches (`x.to_f32()`); F64 keeps it.
 rounded = function (dtype, x) {

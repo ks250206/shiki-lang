@@ -302,7 +302,7 @@ fn open_callbacks(f: resolve.FnSig) -> resolve.FnSig {
 fn canonical_bigints(g: resolve.Globals, ts: Map[Int, types.Ty]) -> Bool {
   let name = "std.exact.BigInt"
   let record = match g.records.get(name) { Some(r) => r, None => return false }
-  if !record.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "canonical" }) {
+  if !g.modules[record.home].bundled || !record.fields.iter().any(fn(f: resolve.FieldInfo) { f.name == "canonical" }) {
     return false
   }
   for m in g.modules {
@@ -589,7 +589,9 @@ fn generated_codec_in_exact_disables_host_bigints() {
   let src = "pub struct BigInt { canonical: String }\n"
   let decoder = "fn " + codec.GENERATED_PREFIX + "__0(s: String) -> BigInt { BigInt { canonical: s } }\n"
   for extra in ["", decoder] {
-    let g = resolve.globals(resolve.load([("@", "import std.exact\n"), ("std.exact", src + extra)]).unwrap()).unwrap()
+    let graph = [("@", "import std.exact\n"), ("std.exact", src + extra)]
+    assert !canonical_bigints(resolve.globals(resolve.load(graph).unwrap()).unwrap(), Map.new())
+    let g = resolve.globals(resolve.load(resolve.with_bundled(graph, Set.new().insert("std.exact"))).unwrap()).unwrap()
     assert canonical_bigints(g, Map.new()) == extra.is_empty()
   }
 }
