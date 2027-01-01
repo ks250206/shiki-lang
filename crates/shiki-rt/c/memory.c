@@ -418,24 +418,31 @@ RT_STATIC_ASSERT(offsetof(Site, dst) == 20 && offsetof(Site, ids) == 28, "Site")
 static int immortal(const Header *h) { return h->layout == PAYLOAD_IMMORTAL; }
 
 #ifdef SHIKI_PARALLEL
-// Also imported by CLIF. Only the initial thread can see zero: publish the
-// transition before creating *any* worker, even on a failed launch. Threads
-// created by embedders must follow the same rule before sharing Slots.
+// Also imported by CLIF. How many threads or task groups may now use the
+// objects of the program next to the running one. While it is zero, that
+// thread is alone, and counts and Cells need no atomic access.
+//
+// Add one before creating *any* worker. Take it back only after an acquire of
+// everything that the worker released: a join, or the counters of tasks.c.
+// Only the one thread that runs the program can change zero, by its own calls,
+// so no operation ever straddles such a change. Embedders must add one before
+// sharing Slots with a thread. They may keep it.
 U shiki_rt_workers_started;
 #ifdef _MSC_VER
 #define workers_started() _InterlockedCompareExchange((volatile long *)&shiki_rt_workers_started, 0, 0)
-#define publish_workers() _InterlockedExchange((volatile long *)&shiki_rt_workers_started, 1)
+#define start_workers() ((void)_InterlockedExchangeAdd((volatile long *)&shiki_rt_workers_started, 1))
+#define stop_workers() ((void)_InterlockedExchangeAdd((volatile long *)&shiki_rt_workers_started, -1))
 #define atomic_inc(h) _InterlockedIncrement64((volatile __int64 *)&(h)->strong)
 #define atomic_dec(h) _InterlockedDecrement64((volatile __int64 *)&(h)->strong)
 #define atomic_unique(h) (_InterlockedCompareExchange64((volatile __int64 *)&(h)->strong, 0, 0) == 1)
 #else
 #define workers_started() __atomic_load_n(&shiki_rt_workers_started, __ATOMIC_ACQUIRE)
-#define publish_workers() __atomic_store_n(&shiki_rt_workers_started, 1, __ATOMIC_SEQ_CST)
+#define start_workers() ((void)__atomic_fetch_add(&shiki_rt_workers_started, 1, __ATOMIC_SEQ_CST))
+#define stop_workers() ((void)__atomic_fetch_sub(&shiki_rt_workers_started, 1, __ATOMIC_ACQ_REL))
 #define atomic_inc(h) __atomic_add_fetch(&(h)->strong, 1, __ATOMIC_RELAXED)
 #define atomic_dec(h) __atomic_sub_fetch(&(h)->strong, 1, __ATOMIC_ACQ_REL)
 #define atomic_unique(h) (__atomic_load_n(&(h)->strong, __ATOMIC_ACQUIRE) == 1)
 #endif
-#define start_workers() do { if (!workers_started()) publish_workers(); } while (0)
 #define inc_ref(h) (workers_started() ? atomic_inc(h) : ++(h)->strong)
 #define dec_ref(h) (workers_started() ? atomic_dec(h) : --(h)->strong)
 #define unique(h) (!immortal(h) && (workers_started() ? atomic_unique(h) : (h)->strong == 1))

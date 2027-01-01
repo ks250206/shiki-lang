@@ -1,0 +1,78 @@
+// Issue #1239. Groups of tasks between single-threaded work that shares
+// texts, drops trees and updates a Cell. The body of `main` is the only task
+// that can run there. Scopes, selects and channels need their usual order.
+struct Node { name: String, kids: Array[Node] }
+
+fn tree(depth: Int, name: String) -> Node {
+  if depth == 0 { return Node { name: name, kids: [] } }
+  let kid = tree(depth - 1, name)
+  Node { name: name + depth.to_string(), kids: [kid, kid, tree(depth - 1, name)] }
+}
+fn size(t: Node) -> Int { t.name.len() + t.kids.iter().map(size).sum() }
+fn down(n: Int) -> Int { if n == 0 { 0 } else { 1 + down(n - 1) } }
+
+fn alone(names: Array[String], rounds: Int) -> Int effects { State } {
+  let c = Cell.new(names[0])
+  let n = Cell.new(0)
+  for i in 0..<rounds {
+    let old = c.get()
+    c.set(names[i % names.len()])
+    c.update(fn(s: String) { s + "." })
+    n.set(n.get() + old.len() + c.get().len())
+  }
+  n.get() + size(tree(5, names[0])) + down(500)
+}
+
+async fn part(names: Array[String], n: Int) -> String effects { Async, State } {
+  names[n % names.len()] + alone(names, 40 + n).to_string()
+}
+async fn endless(name: String) -> Int effects { Async, Console, State } {
+  defer { println("stopped " + name) }
+  let c = Cell.new(0)
+  while true { c.set((c.get() + name.len()) % 7) }
+  c.get()
+}
+async fn first(name: String) -> Int effects { Async, Console, State } { name.len() }
+async fn send(c: Channel[String], names: Array[String]) -> Result[Unit, String] effects { Async } {
+  for name in names { await Channel.send(c, name)? }
+  await Channel.close(c)
+}
+async fn take(c: Channel[String]) -> Result[Int, String] effects { Async } {
+  let mut n = 0
+  while let Some(s) = await Channel.recv(c)? { n += s.len() }
+  Ok(n)
+}
+async fn offer(c: Channel[String], text: String) -> Result[Unit, String] effects { Async } {
+  await Channel.send(c, text)
+}
+
+async fn main() -> Result[Unit, String] effects { Async, Clock, Console, State } {
+  let names = (0..<5).map(fn(i: Int) { "name-" + i.to_string() }).collect()
+  for round in 0..<12 {
+    println(alone(names, 200))
+    let parts = await Task.all((0..<(1 + round)).collect(), 4, fn(n: Int) { part(names, n) })
+    println((parts.len(), parts[round], alone(parts, 100)))
+    // One child without siblings, with and without a scope.
+    println(await Task.all([round], 1, fn(n: Int) { part(names, n) }))
+    println(await Task.timeout(5000, part(names, round)))
+    if round % 4 == 0 {
+      println(await Task.timeout(20, endless(names[round % 5])))
+      println(await Task.select(first(names[1]), endless(names[2])))
+      // The offer that nobody takes is dropped while main goes on.
+      let c = await Channel.new[String](0)?
+      println(await Task.timeout(10, offer(c, names[3])))
+      println(alone(names, 300))
+    }
+    let c = await Channel.new[String](2)?
+    let (sent, got) = await Task.zip(send(c, parts), take(c))
+    sent?
+    println((got?, alone(names, 50)))
+    // A queued text outlives its group and is this task's again.
+    let kept = await Channel.new[String](4)?
+    let _ = await Task.join(offer(kept, parts[0]), offer(kept, parts[0]))
+    println(alone(parts, 60))
+    await Channel.recv(kept)?
+    println(alone(parts, 60))
+  }
+  Ok(())
+}

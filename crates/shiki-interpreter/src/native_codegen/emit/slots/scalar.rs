@@ -1063,8 +1063,8 @@ impl<M: Module> Slots<'_, '_, M> {
         let base = b.ins().load(I64, flags, owner, FIELDS);
         let full = b.ins().icmp(IntCC::Equal, data, base);
         let strong = if let Some(flag) = self.body.rt.worker_flag {
-            // Same one-way publication as memory.c. No flag import at all
-            // for programs which cannot start workers (#767).
+            // The workers of memory.c: not zero while another thread may use
+            // the owner. No import at all for programs without workers (#767).
             let global = self.body.m.declare_data_in_func(flag, b.func);
             let addr = b.ins().symbol_value(I64, global);
             let started = b.ins().atomic_load(I32, flags, addr);
@@ -1946,7 +1946,7 @@ impl<M: Module> Body<'_, '_, M> {
         let flags = MemFlagsData::trusted();
         let b = &mut self.b;
         // Even though Cell is !Send, use the runtime lock for task
-        // programs once workers exist. Never race a whole-Slot take.
+        // programs while workers exist. Never race a whole-Slot take.
         if let Some(flag) = self.rt.worker_flag {
             let global = self.m.declare_data_in_func(flag, b.func);
             let addr = b.ins().symbol_value(I64, global);

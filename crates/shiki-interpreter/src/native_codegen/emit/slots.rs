@@ -373,8 +373,9 @@ impl<M: Module> Body<'_, '_, M> {
         b.switch_to_block(done);
     }
 
-    // Only an AOT root without polling obligations publishes a nonzero
-    // limit. The slow path also owns JIT callers and interrupted tasks.
+    // Only AOT contexts without polling obligations publish a nonzero limit:
+    // the root, and a task that nothing can cancel. The slow path also owns
+    // JIT callers and all other tasks.
     fn fast_entry(&mut self) -> (Value, Value) {
         use shiki_rt::layout::*;
         let b = &mut self.b;
