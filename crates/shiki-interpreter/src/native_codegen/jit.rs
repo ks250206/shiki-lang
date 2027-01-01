@@ -382,6 +382,7 @@ fn compile_verified_internal(
         fn shiki_rt_value();
         #[link_name = "shiki_jit_rt_project"]
         fn shiki_rt_project();
+        #[link_name = "shiki_jit_rt_detach"]
         fn shiki_rt_detach();
         #[link_name = "shiki_jit_rt_field"]
         fn shiki_rt_field();
