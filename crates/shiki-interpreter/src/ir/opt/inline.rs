@@ -243,9 +243,11 @@ fn unsuitable(f: &Function, config: &OptConfig) -> Option<Reason> {
             match i.op {
                 Op::Call { .. } => calls += 1,
                 Op::Index(..) => indexed = true,
-                Op::Update { .. } => return Some("array-update"),
                 _ => {}
             }
+        }
+        if updates_parameter(f) {
+            return Some("array-update");
         }
         if calls > 1 {
             return Some("array-calls");
@@ -255,6 +257,44 @@ fn unsuitable(f: &Function, config: &OptConfig) -> Option<Reason> {
         }
     }
     None
+}
+
+/// Whether `f` replaces elements of an array that it got as an argument. An
+/// array inside a record, or one that `f` makes itself, has no owner in the
+/// call to pass on, so a copy of its update is as good as the original (#1269).
+fn updates_parameter(f: &Function) -> bool {
+    let mut names: BTreeSet<ValueId> = f.blocks[0]
+        .params
+        .iter()
+        .filter(|p| matches!(p.ty, IrTy::Array(_) | IrTy::Slice(_)))
+        .map(|p| p.id)
+        .collect();
+    loop {
+        let known = names.len();
+        for b in &f.blocks {
+            for i in &b.instructions {
+                match i.op {
+                    Op::Update { source, .. } if names.contains(&source) => return true,
+                    Op::Push(source, _) if names.contains(&source) => {
+                        names.insert(i.result.id);
+                    }
+                    _ => {}
+                }
+            }
+            for e in cse::edges(&b.terminator.as_ref().unwrap().kind) {
+                // The fields of a variant come first.
+                let params = &f.blocks[e.target.0].params;
+                let payload = params.len() - e.args.len();
+                let args = params[payload..].iter().zip(&e.args);
+                let passed = args.filter(|(_, v)| names.contains(v));
+                let passed: Vec<_> = passed.map(|(p, _)| p.id).collect();
+                names.extend(passed);
+            }
+        }
+        if names.len() == known {
+            return false;
+        }
+    }
 }
 
 fn cost(f: &Function, config: &OptConfig) -> usize {
@@ -2065,5 +2105,55 @@ fn nesting_of_large_graphs_takes_almost_linear_time() {
             println!("{name} {n}: {time:?}");
             assert!(time.as_millis() < 500, "{name} {n}: {time:?}");
         }
+    }
+}
+
+/// The parameters of a case are the fields of its variant, then the arguments of
+/// the edge. Only the latter can be names of the array.
+#[cfg(test)]
+#[test]
+fn an_array_passed_behind_the_fields_of_a_variant_is_still_an_argument() {
+    for (updated, reason) in [("ys", Some("array-update")), ("own", None)] {
+        let mut p = lowered(&format!(
+            "fn put(ys: Array[Int], o: Option[Array[Int]], i: Int) -> Array[Int] {{
+  match o {{ Some(own) => {{ let mut zs = {updated}; zs[i] = 1; zs }}, None => [] }}
+}}"
+        ));
+        let f = &mut p.functions[0];
+        let sizes = f.blocks.iter();
+        let sizes = sizes.map(|b| b.params.len() + b.instructions.len());
+        let passed = ValueId(sizes.sum());
+        let (entry, rest) = f.blocks.split_first_mut().unwrap();
+        let ys = entry.params[0].id;
+        // Lowering names `ys` in the arm. Pass it there as an argument instead.
+        let Exit::Switch { cases, .. } = &mut entry.terminator.as_mut().unwrap().kind else {
+            unreachable!()
+        };
+        let edge = &mut cases.iter_mut().find(|c| c.variant.0 == 1).unwrap().edge;
+        edge.args.push(ys);
+        let arm = &mut rest[edge.target.0 - 1];
+        let [own] = arm.params.as_slice() else {
+            unreachable!()
+        };
+        let (ty, span) = (own.ty.clone(), own.span);
+        arm.params.push(Definition {
+            id: passed,
+            ty,
+            span,
+        });
+        let rename = |v: &mut ValueId| {
+            if *v == ys {
+                *v = passed;
+            }
+        };
+        for b in rest {
+            for i in &mut b.instructions {
+                visit_op_values_mut(&mut i.op, rename);
+            }
+            visit_exit_values_mut(&mut b.terminator.as_mut().unwrap().kind, rename);
+        }
+        verify(&p).unwrap();
+        let found = unsuitable(&p.functions[0], &OptConfig::all());
+        assert_eq!(found, reason, "{updated}");
     }
 }

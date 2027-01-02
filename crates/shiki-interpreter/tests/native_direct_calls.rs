@@ -231,6 +231,63 @@ fn main() effects { Console } {
     assert_eq!(new.saved(&old), 3 * (6 - 1 + 2 + 2 + 3));
 }
 
+/// Issue #1269: a callee may end the last owner of the net, or write to it,
+/// while the caller still reads an array inside one of its rows.
+#[test]
+fn nested_arrays_survive_a_callee_that_takes_their_parent() {
+    let rows = include_str!("support/nested_rows.shiki");
+    let src = format!(
+        "{rows}
+fn end(net: Net) -> Int {{ net.nodes.len() }}
+fn clear(net: Net, n: Int) -> Net {{
+  let mut nodes = net.nodes
+  nodes[n] = Node {{ value: 9.0, ins: [], outs: [n] }}
+  Net {{ nodes, edges: net.edges }}
+}}
+fn read(net: Net, s: Int) -> Int {{ net.nodes[s].ins[1] * 10 + net.edges[s].to }}
+fn only_read(net: Net) -> Int {{
+  let mut sum = 0
+  for n in 0..<net.nodes.len() {{ for s in net.nodes[n].ins {{ sum += read(net, s) + s }} }}
+  sum
+}}
+fn taken(net: Net) -> Int {{
+  let ins = net.nodes[1].ins
+  let mut sum = end(net)
+  for s in ins {{ sum += s * 10 }}
+  sum
+}}
+fn cleared(start: Net) -> Int {{
+  let mut net = start
+  let mut sum = 0
+  for n in 0..<net.nodes.len() {{
+    for s in net.nodes[n].ins {{ net = clear(net, n); sum += s * 10 + net.nodes[n].ins.len() }}
+  }}
+  sum
+}}
+fn main() effects {{ Console }} {{
+  println((only_read(net(4)), taken(net(4)), cleared(net(4))))
+  let a = net(5)
+  println((only_read(a), taken(a), cleared(a)))
+  println((a.nodes[1].ins, a.nodes[4].outs))
+}}
+"
+    );
+    on_big_stack(|| {
+        let ast = parse(&src).unwrap();
+        let checked = check(&ast).unwrap();
+        let mut out = vec![];
+        checked.run(&mut out).unwrap();
+        for disable in ["none", "inline", "inline,composite-calls", "inline,reuse"] {
+            let run = native(&checked, disable, NativeOptConfig::all(), true, None);
+            assert!(run.result.is_ok(), "{disable}: {:?}", run.result);
+            assert_eq!(run.output, String::from_utf8_lossy(&out), "{disable}");
+            let c = &run.counts;
+            assert_eq!(c.alloc_count, c.free_count, "{disable}: {c:?}");
+            assert_eq!(c.alloc_count + c.retain_count, c.release_count, "{disable}");
+        }
+    });
+}
+
 #[test]
 fn a_reused_slot_loses_its_old_fields() {
     let (new, old) = differential(

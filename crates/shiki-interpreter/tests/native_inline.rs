@@ -1118,6 +1118,74 @@ fn refused(r: &Value, caller: Option<&str>, reason: &str, looped: bool) -> u64 {
         .sum()
 }
 
+/// Issue #1269: only an array that comes in as an argument has an owner that
+/// the call passes on. Updates of any other array can be copied.
+#[test]
+fn updates_of_arrays_in_records_expand_into_hot_loops() {
+    let net = "struct Row { x: F64, y: F64 }
+struct Net { rows: Array[Row], n: Int }
+fn write(net: Net, xs: Array[F64], i: Int) -> Net {
+  let mut rows = net.rows
+  let x = xs[i]
+  rows[i] = Row { x, y: rows[i].y }
+  rows[i] = Row { x: rows[i].x, y: x * 2.0 }
+  Net { rows, n: net.n + 1 }
+}
+fn fill(mut ys: Array[F64], i: Int, x: F64) -> Array[F64] {
+  ys[i] = x
+  ys
+}
+fn joined(mut ys: Array[F64], i: Int, x: F64) -> Array[F64] {
+  if i > 1 { ys = ys.push(x) }
+  ys[i] = x
+  ys
+}
+fn train(start: Net, xs: Array[F64], rounds: Int) -> Net {
+  let mut net = start
+  for r in 0..<rounds { for i in 0..<xs.len() { net = write(net, xs, i) } }
+  net
+}
+fn other(xs: Array[F64]) -> Array[F64] {
+  let mut ys = xs
+  for i in 0..<xs.len() { ys = fill(ys, i, 1.0); ys = joined(ys, i, 2.0) }
+  ys
+}
+fn total(rows: Array[Row]) -> F64 {
+  let mut sum = 0.0
+  for i in 0..<rows.len() { sum += rows[i].x * rows[i].y }
+  sum
+}
+";
+    let (r, p) = reported(net, |_| None);
+    assert_eq!(refused(&r, Some("train"), "array-update", true), 0);
+    assert_eq!(calls(named(&p, "train")), 0);
+    assert_eq!(refused(&r, Some("other"), "array-update", true), 2);
+    let loops = |function: &str| -> u64 {
+        let all = r["functions"].as_array().unwrap().iter();
+        all.filter(|f| f["function"] == function)
+            .filter(|f| f["pass"] == "counted-loop" || f["pass"] == "general-loop")
+            .map(|f| f["accepted"].as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!(loops("total"), 1);
+    assert!(loops("train") >= 1, "{r}");
+    let [spent, limit] = program_budget(&r);
+    assert!(spent <= limit);
+    let run = compare(
+        &format!(
+            "{net}fn main() effects {{ Console }} {{
+  let start = Net {{ rows: [Row {{ x: 0.0, y: 0.0 }}, Row {{ x: 0.0, y: 0.0 }}], n: 0 }}
+  let net = train(start, [1.5, 2.0], 3)
+  println((total(net.rows), total(start.rows), net.n, other([3.0, 4.0])))
+  println(train(start, [1.5, 2.0, 3.0], 1).n)
+}}"
+        ),
+        |_| {},
+    );
+    assert_eq!(run.output, b"(12.5, 0, 6, [2, 2])\n");
+    assert_eq!(run.result.unwrap_err().code, "SHK-R007");
+}
+
 fn program_budget(r: &Value) -> [u64; 2] {
     ["spent", "limit"].map(|k| r["budgets"]["inline-program"][k].as_u64().unwrap())
 }

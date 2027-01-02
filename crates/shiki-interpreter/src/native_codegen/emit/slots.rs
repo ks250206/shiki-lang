@@ -2438,9 +2438,16 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
         }
     }
+    let returned = if tracking || layout.is_some() || !config.value_ops {
+        BTreeSet::new()
+    } else {
+        stores::returned(p, f)
+    };
     let mut loans = plan.local_borrows(
         f,
         &probes.chains,
+        !tracking && config.value_ops,
+        &returned,
         |d| {
             matches!(
                 kernels.get(&d).copied(),

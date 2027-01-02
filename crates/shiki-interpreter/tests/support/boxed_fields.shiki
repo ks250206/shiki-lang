@@ -1,0 +1,36 @@
+struct Inner { opt: Option[Option[Int]], res: Result[Option[Int], String], tag: Int }
+struct Outer { items: Array[Inner] }
+fn outer() -> Outer {
+  Outer { items: [
+    Inner { opt: Some(Some(42)), res: Ok(Some(7)), tag: 0 },
+    Inner { opt: Some(None), res: Err("no" + "ne"), tag: 1 },
+    Inner { opt: None, res: Ok(None), tag: 2 },
+  ] }
+}
+fn apply(f: fn(Int) -> Int, x: Int) -> Int {
+  if x < -100 { return apply(f, x + 1) }
+  f(x)
+}
+// The last read of `item` is that of its boxed field. What follows gets its Slot.
+fn closures(o: Outer, s: String, i: Int) -> Int {
+  if i < 0 { return closures(o, s, 0) }
+  let items = o.items
+  let item = items[i]
+  let r = item.opt
+  let f1 = fn(x: Int) -> Int { x + s.len() + 1 }
+  let f2 = fn(x: Int) -> Int { x + s.len() + 2 }
+  let f3 = fn(x: Int) -> Int { x + s.len() + 3 }
+  let ok = match r { Some(Some(n)) => n, Some(None) => 1, None => 0 }
+  ok + apply(f1, 1) + apply(f2, 2) + apply(f3, 3) + items.len() + o.items.len() + s.len()
+}
+fn texts(o: Outer, s: String, i: Int) -> String {
+  if i < 0 { return texts(o, s, 0) }
+  let items = o.items
+  let item = items[i]
+  let r = item.res
+  let a = s + "-"
+  let b = i.to_string() + a
+  let c = [a, b, s]
+  let ok = match r { Ok(Some(n)) => n.to_string(), Ok(None) => "empty", Err(e) => e }
+  ok + a + b + c.len().to_string() + items.len().to_string() + o.items.len().to_string()
+}

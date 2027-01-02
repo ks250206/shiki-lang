@@ -24,6 +24,7 @@ mod row_hoist;
 mod rows;
 mod scalar_calls;
 mod sroa;
+mod store_fuse;
 mod tco;
 
 pub use const_fold::fold_constants;
@@ -449,6 +450,7 @@ pub fn verify_jit<'p>(
     scalar_calls::run(program);
     verify_native(program, config)?;
     if config.rc_elision {
+        store_fuse::run(program);
         row_hoist::run(program);
         cse::run(program);
     }
@@ -612,6 +614,9 @@ fn expand_and_verify<'p>(
     let (_, folded) = verify_native_counted(program, &remaining)?;
     for f in &mut program.functions {
         sroa::native::run(f, &program.adts);
+    }
+    if config.rc_elision && store_fuse::run(program) {
+        verify(program)?;
     }
     // Only the ownership passes of the native plan make a row exclusive.
     if config.rc_elision && row_hoist::run(program) {

@@ -532,6 +532,87 @@ fn tail_loops_agree_under_sanitizers() {
     ]);
 }
 
+/// Issue #1269: joined stores into one row, and arrays inside rows which a
+/// loop borrows. Every way out of the loops releases what it took.
+const ROWS: &str = include_str!("../../shiki-interpreter/tests/support/nested_rows.shiki");
+
+fn nested_rows(flags: &[&str]) {
+    let show = "  for x in xs { println((x.a, x.b, x.c, x.d, x.tags, x.name)) }
+  for x in snap { println((x.a, x.b, x.c, x.d, x.tags, x.name)) }
+";
+    let stores = format!(
+        "let mut xs = [cell(1), cell(2), cell(3)]
+  let snap = xs
+  for k in 0..<6 {{ xs = four(xs, k % 3, k) }}
+{show}  println(four(xs, 3, 1).len())"
+    );
+    let sweeps = "let a = net(4); let b = sweep(a, 5)
+  for e in b.edges { println((e.w, e.prev)) }
+  println((a.edges[0].w, a.nodes[2].ins))
+  println(leave(a, 1, 9)); println(leave(b, 2, 9))
+  println(leave(b, 9, 2))";
+    for main in [
+        stores.as_str(),
+        "let xs = [flat(4), flat(5)]; defer { println(show(xs[1])) }; println(show(divided(xs, 1, 0)[1]))",
+        "let xs = [flat(4), flat(5)]; defer { println(show(xs[1])) }; println(show(blind(xs, 2, 0)[1]))",
+        "println(show(twice([flat(4), flat(5)], -1, 0)[1]))",
+        sweeps,
+        // The loop itself fails, with and without another owner of the net.
+        "println(leave(net(4), 9, 0))",
+        "let a = net(3); println(leave(Net { nodes: a.nodes, edges: [] }, 9, 9))",
+    ] {
+        let src = format!("{ROWS}fn main() effects {{ Console }} {{ {main} }}\n");
+        compare(&src, "rc-elision", flags, false);
+        if main == sweeps {
+            compare(&src, "inline,escape-analysis,reuse", flags, false);
+        }
+    }
+}
+
+#[test]
+fn nested_rows_agree_in_objects() {
+    nested_rows(&["-O1"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn nested_rows_agree_under_sanitizers() {
+    nested_rows(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
+/// Issue #1269: the record of a borrowed field dies, and its Slot is used again.
+fn boxed_fields(flags: &[&str]) {
+    let fields = include_str!("../../shiki-interpreter/tests/support/boxed_fields.shiki");
+    let src = format!(
+        "{fields}fn main() effects {{ Console }} {{
+  let o = outer(); let s = \"ab\" + \"cd\"
+  for k in 0..<7 {{ println(closures(o, s, k % 3)); println(texts(o, s, k % 3)) }}
+  println(closures(o, s, 3))
+}}
+"
+    );
+    compare(&src, "rc-elision", flags, false);
+}
+
+#[test]
+fn boxed_fields_agree_in_objects() {
+    boxed_fields(&["-O1"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn boxed_fields_agree_under_sanitizers() {
+    boxed_fields(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
 /// Issue #1254: containers, cells and boxed values in records without a box.
 const HANDLES: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_fields.shiki");
 const WORKERS: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_workers.shiki");
@@ -1038,10 +1119,19 @@ fn agree(flags: &[&str]) {
         stderr.contains("index 4 out of bounds for length 4"),
         "{stderr}"
     );
-    balanced(stderr);
+    // The dedicated paths borrow a child that its container keeps (#1269).
+    // Everything else is the same, down to the trace.
+    let refs = balanced(stderr) + count(stderr, "retain_count=");
     for (_, _, run) in &seen[1..] {
-        assert_eq!(run, &seen[0].2);
+        let rest = |text: &str| {
+            let lines = text.lines().filter(|l| !l.starts_with("retain_count="));
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!((run.0, &run.1), (*status, stdout));
+        assert_eq!(rest(&run.2), rest(stderr));
+        assert!(balanced(&run.2) + count(&run.2, "retain_count=") <= refs);
     }
+    assert_eq!(seen[1].2, seen[0].2);
     assert_eq!((seen[1].0, seen[1].1), (*generic, 0));
     for (fewer, direct, _) in &seen[2..] {
         assert!(fewer < generic && *direct > 0, "{fewer} {generic} {direct}");

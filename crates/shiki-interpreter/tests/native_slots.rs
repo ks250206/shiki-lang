@@ -510,6 +510,74 @@ fn main() effects { Console } {
 }
 
 /// Every shipped sample which the direct native route supports.
+/// Issue #1269: how many updates and how many elements a function keeps.
+fn stores(src: &str) -> (usize, usize) {
+    let src =
+        format!("struct Row {{ a: Int, b: Int, c: Int, xs: Array[Int] }}\n{src}\nfn main() {{}}\n");
+    let checked = parse(&src).unwrap();
+    let checked = check(&checked).unwrap();
+    let mut core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+    let verified = verify_aot(&mut core, &OptConfig::all()).unwrap();
+    let f = verified.program().functions.iter();
+    let f = f.clone().find(|f| f.signature.item.name == "f").unwrap();
+    let ops = || f.blocks.iter().flat_map(|b| &b.instructions).map(|i| &i.op);
+    let updates = ops().filter(|o| matches!(o, ir::core::Op::Update { .. }));
+    let reads = ops().filter(|o| matches!(o, ir::core::Op::Index(..)));
+    (updates.count(), reads.count())
+}
+
+#[test]
+fn updates_of_one_row_become_one_store() {
+    let set = |i: &str, field: &str, v: &str| {
+        let value = |f: &str| match f == field {
+            true => v.to_string(),
+            false => format!("rs[{i}].{f}"),
+        };
+        let [a, b, c, xs] = ["a", "b", "c", "xs"].map(value);
+        format!("  rs[{i}] = Row {{ a: {a}, b: {b}, c: {c}, xs: {xs} }}\n")
+    };
+    let f = |body: &str| {
+        stores(&format!(
+            "fn f(mut rs: Array[Row], i: Int, j: Int, v: Int) -> Array[Row] {{\n{body}  rs\n}}"
+        ))
+    };
+    let [a, b, c] = ["a", "b", "c"].map(|x| set("i", x, "v"));
+    assert_eq!(f(&a).0, 1);
+    assert_eq!(f(&format!("{a}{b}")), (1, 1));
+    assert_eq!(f(&format!("{a}{b}{c}")), (1, 1));
+    // The same field twice, and values that read what was just written.
+    assert_eq!(
+        f(&format!("{a}{a}{}", set("i", "a", "rs[i].a + 1"))),
+        (1, 1)
+    );
+    // The division may fail: the first read has already checked the index.
+    assert_eq!(f(&format!("{a}{}", set("i", "b", "9 / v"))), (1, 1));
+    assert_eq!(
+        f(&format!("{}{}", set("0", "a", "v"), set("0", "c", "v"))),
+        (1, 1)
+    );
+    // A new array stays the last thing to be written.
+    assert_eq!(f(&format!("{a}{}", set("i", "xs", "[v]"))), (1, 1));
+
+    // Another index may be the same one.
+    let other = set("j", "b", "v");
+    assert_eq!(f(&format!("{a}{other}")).0, 2);
+    assert_eq!(f(&format!("{a}{other}{a}")).0, 3);
+    // Somebody else sees the first store.
+    assert_eq!(
+        f(&format!(
+            "{a}  let old = rs\n{b}  if v == 3 {{ return old }}\n"
+        ))
+        .0,
+        2
+    );
+    assert_eq!(f(&format!("{}{b}", set("i", "xs", "[v]"))).0, 2);
+    // Nothing has checked the index before the first store, so that it must
+    // fail ahead of the division.
+    let whole = |b: &str| format!("  rs[i] = Row {{ a: v, b: {b}, c: 1, xs: [] }}\n");
+    assert_eq!(f(&format!("{}{}", whole("1"), whole("9 / v"))).0, 2);
+}
+
 #[test]
 fn samples_match_the_identity_layout() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

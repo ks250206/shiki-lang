@@ -2345,6 +2345,42 @@ fn compact_row_stores_match_across_jit_and_object() {
     }
 }
 
+/// Issue #1269: a loop over an array inside a row takes no reference to it as
+/// long as the net that holds it lives.
+#[test]
+fn nested_arrays_of_a_live_parent_take_no_references() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let rows = include_str!("../../shiki-interpreter/tests/support/nested_rows.shiki");
+    let retained = |rounds: usize, native: &str| {
+        let main = format!(
+            "fn main() effects {{ Console }} {{
+  let a = net(4); let b = sweep(a, {rounds})
+  for e in b.edges {{ println(e.w == e.prev) }}
+  println(a.edges[0].w)
+}}
+"
+        );
+        fs::write(dir.join("式.shiki"), format!("{rows}{main}")).unwrap();
+        success(
+            build(dir, "rows.exe")
+                .env("SHIKI_NATIVE_OPT_DISABLE", native)
+                .output()
+                .unwrap(),
+        );
+        let out = Command::new(dir.join("rows.exe"))
+            .env("SHIKI_NATIVE_COUNTS", "full")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stdout.ends_with(b"0.5\n"), "{out:?}");
+        field_counts(&String::from_utf8(out.stderr).unwrap()).1
+    };
+    assert_eq!(retained(10, "none"), retained(50, "none"));
+    // The generic path keeps an array for each of its loops.
+    assert!(retained(50, "value-ops") >= retained(10, "value-ops") + 40 * 8);
+}
+
 #[test]
 fn compact_row_dead_projection_without_dce_matches_jit_and_object() {
     let tmp = tempfile::tempdir().unwrap();
