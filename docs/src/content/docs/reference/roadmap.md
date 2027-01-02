@@ -1,6 +1,6 @@
 ---
 title: ロードマップと開発計画
-description: 0.15.2 開発版までに完了したマイルストーン、v0.16.0 の計画、科学計算・機械学習・標準ライブラリの今後の課題を整理します。
+description: 0.15.3 開発版までに完了したマイルストーン、v0.16.0 の計画、科学計算・機械学習・標準ライブラリの今後の課題を整理します。
 ---
 
 ## 現在の到達点と v0.16.0 の計画
@@ -18,6 +18,7 @@ ADR 0317 で SemVer 0.x に移行し、次のマイルストーンまで完了�
 - **`0.15.0`** で JavaScript の生成を検証済みの Core IR に一本化し、旧 AST 変換器を廃止しました。Stage 2 コンパイラの Core 関数を 7,126 から 6,218 に減らし、Native の実行と JSON の出力を高速化しました。`BigInt` のキーは全ターゲットで数値順に並びます。詳細は [ADR 0464](https://github.com/ks250206/shiki-lang/blob/main/specification/0464-v015-js-core-unification-and-core-budget.md) と[リリースノート](../status/)を参照してください。
 - **`0.15.1`** で Native のレコード・配列・ヒープ・文字列処理と JSON の読み込みを高速化しました。タスクを使うプログラムでも、実行できるタスクが 1 つだけの間は参照カウントをアトミックに更新しません。Linux では C ランタイムのビルドに Clang を優先して使います。Stage 2 コンパイラの Core 関数は 6,218 のままです。詳細は [Epic #1248](https://github.com/ks250206/shiki-lang/issues/1248) と[リリースノート](../status/)を参照してください。
 - **`0.15.2`** で、モジュールの多い Native プログラム、ループ、正規表現、JSON の解析を高速化しました。マップ・セット・セルを持つレコードも、確保せずに受け渡します。`String.with_capacity` と `String.push_char` を追加し、Native の `Array.with_capacity` は実際に領域を確保するようになりました。Stage 2 コンパイラの Core 関数は 6,219 です。詳細は [Epic #1257](https://github.com/ks250206/shiki-lang/issues/1257) と[リリースノート](../status/)を参照してください。
+- **`0.15.3`** で、Native の再帰、レコード、入れ子の配列、ループ、マップ、ソート、正規表現を高速化し、0.15.2 で遅くなった 2 種類のプログラムの性能も回復しました。Native AOT ビルドでは、結果を結合的な演算に使う自己再帰もループに変換できます。言語と標準ライブラリの API に変更はなく、Stage 2 コンパイラの Core 関数は 6,219 のままです。詳細は [Epic #1267](https://github.com/ks250206/shiki-lang/issues/1267) と[リリースノート](../status/)を参照してください。
 
 ### 次のマイルストーン: `0.16.0`（[Epic #1201](https://github.com/ks250206/shiki-lang/issues/1201)）
 
