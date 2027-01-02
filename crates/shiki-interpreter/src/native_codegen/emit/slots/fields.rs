@@ -40,6 +40,14 @@ pub(in crate::native_codegen) struct Fields {
     live: u32,
 }
 
+/// The records with several owners which a framed recursion has to keep in
+/// boxes, because nothing else brings it within its share of the stack (#1263).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shed {
+    Joins,
+    All,
+}
+
 type Layouts = BTreeMap<IrTy, Result<Fields, Reason>>;
 
 /// A type that holds itself has no finite layout, not even as a child.
@@ -151,6 +159,11 @@ impl Fields {
     /// A record without owners, possibly with such records inside.
     pub(super) fn scalar(self) -> bool {
         self.owners == 0
+    }
+
+    /// A record with several owners.
+    pub(super) fn shared(self) -> bool {
+        self.owners.count_ones() > 1
     }
 
     pub(super) fn len(self) -> usize {
@@ -314,6 +327,7 @@ pub(super) fn select(
     calls: &mut [Result<DirectCall, Exclusion>],
     value_ops: bool,
     narrow: impl Fn(usize) -> bool,
+    shed: &BTreeMap<usize, Shed>,
 ) -> Vec<Shapes> {
     let mut graph = Constraints::default();
     let report = refusal::enabled();
@@ -338,14 +352,17 @@ pub(super) fn select(
         }
         let unread = depth::unread(f);
         for (bi, b) in f.blocks.iter().enumerate() {
-            let mut candidate = |id, ty: &IrTy| {
+            let mut candidate = |id, ty: &IrTy, join: bool| {
                 if plan.values.get(&id) == Some(&Repr::BoxedAdt) {
                     match Fields::of(p, ty) {
-                        // Its function has no stack for a wide record.
+                        // Its function has no stack for such a record.
                         Ok(shape)
-                            if narrow(n)
-                                && shape.len() > REGISTER_WORDS
-                                && !unread.contains(&id) =>
+                            if !unread.contains(&id)
+                                && (narrow(n) && shape.len() > REGISTER_WORDS
+                                    || shape.shared()
+                                        && shed
+                                            .get(&n)
+                                            .is_some_and(|&s| join || s == Shed::All)) =>
                         {
                             if report {
                                 graph.shapeless.insert((n, id), "stack-budget");
@@ -368,7 +385,7 @@ pub(super) fn select(
             // Any other join can carry the fields in registers.
             if private(n) || bi != 0 {
                 for d in &b.params {
-                    candidate(d.id, &d.ty);
+                    candidate(d.id, &d.ty, bi != 0);
                 }
             }
             if private(n)
@@ -386,7 +403,7 @@ pub(super) fn select(
                             ..
                         }
                 ) {
-                    candidate(i.result.id, &i.result.ty);
+                    candidate(i.result.id, &i.result.ty, false);
                 }
                 // Only the depth of these counts, so none needs a box.
                 if unread.contains(&i.result.id) {
@@ -423,20 +440,6 @@ pub(super) fn select(
                             floats += fp;
                         }
                     }
-                }
-            }
-        }
-        if !frameless(n) {
-            // A framed edge moves one reference from Slot to Slot (#1246), but
-            // a record with more keeps the others in Slots of its own (#1245).
-            for d in f.blocks.iter().skip(1).flat_map(|b| &b.params) {
-                let key = (n, d.id);
-                if graph
-                    .shapes
-                    .get(&key)
-                    .is_some_and(|s| s.owners().count() > 1)
-                {
-                    graph.reject.push((key, "framed-join-owners"));
                 }
             }
         }
@@ -946,9 +949,9 @@ impl<M: Module> Slots<'_, '_, M> {
 
     /// Read the fields of each virtual parameter on a framed edge, before the
     /// runtime moves or releases anything. The reference to a view follows the
-    /// edge from Slot to Slot like that of any owner, and [`select`] allows
-    /// just one. A flat record has no reference, so its Slots stay empty. A
-    /// box which arrives there dies.
+    /// edge from Slot to Slot like that of any owner, and so does each further
+    /// one of the same record ([`map::Copies::add_further`]). A flat record has
+    /// no reference, so its Slots stay empty. A box which arrives there dies.
     pub(super) fn edge_records(
         &mut self,
         f: &Function,

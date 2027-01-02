@@ -17,7 +17,10 @@
 //! so every box is paid for by an allocation that the split removes
 //! ([`Value::fresh`]). Such a saving follows the value through joins, calls and
 //! storage reuse, and no path may spend it twice ([`torn`]). The rewritten
-//! program therefore trades allocations one for one or saves them.
+//! program therefore trades allocations one for one or saves them. The only
+//! exception is a use outside of the loops in which a flow builds its records:
+//! there a box costs little, and without it that one use would put the boxes of
+//! the whole flow back, across every call ([`budget`], #1263).
 //!
 //! A constructor can also fail, if its value nests too deep. Where the types
 //! and the code around it do not rule that out, a record which nobody reads
@@ -100,6 +103,8 @@ struct Value {
     strict: bool,
     /// Connected to the parameter or the result of a direct call.
     useful: bool,
+    /// The blocks in which a box costs little, see [`budget`].
+    cheap: Cheap,
 }
 
 type Values = BTreeMap<Node, Value>;
@@ -267,6 +272,7 @@ fn collect(
                     torn: false,
                     strict: strict && !shape.scalar(),
                     useful: false,
+                    cheap: Cheap::default(),
                 };
                 values.insert((n, d.id), value);
             }
@@ -564,9 +570,158 @@ fn recursions(p: &Program<Function>, live: &[Vec<usize>]) -> Vec<Option<usize>> 
     inline::cycles(&edges, &reverse).1
 }
 
+/// How many loops around a call may count (#1263).
+const MAX_LOOPS: u8 = 8;
+
+/// A flow may build a box in every block inside fewer loops than this.
+type Cheap = u8;
+
+/// The loops around every block.
+fn loops(f: &Function) -> Vec<u8> {
+    let mut preds = vec![vec![]; f.blocks.len()];
+    for (b, block) in f.blocks.iter().enumerate() {
+        for t in ir::successors(block) {
+            preds[t.0].push(b);
+        }
+    }
+    let mut bodies = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for (latch, header) in control_flow(f).0 {
+        let body = bodies.entry(header).or_default();
+        body.insert(header);
+        let mut work = vec![latch];
+        while let Some(b) = work.pop() {
+            if body.insert(b) {
+                work.extend(&preds[b]);
+            }
+        }
+    }
+    let mut out = vec![0u8; f.blocks.len()];
+    for b in bodies.into_values().flatten() {
+        out[b] = MAX_LOOPS.min(out[b] + 1);
+    }
+    out
+}
+
+/// The loops around the constructors of a flow that has to pay for a box.
+const HOT: u8 = 2;
+
+/// Let a flow pay for a box that no saved allocation replaces (#1263).
+///
+/// One print or one closure over a state would otherwise box it in every loop
+/// of the program, along with each method that the loops call. Compare the two
+/// within one activation of the function that needs the box, so that it does
+/// not matter who calls it: the flow has to be constructed inside more loops
+/// than there are around the box, be it here or in a callee. Then one box
+/// outside of a loop stands against all those that the loop no longer builds.
+///
+/// A single loop seldom pays, as it may end at once or reuse one storage all
+/// along, so some activation has to nest [`HOT`] of them around a constructor.
+/// Nor do scalars: loads from a reused box cost little. The owners of a state
+/// in a box are retained for each access, and moved out and back by each update.
+fn budget(p: &Program<Function>, live: &[Vec<usize>], values: &mut Values) -> Vec<Vec<u8>> {
+    // A flow and the storage that it reuses are one state.
+    let keys: Vec<_> = values.keys().copied().collect();
+    let index: BTreeMap<_, _> = keys.iter().copied().zip(0..).collect();
+    let mut up: Vec<usize> = (0..keys.len()).collect();
+    fn root(up: &mut [usize], mut n: usize) -> usize {
+        while up[n] != n {
+            up[n] = up[up[n]];
+            n = up[n];
+        }
+        n
+    }
+    for (k, v) in values.iter() {
+        let uses = v.uses.iter().filter_map(|u| u.1.as_ref());
+        for d in uses.chain(&v.heirs).filter_map(|d| index.get(d)) {
+            let [a, b] = [index[k], *d].map(|n| root(&mut up, n));
+            up[a] = b;
+        }
+    }
+    let flows: BTreeMap<_, _> = keys
+        .iter()
+        .map(|&k| (k, root(&mut up, index[&k])))
+        .collect();
+    let mut depth = vec![vec![]; p.functions.len()];
+    let mut calls = vec![vec![]; p.functions.len()];
+    // The most loops around a constructor of each flow, in one activation.
+    let mut most = vec![BTreeMap::<usize, u8>::new(); p.functions.len()];
+    let mut callers = vec![BTreeSet::new(); p.functions.len()];
+    for (n, f) in p.functions.iter().enumerate() {
+        if live[n].is_empty() {
+            continue;
+        }
+        let around = loops(f);
+        for &b in &live[n] {
+            for i in &f.blocks[b].instructions {
+                match i.op {
+                    Op::Call {
+                        target: Callee::Direct(id),
+                        ..
+                    } => {
+                        calls[n].push((id.0, around[b]));
+                        callers[id.0].insert(n);
+                    }
+                    Op::Record(_) => {
+                        if let Some(&flow) = flows.get(&(n, i.result.id)) {
+                            let all = most[n].entry(flow).or_default();
+                            *all = around[b].max(*all);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        depth[n] = around;
+    }
+    let mut queue: BTreeSet<_> = (0..depth.len()).collect();
+    while let Some(n) = queue.pop_first() {
+        let mut changed = false;
+        for &(callee, around) in &calls[n] {
+            for (flow, inner) in most[callee].clone() {
+                let sum = MAX_LOOPS.min(around + inner);
+                // A constructor outside of every loop is news as well: the
+                // callers only know the flows which are in this map.
+                if most[n].get(&flow).is_none_or(|&all| sum > all) {
+                    most[n].insert(flow, sum);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            queue.extend(&callers[n]);
+        }
+    }
+    let hot = |flow| most.iter().any(|m| m.get(flow).is_some_and(|&n| n >= HOT));
+    let hot: BTreeSet<_> = flows.values().filter(|flow| hot(flow)).collect();
+    for (k, v) in values.iter_mut() {
+        if v.shape.scalar() || !hot.contains(&flows[k]) {
+            continue;
+        }
+        v.cheap = most[k.0].get(&flows[k]).copied().unwrap_or(0);
+    }
+    depth
+}
+
+/// Whether the [`budget`] covers every box that a member without a saving needs:
+/// those of its uses, and those of the constructors that miss its storage.
+fn affordable(p: &Program<Function>, values: &Values, depth: &[Vec<u8>], key: Node) -> bool {
+    let v = &values[&key];
+    let cheap = |b: &usize| depth[key.0][*b] < v.cheap;
+    let member = |d: &Node| values.get(d).is_some_and(|d| d.member);
+    let boxed = |u: &&(Site, Option<Node>)| !u.1.is_some_and(|d| member(&d));
+    let uses: BTreeSet<_> = v.uses.iter().filter(boxed).map(|u| u.0.0).collect();
+    let heirs = v.heirs.iter().filter(|h| !member(h));
+    uses.iter().all(cheap)
+        && heirs.filter_map(|h| values.get(h)).all(|h| cheap(&h.at.0))
+        // A constructor gains nothing if each use wants its box.
+        && (v.kind != Kind::Record || v.uses.iter().any(|u| !boxed(&u)))
+        // Where [`Edit::place`] may build the only box.
+        && (cheap(&v.at.0) || !again(&p.functions[key.0], v.at.0, &uses))
+}
+
 /// The greatest solution: leave a box unless some use needs one which the
 /// value cannot build anew.
-fn solve(p: &Program<Function>, live: &[Vec<usize>], values: &mut Values) {
+fn solve(p: &Program<Function>, live: &[Vec<usize>], values: &mut Values, depth: &[Vec<u8>]) {
     let recursions = recursions(p, live);
     let keys: Vec<_> = values.keys().copied().collect();
     let mut queue: BTreeSet<Node> = keys.iter().copied().collect();
@@ -595,16 +750,15 @@ fn solve(p: &Program<Function>, live: &[Vec<usize>], values: &mut Values) {
         let boxed = |v: &Value| v.uses.iter().any(|(_, d)| !d.is_some_and(|d| member(&d)));
         let needs = match v.kind {
             Kind::Result => {
-                boxed(v)
-                    || v.uses
-                        .iter()
-                        .filter_map(|(_, d)| d.as_ref())
-                        .any(|d| boxed(&values[d]))
+                let behind = v.uses.iter().filter_map(|(_, d)| d.as_ref());
+                let mut behind = behind.filter(|d| boxed(&values[d]));
+                boxed(v) || behind.any(|&d| fresh || !affordable(p, values, depth, d))
             }
             // Without its own allocation to save, the storage would be missed.
             _ => {
                 let heir = |k: &Node| values.get(k).is_some_and(|v| v.member);
-                boxed(v) || !fresh && !v.heirs.iter().all(heir)
+                (boxed(v) || !fresh && !v.heirs.iter().all(heir))
+                    && (fresh || !affordable(p, values, depth, key))
             }
         };
         // Whether the other side of a strict crossing is in the same recursion.
@@ -1191,7 +1345,8 @@ fn attempt(
     let framed = |n: usize| calls[n].as_ref().map_or(true, |c| c.framed.is_some());
     let live = reached(p);
     let mut values = collect(p, plans, &live, &direct, &framed, closed);
-    solve(p, &live, &mut values);
+    let depth = budget(p, &live, &mut values);
+    solve(p, &live, &mut values, &depth);
     let edited: Vec<_> = (0..p.functions.len())
         .filter(|&n| needed(&values, n, framed(n) || !direct(n)))
         .collect();
@@ -1278,7 +1433,7 @@ pub(in crate::native_codegen) fn split<T>(
         return None;
     }
     let before = LazyCell::new(|| solve(p, plans, true));
-    let stacks = LazyCell::new(|| direct::crowded(&p.functions, &before.0, &before.1));
+    let stacks = LazyCell::new(|| direct::crowded(p, &before.0, &before.1));
     let (mut opaque, mut closed) = (BTreeSet::new(), BTreeSet::new());
     for _ in 0..ATTEMPTS {
         let (core, assumed) = attempt(p, plans, &calls, &opaque, &closed);
@@ -1306,10 +1461,8 @@ pub(in crate::native_codegen) fn split<T>(
                 .filter(|&n| matches!(after[n], Err(Exclusion::Root("stack-budget", _)))),
         );
         if opaque.len() + closed.len() == size {
-            let funcs = split
-                .as_ref()
-                .map_or(&p.functions, |(core, _)| &core.functions);
-            for (n, bytes) in direct::crowded(funcs, after, shapes) {
+            let core = split.as_ref().map_or(p, |(core, _)| core);
+            for (n, bytes) in direct::crowded(core, after, shapes) {
                 if stacks.get(&n).is_none_or(|&old| bytes > old) {
                     closed.insert(n);
                 }

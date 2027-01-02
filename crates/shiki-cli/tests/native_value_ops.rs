@@ -486,6 +486,58 @@ fn deep_recursion_with_wide_arguments_fits_the_native_stack() {
     });
 }
 
+/// #1263: the same for joins of states with many arrays and for plain arrays.
+#[test]
+fn deep_recursion_with_joined_states_fits_the_native_stack() {
+    std::thread::scope(|scope| {
+        let states = [(2, 0), (5, 1), (5, 6), (1, 9), (3, 6), (12, 2), (1, 20)];
+        let states = states.map(|(arrays, plain)| depths::states(arrays, plain, 1_000_000));
+        let callers = [2, 5, 7, 9, 13].map(|n| depths::caller(n, 1_000_000, 2_000_000));
+        let kept = [(18, false), (18, true)];
+        let kept = kept.map(|(records, callee)| depths::kept(records, callee, 1_000_000));
+        for program in states.into_iter().chain(callers).chain(kept) {
+            let front = std::thread::Builder::new().stack_size(256 << 20);
+            let run = move || {
+                compare(&program, "composite-calls", &["-O2"], false);
+            };
+            front.spawn_scoped(scope, run).unwrap();
+        }
+    });
+}
+
+/// Issue #1263: states with several arrays, joined in front of framed methods,
+/// and plain arrays at the same boundary.
+const FRAMED: [&str; 2] = [
+    include_str!("../../shiki-interpreter/tests/fixtures/framed_states.shiki"),
+    include_str!("../../shiki-interpreter/tests/fixtures/framed_arrays.shiki"),
+];
+
+#[test]
+fn framed_boundaries_agree_in_objects() {
+    for src in FRAMED {
+        compare(src, "composite-calls", &["-O2"], false);
+    }
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn framed_boundaries_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    for src in FRAMED {
+        for passes in ["composite-calls", "inline", "inline,escape-analysis"] {
+            compare(src, passes, &flags, false);
+        }
+    }
+    for arrays in [5, 9] {
+        let program = depths::caller(arrays, 40, 7);
+        compare(&program, "composite-calls", &flags, false);
+    }
+}
+
 /// The evaluator, the boxed and the unboxed program stop at one constructor.
 fn depth_limits(flags: &[&str]) {
     let mut cases = depths::fields();
@@ -496,6 +548,7 @@ fn depth_limits(flags: &[&str]) {
         depths::row(),
         depths::unread(),
         depths::returned(),
+        depths::joined(),
     ]);
     std::thread::scope(|scope| {
         for case in cases {

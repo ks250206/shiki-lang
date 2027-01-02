@@ -1,0 +1,85 @@
+// #1263: functions with a Slot frame for their loops, and no parameter but
+// plain arrays and scalars. They update the array of their caller in place, or
+// a copy if anybody else still sees it. The last one divides by zero.
+struct Body { x: F64, v: F64, mass: F64 }
+struct Tag { name: String, hits: Array[Int], k: Int }
+
+fn push_all(mut bodies: Array[Body], i: Int, dt: F64) -> Array[Body] {
+  let mut b = bodies[i]
+  for j in i + 1..<bodies.len() {
+    let other = bodies[j]
+    let d = b.x - other.x
+    let f = dt / (d * d + 1.0)
+    b = Body { x: b.x, v: b.v - d * other.mass * f, mass: b.mass }
+    bodies[j] = Body { x: other.x, v: other.v + d * b.mass * f, mass: other.mass }
+  }
+  bodies[i] = Body { x: b.x + dt * b.v, v: b.v, mass: b.mass }
+  bodies
+}
+// Both arrays can be one, and both results as well.
+fn blend(mut a: Array[Int], b: Array[Int], by: Int) -> Array[Int] {
+  if by == 0 { return b }
+  for i in 0..<a.len() {
+    a[i] = a[i] * 2 + b[a.len() - 1 - i]
+    if a[i] > 1000 { return b }
+  }
+  a
+}
+fn mark(mut tags: Array[Tag], names: Array[String], k: Int) -> Array[Tag] {
+  for i in 0..<tags.len() {
+    let t = tags[i]
+    tags[i] = Tag { name: names[(i + k) % names.len()] + t.k.to_string(), hits: t.hits.push(k), k: t.k + 1 }
+  }
+  tags
+}
+fn nest(mut rows: Array[Array[Int]], row: Array[Int], k: Int) -> Array[Array[Int]] {
+  for i in 0..<rows.len() {
+    if i % 2 == k % 2 { rows[i] = row } else { rows[i] = rows[i].push(k) }
+  }
+  rows
+}
+fn flip(mut flags: Array[Bool], at: Int) -> Array[Bool] {
+  for i in 0..<flags.len() { flags[i] = flags[i] != (i % (at + 1) == 0) }
+  flags
+}
+fn share(mut xs: Array[Int], kept: Array[Int], d: Int) -> Array[Int] effects { Console } {
+  let before = xs
+  defer { println(("share", before, kept.len())) }
+  for i in 0..<xs.len() { xs[i] = xs[i] + 60 / (d - i) }
+  xs
+}
+// A recursion over its own array, and one that only reads.
+fn sift(mut xs: Array[Int], at: Int) -> Array[Int] {
+  if at >= xs.len() { return xs }
+  for i in at + 1..<xs.len() {
+    if xs[i] < xs[at] { let x = xs[i]; xs[i] = xs[at]; xs[at] = x }
+  }
+  sift(xs, at + 1)
+}
+fn total(xs: Array[Int], ys: Array[Int]) -> Int {
+  let mut sum = 0
+  for i in 0..<xs.len() { if xs[i] % 3 != 1 { sum = sum + xs[i] * ys[i] } }
+  sum
+}
+fn main() effects { Console } {
+  let start = [Body { x: 0.0, v: 1.0, mass: 2.0 }, Body { x: 1.5, v: 0.0, mass: 1.0 }, Body { x: -2.0, v: 0.5, mass: 3.0 }]
+  let mut bodies = start
+  for _ in 0..<4 { for i in 0..<bodies.len() { bodies = push_all(bodies, i, 0.125) } }
+  println(bodies)
+  println(start)
+  let xs = [5, 3, 9, 1]
+  let mut ys = blend(xs, xs, 1)
+  let snapshot = ys
+  for k in 0..<7 { ys = blend(ys, if k % 3 == 2 { ys } else { xs }, k) }
+  println((xs, ys, snapshot))
+  let mut tags = [Tag { name: "a", hits: [], k: 0 }, Tag { name: "b", hits: [7], k: 5 }]
+  let old = tags
+  for k in 0..<3 { tags = mark(tags, ["x", "y" + k.to_string()], k) }
+  println((old, tags))
+  let mut rows = [xs, [], ys]
+  for k in 0..<4 { rows = nest(rows, rows[k % 3], k) }
+  println((rows, flip(flip([true, false, true, true], 1), 2)))
+  println((sift(ys.push(-4), 0), total(xs, sift(xs, 0)), total(xs, xs)))
+  println(share(xs, xs, 9))
+  println(share(sift(xs, 1), ys, 2))
+}

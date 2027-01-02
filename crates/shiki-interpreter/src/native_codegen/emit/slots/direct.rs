@@ -159,6 +159,12 @@ impl DirectCall {
         self.framed.is_some() || self.heap.as_ref().is_some_and(|h| !h.needs_fields)
     }
 
+    /// Whether some record crosses without its box.
+    fn unboxes(&self) -> bool {
+        let mut all = self.params.iter().chain([&self.result]);
+        all.any(|p| matches!(p, Pass::Fields(_)))
+    }
+
     pub fn lanes(&self) -> impl Iterator<Item = Type> + '_ {
         self.params.iter().flat_map(|p| p.lanes())
     }
@@ -400,7 +406,8 @@ fn boundary(p: &Program<Function>, n: usize, plan: &abi::Frame) -> Option<Direct
     }
     let params = &f.blocks[0].params;
     let record = |ty: &IrTy| fields::Fields::of(p, ty).is_ok();
-    if !params.iter().any(|d| record(&d.ty)) && !record(&f.signature.result) {
+    let array = |d: &ir::core::Definition| matches!(d.ty, IrTy::Array(_));
+    if !params.iter().any(|d| record(&d.ty) || array(d)) && !record(&f.signature.result) {
         return None;
     }
     Some(DirectCall {
@@ -556,17 +563,32 @@ pub(super) fn indirect<'a>(blocks: impl Iterator<Item = &'a BasicBlock>) -> BTre
     out
 }
 
+/// Whether an operation may run closures of the program before it returns. Only
+/// handlers and the host can: these kernels just move a value or read a clock,
+/// and no handler can take their place. Anything unknown counts.
+fn calls_back(op: &ir::Operation) -> bool {
+    let kernels = [
+        "$cell.get",
+        "$cell.set",
+        "$cell.take",
+        "Clock.monotonic_nanos",
+        "Clock.now_millis",
+    ];
+    op.handleable() || !kernels.contains(&op.item.name.as_str())
+}
+
 /// Whether more than one activation of `n` can exist at a time.
-fn recurs(funcs: &[Function], indirect: &BTreeSet<usize>, n: usize) -> bool {
+fn recurs(p: &Program<Function>, indirect: &BTreeSet<usize>, n: usize) -> bool {
     let mut seen = BTreeSet::new();
     let mut work = vec![n];
     while let Some(k) = work.pop() {
-        for i in funcs[k].blocks.iter().flat_map(|b| &b.instructions) {
+        for i in p.functions[k].blocks.iter().flat_map(|b| &b.instructions) {
             let next = match &i.op {
                 Op::Call {
                     target: Callee::Direct(id),
                     ..
                 } => vec![id.0],
+                Op::Perform(op, _) if !calls_back(&p.operations[op.0]) => continue,
                 // Runtime operations also call closures.
                 Op::Call { .. } | Op::Handle(..) | Op::HandleGroup(..) | Op::Perform(..) => {
                     indirect.iter().copied().collect()
@@ -584,17 +606,18 @@ fn recurs(funcs: &[Function], indirect: &BTreeSet<usize>, n: usize) -> bool {
 
 /// The stack of every framed function beyond the budget of a recursion.
 pub(super) fn crowded(
-    funcs: &[Function],
+    p: &Program<Function>,
     calls: &[Result<DirectCall, Exclusion>],
     shapes: &[fields::Shapes],
 ) -> BTreeMap<usize, usize> {
+    let funcs = &p.functions;
     let mut out = BTreeMap::new();
     let indirect = LazyCell::new(|| indirect(funcs.iter().flat_map(|f| &f.blocks)));
     for (n, f) in funcs.iter().enumerate() {
         if calls[n].as_ref().map_or(true, |c| c.framed.is_some()) {
             let own = calls[n].as_ref().ok();
             let bytes = heap::framed_stack(f, own, &shapes[n], calls);
-            if heap::over_budget(bytes) && recurs(funcs, &indirect, n) {
+            if heap::over_budget(bytes) && recurs(p, &indirect, n) {
                 out.insert(n, bytes);
             }
         }
@@ -630,6 +653,7 @@ pub(in crate::native_codegen) fn direct_calls(
     // frame: that would exclude its callers as well.
     let (mut narrow, mut callees) = (BTreeSet::new(), BTreeSet::new());
     let indirect = LazyCell::new(|| indirect(funcs.iter().flat_map(|f| &f.blocks)));
+    let mut shed = BTreeMap::new();
     let mut single = BTreeMap::new();
     // Keep the private boundaries apart: for its callers, a function with one
     // has a frame like any other.
@@ -659,20 +683,16 @@ pub(in crate::native_codegen) fn direct_calls(
         }
         // Joins and heap items of framed functions need no direct call.
         let shapes = if heap_calls && composite {
-            fields::select(p, plans, &mut selected, value_ops, |n| {
-                narrow.contains(&n) || callees.contains(&n)
-            })
+            let narrow = |n| narrow.contains(&n) || callees.contains(&n);
+            fields::select(p, plans, &mut selected, value_ops, narrow, &shed)
         } else {
             vec![fields::Shapes::new(); funcs.len()]
         };
         for call in &mut selected {
-            // Without an unboxed record it has nothing to offer.
-            let passes = |c: &DirectCall| {
-                let mut all = c.params.iter().chain([&c.result]);
-                all.any(|p| matches!(p, Pass::Fields(_)))
-            };
+            // Without an unboxed record or an array it has nothing to offer.
             if let Ok(c) = call
-                && !passes(c)
+                && !c.unboxes()
+                && !c.params.iter().any(|p| matches!(p, Pass::View(4 | 16)))
                 && let Some(why) = c.framed.take()
             {
                 *call = Err(why);
@@ -716,7 +736,7 @@ pub(in crate::native_codegen) fn direct_calls(
                 && !layout.fits_stack(f, &plans[id], &call.params, &selected, heap::BUDGET)
                 && !(*single
                     .entry(id)
-                    .or_insert_with(|| !recurs(funcs, &indirect, id))
+                    .or_insert_with(|| !recurs(p, &indirect, id))
                     && layout.fits_stack(
                         f,
                         &plans[id],
@@ -749,13 +769,14 @@ pub(in crate::native_codegen) fn direct_calls(
         }
         if !changed {
             // Boxes of a framed function are in its Slots, as before.
-            for n in crowded(funcs, &selected, &shapes).into_keys() {
+            for n in crowded(p, &selected, &shapes).into_keys() {
                 let wide = shapes[n].values().any(|s| s.len() > fields::REGISTER_WORDS);
                 if wide && narrow.insert(n) {
                     changed = true;
                     continue;
                 }
-                // Then its private calls may not cost any stack either.
+                // Then its private calls may not cost any stack either. Those
+                // which only save the Slots of arrays go first.
                 let calls = funcs[n].blocks.iter().flat_map(|b| &b.instructions);
                 let callees = calls.filter_map(|i| match i.op {
                     Op::Call {
@@ -764,10 +785,39 @@ pub(in crate::native_codegen) fn direct_calls(
                     } => Some(id.0),
                     _ => None,
                 });
-                for k in callees.chain([n]) {
-                    let framed = selected[k].as_ref().is_ok_and(|c| c.framed.is_some());
-                    changed |= framed && boundaries.remove(&k).is_some();
+                let all: BTreeSet<_> = callees.chain([n]).collect();
+                let mut dropped = false;
+                for records in [false, true] {
+                    for k in &all {
+                        let framed = selected[*k]
+                            .as_ref()
+                            .is_ok_and(|c| c.framed.is_some() && c.unboxes() == records);
+                        dropped |= framed && boundaries.remove(k).is_some();
+                    }
+                    if dropped {
+                        break;
+                    }
                 }
+                // What is left are records of its own, each of them narrow.
+                // Those with several owners go back to their boxes: first the
+                // joins, then also what it builds or gets from a callee.
+                if !dropped {
+                    let joins = funcs[n].blocks.iter().skip(1).flat_map(|b| &b.params);
+                    let joins: BTreeSet<_> = joins.map(|d| d.id).collect();
+                    let shared = shapes[n].iter().filter(|(_, s)| s.shared());
+                    let shared: Vec<_> = shared.map(|(v, _)| v).collect();
+                    let next = match shed.get(&n) {
+                        _ if shared.is_empty() => None,
+                        None if shared.iter().any(|v| joins.contains(v)) => {
+                            Some(fields::Shed::Joins)
+                        }
+                        Some(fields::Shed::All) => None,
+                        _ => Some(fields::Shed::All),
+                    };
+                    dropped = next.is_some();
+                    shed.extend(next.map(|s| (n, s)));
+                }
+                changed |= dropped;
             }
         }
         if !changed {
@@ -1414,6 +1464,125 @@ fn main() effects { Console } {
                 _ => {}
             }
         }
+    }
+
+    /// #1263: a loop excludes all of these from running without a frame.
+    #[test]
+    fn framed_functions_take_states_and_arrays_over_a_private_boundary() {
+        let p = core(
+            r#"
+struct S { a: Array[Int], b: Array[Int], c: Array[F64], n: Int }
+struct Row { x: F64, y: F64 }
+fn join(s: S, t: S, k: Int) -> S {
+  let mut u = s
+  for i in 0..<k { u = if i % 2 == 0 { t } else { S { a: u.b, b: u.a, c: u.c, n: u.n + i } } }
+  bump(u, k)
+}
+fn bump(s: S, k: Int) -> S {
+  let mut a = s.a
+  for i in 0..<a.len() { a[i] = a[i] + k }
+  S { a: a, b: s.b, c: s.c, n: s.n }
+}
+fn rows(mut xs: Array[Row], i: Int) -> Array[Row] {
+  for j in i..<xs.len() { xs[j] = Row { x: xs[j].y, y: xs[i].x } }
+  xs
+}
+fn words(mut xs: Array[String], s: String) -> Int {
+  for i in 0..<xs.len() { xs[i] = xs[i] + s }
+  xs.len()
+}
+fn text(s: String, k: Int) -> Int effects { Console } {
+  for i in 0..<k { println(s) }
+  let xs = [k]
+  xs[0]
+}
+fn main() effects { Console } {
+  let s = S { a: [1], b: [2], c: [0.5], n: 3 }
+  println(join(s, bump(s, 2), 4).n)
+  println(rows([Row { x: 1.0, y: 2.0 }], 0).len() + words(["a"], "b") + text("c", 1))
+}
+"#,
+        );
+        let verified = ir::verify(&p).unwrap();
+        let mut plan = abi::lower(&verified).unwrap();
+        abi::plan_moves(&verified, &mut plan);
+        abi::plan_reuse(&verified, &mut plan);
+        let (calls, shapes) =
+            direct_calls(&p, true, 2, &plan.functions, true, true, true, |_| false);
+        let id = |name: &str| {
+            let all = &mut p.functions.iter();
+            all.position(|f| f.signature.item.name == name).unwrap()
+        };
+        let get = |name: &str| calls[id(name)].as_ref().unwrap();
+        for name in ["join", "bump"] {
+            let call = get(name);
+            assert!(call.framed.is_some() && call.unboxes(), "{name}: {call:?}");
+            // No record around the join of the loop keeps its box.
+            let owners = |p: &Pass| matches!(p, Pass::Fields(_)) && p.owner_lanes().len() == 3;
+            assert!(owners(&call.params[0]) && owners(&call.result), "{name}");
+        }
+        let joins = p.functions[id("join")].blocks[1..]
+            .iter()
+            .flat_map(|b| &b.params)
+            .filter(|d| matches!(d.ty, IrTy::Adt(..)));
+        let joins: Vec<_> = joins.map(|d| d.id).collect();
+        assert!(!joins.is_empty());
+        assert!(joins.iter().all(|v| shapes[id("join")].contains_key(v)));
+        let call = get("rows");
+        assert!(call.framed.is_some() && !call.unboxes());
+        assert_eq!(call.params, [Pass::View(4), Pass::Scalar(I64)]);
+        assert_eq!(call.result, Pass::View(4));
+        assert!(!call.borrowed[0]);
+        // These need no Slot frame, or have neither an array nor a record.
+        assert!(get("words").framed.is_none());
+        let text = calls[id("text")].as_ref();
+        assert!(text.is_err() || text.is_ok_and(|c| c.framed.is_none()));
+    }
+
+    /// #1263: a cell or a clock below a closure does not make everything around
+    /// it a recursion, but whatever a handler or the host can answer does.
+    #[test]
+    fn kernels_do_not_call_closures() {
+        let mut p = core(
+            r#"
+effect Ask(n: Int) -> Int
+fn ask(n: Int) -> Int effects { Ask } { Ask(n) }
+fn apply(n: Int, f: fn(Int) -> Int) -> Int { f(n) }
+fn main() effects { Console } {
+  println(Ask.handle(fn() effects { Ask } { ask(1) }, fn(n: Int) { apply(n, fn(m: Int) { m + n }) }))
+}
+"#,
+        );
+        let indirect = indirect(p.functions.iter().flat_map(|f| &f.blocks));
+        let id = |p: &Program<Function>, name: &str| {
+            let all = &mut p.functions.iter();
+            all.position(|f| f.signature.item.name == name).unwrap()
+        };
+        let (ask, apply) = (id(&p, "ask"), id(&p, "apply"));
+        // The closure of the body calls `ask`, and a handler can call that.
+        assert!(recurs(&p, &indirect, ask));
+        assert!(recurs(&p, &indirect, apply));
+        let mut code = p.functions[ask].blocks.iter().flat_map(|b| &b.instructions);
+        let op = code.find_map(|i| match i.op {
+            Op::Perform(op, _) => Some(op.0),
+            _ => None,
+        });
+        let op = op.unwrap();
+        for (name, signature, expected) in [
+            ("Clock.monotonic_nanos", false, false),
+            ("$cell.get", true, false),
+            ("$cell.take", false, false),
+            // Somebody else's operation of this name can have a handler.
+            ("Clock.monotonic_nanos", true, true),
+            ("$cell.unknown", true, true),
+            ("Process.spawn", false, true),
+        ] {
+            let operation = &mut p.operations[op];
+            operation.item.name = name.into();
+            operation.signature = signature.then(|| (vec![IrTy::Int], IrTy::Int));
+            assert_eq!(recurs(&p, &indirect, ask), expected, "{name}");
+        }
+        assert!(recurs(&p, &indirect, apply));
     }
 
     /// Nobody reads these fields but the constructor, for the depth of its

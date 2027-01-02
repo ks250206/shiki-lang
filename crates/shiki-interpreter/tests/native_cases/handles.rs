@@ -563,6 +563,9 @@ fn nested_records_without_a_box_count_every_level() {
     let run = stops(&depths::nested([5, 99_999], "Inner { items: t, k"));
     assert!(run.output.ends_with("3\n"), "{}", run.output);
     assert_eq!(stops(&depths::row()).output, "1\nmade\n2\n5\n1\n2\n");
+    let left = "(\"left\", [1, 2], 5)\n";
+    let output = stops(&depths::joined()).output;
+    assert_eq!(output, format!("[9]\n{left}3\n[9]\n{left}"));
 }
 
 #[test]
@@ -582,8 +585,12 @@ fn private_calls_pass_every_lane_of_a_depth_check() {
 /// call of a private boundary hold every word of the other arguments.
 #[test]
 fn wide_arguments_of_a_recursion_fit_the_native_stack() {
-    for options in [1, 2, 4, 10] {
-        let src = depths::wide(options, 1_000_000);
+    let wide = [1, 2, 4, 10].map(|options| depths::wide(options, 1_000_000));
+    let states = [(2, 0), (5, 1), (5, 6), (1, 9), (3, 6), (12, 2), (1, 20)];
+    let states = states.map(|(arrays, plain)| depths::states(arrays, plain, 1_000_000));
+    let kept = [(18, false), (18, true)];
+    let kept = kept.map(|(records, callee)| depths::kept(records, callee, 1_000_000));
+    for src in wide.into_iter().chain(states).chain(kept) {
         let ast = shiki_syntax::parse(&src).unwrap();
         let checked = crate::on_big_stack(|| shiki_interpreter::check(&ast).unwrap());
         let mut output = vec![];
@@ -595,8 +602,22 @@ fn wide_arguments_of_a_recursion_fit_the_native_stack() {
             let trap = run.result.unwrap_err();
             assert_eq!((trap.code, trap.span), ("SHK-R005", error.span));
             assert_eq!(run.output.as_bytes(), output);
-            assert_eq!(run.counts.alloc_count, run.counts.free_count);
+            let c = &run.counts;
+            assert_eq!(c.alloc_count, c.free_count);
+            assert_eq!(c.alloc_count + c.retain_count, c.release_count);
         }
+    }
+}
+
+/// A caller without the stack for the results of a private call finds them in
+/// its own frame, and no exit takes them for owners of that frame.
+#[test]
+fn a_framed_recursion_owns_the_results_of_private_calls() {
+    for arrays in [2, 5, 7, 9, 13] {
+        completes(&depths::caller(arrays, 40, 1_000_000));
+        // The second round fails below frames that hold such results.
+        let run = traps(&depths::caller(arrays, 40, 7), "SHK-R002");
+        assert_eq!(run.output.lines().count(), 1);
     }
 }
 

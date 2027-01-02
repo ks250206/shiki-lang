@@ -1135,16 +1135,33 @@ impl<M: Module> Slots<'_, '_, M> {
         moves: &[u8],
         acquire: &[abi::Token],
     ) -> Result<(), Error> {
+        self.transfer_records(src, dst, payload, dead, moves, acquire, &[])
+    }
+    /// The same with the further owners of virtual records, which follow the
+    /// other values of the edge ([`Copies::add_further`]).
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_records(
+        &mut self,
+        src: &[ValueId],
+        dst: &[ValueId],
+        payload: usize,
+        dead: &[ValueId],
+        moves: &[u8],
+        acquire: &[abi::Token],
+        further: &[(SlotId, SlotId, u8)],
+    ) -> Result<(), Error> {
         if src.is_empty() && dead.is_empty() && acquire.is_empty() {
             return Ok(());
         }
-        let mut words: Vec<_> = [src, dst, dead]
-            .concat()
-            .into_iter()
-            .map(|v| self.map.slot(v).0)
-            .collect();
-        // Only a virtual record with a single owner crosses an edge here, so the
-        // further Slots of a record can only die.
+        let slots = |ids: &[ValueId]| -> Vec<u32> {
+            let slots = ids.iter().map(|&v| self.map.slot(v).0);
+            slots.collect()
+        };
+        let mut words = slots(src);
+        words.extend(further.iter().map(|(from, ..)| from.0));
+        words.extend(slots(dst));
+        words.extend(further.iter().map(|(_, to, _)| to.0));
+        words.extend(slots(dead));
         for &v in dead {
             words.extend(self.map.siblings(v));
         }
@@ -1162,9 +1179,13 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             words.push(count(acquire.len())?);
         }
-        let site = self
-            .body
-            .site(Span::default(), payload, src.len() as i64, &words, moves)?;
+        let site = self.body.site(
+            Span::default(),
+            payload,
+            (src.len() + further.len()) as i64,
+            &words,
+            moves,
+        )?;
         self.body.helper("shiki_rt_edge", &[self.frame, site]);
         Ok(())
     }
@@ -4333,6 +4354,12 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 copies.push((dst, value));
             }
             let kept = edge.keep_in_place(&s.map, transfer);
+            let owners = |v| {
+                s.fields
+                    .get(&v)
+                    .map_or(0, |(shape, _)| shape.owners().count())
+            };
+            edge.add_further(&s.map, owners);
             let mut dead = s.map.dead(plan, f, bi, e.target, false);
             dead.extend(abandoned);
             dead.retain(|v| {
@@ -4367,6 +4394,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             }
             if polled.contains(&(bi, e.target.0))
                 && edge.fields.is_empty()
+                && edge.further.is_empty()
                 && edge.moves == [1]
                 && transfer.acquire.is_empty()
                 && dead.iter().all(|&v| v == edge.src[0])
@@ -4399,13 +4427,14 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 }
             }
             edge.encode_fields()?;
-            s.transfer(
+            s.transfer_records(
                 &edge.src,
                 &edge.dst,
                 edge.fields.len(),
                 &dead,
                 &edge.moves,
                 &transfer.acquire,
+                &edge.further,
             )?;
             if let Some(done) = joined {
                 s.body.b.ins().jump(done, &[]);

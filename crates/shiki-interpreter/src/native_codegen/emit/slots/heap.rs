@@ -331,9 +331,18 @@ pub(super) fn framed_stack(
             }
         }
     }
-    let total = |words: usize| OVERHEAD + 8 * (words + area + outgoing);
     let width = |v: &ValueId| widths.get(v).copied().unwrap_or(0);
-    let incoming = own.map_or(0, |call| call.lanes().count());
+    // The register allocator looks at ten spill slots before it takes another
+    // one. So the arguments that the entry stores in Slots do not share any
+    // with the arguments of a call, although they never live at a time.
+    let entry = f.blocks.first().into_iter().flat_map(|b| &b.params);
+    let entry = entry.zip(own.into_iter().flat_map(|call| &call.params));
+    let stored: usize = entry
+        .filter(|(d, _)| width(&d.id) == 0)
+        .map(|(_, pass)| pass.lanes().count())
+        .sum();
+    let total = |words: usize| OVERHEAD + 8 * (words + area + outgoing + stored);
+    let incoming = own.map_or(0, |call| call.lanes().count()) - stored;
     let code = f.blocks.iter().flat_map(|b| &b.instructions);
     let passed = code.map(|i| loaded(i, calls, width)).max().unwrap_or(0);
     let all = total(incoming.max(widths.values().sum::<usize>() + passed));

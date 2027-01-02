@@ -1693,6 +1693,82 @@ fn joins_keep_every_owner_of_their_records() {
     });
 }
 
+/// #1263: one use that needs the box of a state, or one join of states, boxes
+/// neither the methods of that state nor their calls.
+#[test]
+fn framed_methods_hand_on_every_array_of_a_state() {
+    let src = include_str!("fixtures/framed_states.shiki");
+    let (new, old) = mixed(src);
+    assert_eq!(new.result.as_ref().unwrap_err().code, "SHK-R002");
+    let built = |run: &Run| run.counts.alloc_count + run.counts.reuse_hit_count;
+    assert!(built(&new) < built(&old));
+    // The rounds hardly build a state, in its old storage or not. Most of what
+    // remains are the nodes that an update stores.
+    let rounds = |n: usize| {
+        let more = src.replace("run(first, 5, 20)", &format!("run(first, {n}, 2000)"));
+        assert_ne!(more, src);
+        let (new, old) = mixed(&more);
+        (built(&new), built(&old))
+    };
+    let (few, many) = (rounds(5), rounds(15));
+    let (new, old) = (many.0 - few.0, many.1 - few.1);
+    assert!(2 * new < old, "{new} {old}");
+}
+
+/// The order of the declarations decides neither which states leave their boxes
+/// nor where the other ones get them: here a call forwards to the constructor.
+#[test]
+fn unboxed_states_do_not_depend_on_the_order_of_functions() {
+    let functions = [
+        "fn run(s: S, n: Int) -> S effects { Console } {
+  let mut t = s
+  for r in 0..<n { for k in 0..<n { t = wrap(t, k) } }
+  println(t)
+  t
+}
+",
+        "fn wrap(s: S, k: Int) -> S { turn(s, k) }
+",
+        "fn turn(s: S, k: Int) -> S { S { a: s.b, b: s.a, n: s.n + k } }
+",
+    ];
+    let decide = |order: [usize; 3]| {
+        let src = format!(
+            "struct S {{ a: Array[Int], b: Array[Int], n: Int }}
+{}fn main() effects {{ Console }} {{
+  let s = S {{ a: [1], b: [2], n: 0 }}
+  let states = [s]
+  println(run(states[0], 100).n)
+  println(s.n)
+}}
+",
+            order.map(|k| functions[k]).concat()
+        );
+        on_big_stack(|| {
+            let ast = parse(&src).unwrap();
+            let checked = check(&ast).unwrap();
+            let mut run = native(&checked, "inline", NativeOptConfig::all(), true, None);
+            assert!(run.result.is_ok());
+            run.frames.sort_by(|a, b| a.function.cmp(&b.function));
+            (run.output, format!("{:?}", run.counts), run.frames)
+        })
+    };
+    let first = decide([0, 1, 2]);
+    for order in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        assert_eq!(decide(order), first, "{order:?}");
+    }
+}
+
+/// The same boundary carries plain arrays past the Slots of both frames.
+#[test]
+fn framed_functions_take_plain_arrays_in_registers() {
+    let (new, old) = mixed(include_str!("fixtures/framed_arrays.shiki"));
+    assert_eq!(new.result.as_ref().unwrap_err().code, "SHK-R002");
+    let (new, old) = (&new.counts, &old.counts);
+    assert_eq!(new.cow_count, old.cow_count);
+    assert!(new.copy_bytes <= old.copy_bytes);
+}
+
 #[test]
 fn mixed_state_needs_no_box_in_a_loop_or_a_call() {
     // Each element takes one call with a mixed argument and a mixed result.
