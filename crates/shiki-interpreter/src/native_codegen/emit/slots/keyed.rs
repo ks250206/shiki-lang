@@ -72,6 +72,19 @@ pub(super) fn called(p: &Program<Function>, op: &Op) -> Option<Edit> {
     }
 }
 
+/// The blocks that edit a heap, and those behind a match on the result. The
+/// fast path leads from one into the middle of the other, see [`Matches`].
+pub(super) fn edits(p: &Program<Function>, f: &Function) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if b.instructions.iter().any(|i| called(p, &i.op).is_some()) {
+            out.insert(bi);
+            out.extend(crate::ir::successors(b).into_iter().map(|t| t.0));
+        }
+    }
+    out
+}
+
 /// The payload of each `Some` that comes straight from a `pop`. Nothing else
 /// may reach it, so its first field is always an item of a heap.
 pub(super) fn popped(p: &Program<Function>, f: &Function) -> BTreeSet<ValueId> {

@@ -384,7 +384,9 @@ fn main() {
 }
 "#,
     );
-    for (f, expected) in clif.split("\n}").zip([3, 2, 2]) {
+    // `grow` only reads `a`, so it has a copy with another addition to `s`
+    // (#1264). `mutate` changes the array that it reads, and has none.
+    for (f, expected) in clif.split("\n}").zip([3, 3, 2]) {
         assert_eq!(
             f.matches("sadd_overflow").count() + f.matches("fadd").count(),
             expected,
@@ -394,7 +396,7 @@ fn main() {
 }
 
 #[test]
-fn unknown_calls_exclude_versioning_and_paired_inputs_are_guarded() {
+fn unknown_calls_keep_read_only_buffers_and_paired_inputs_are_guarded() {
     let clif = parity(
         r#"
 fn apply(a: Array[Int], f: fn(Int) -> Int) -> Int {
@@ -414,7 +416,8 @@ fn main() {
 "#,
     );
     let mut funcs = clif.split("\n}");
-    assert_eq!(stride_loads(funcs.next().unwrap()), 1);
+    // The guard of the copy for the read-only array reads the other one.
+    assert_eq!(stride_loads(funcs.next().unwrap()), 2);
     let pair = funcs.next().unwrap();
     // A cold trap also reads the stride of the array that it reports.
     let hot = blocks(pair)
@@ -1058,8 +1061,8 @@ fn main() {
 }
 
 #[test]
-fn four_buffers_and_six_clones_share_a_bounded_budget() {
-    let repeats = "for i in 0..<a.len() { s += a[i] + b[i] + c[i] + d[i] }\n".repeat(7);
+fn four_buffers_and_eight_clones_share_a_bounded_budget() {
+    let repeats = "for i in 0..<a.len() { s += a[i] + b[i] + c[i] + d[i] }\n".repeat(10);
     let src = format!(
         r#"
 fn sum(a: Array[Int], b: Array[Int], c: Array[Int], d: Array[Int]) -> Int {{
@@ -1067,12 +1070,12 @@ fn sum(a: Array[Int], b: Array[Int], c: Array[Int], d: Array[Int]) -> Int {{
     {repeats}
     s
 }}
-fn main() {{ assert sum([1],[2],[3],[4]) == 70 }}
+fn main() {{ assert sum([1],[2],[3],[4]) == 100 }}
 "#
     );
     let clif = parity(&src);
     let sum = clif.split("\n}").next().unwrap();
-    assert_eq!(stride_loads(sum), (7 + 6) * 4, "{sum}");
+    assert_eq!(stride_loads(sum), (10 + 8) * 4, "{sum}");
 }
 
 #[test]
@@ -1376,5 +1379,182 @@ fn strided_loops_poll_every_64_edges() {
         let polled = polls(80, &body);
         assert!(polled || edges <= 64 + loops.len(), "{loops:?}");
         assert!(!polled || edges >= 64, "{loops:?}");
+    }
+}
+
+/// Loops up to and including a bound (#1264), one per kind of access. `m` never
+/// leaves the array in the last three, so their counter may come near the ends
+/// of Int.
+const INCLUSIVE: [&str; 9] = [
+    "a[m] = m",
+    "a[m] = a[m] * 2 + 1",
+    "s = s ^ a[m]",
+    "s = s ^ (a[m] + b[m])",
+    "a[m] = b[m] + s",
+    "x[m] = x[m] + 0.5",
+    "p[m] = P { x: p[m].y, y: m }",
+    "s = s ^ a[m & 3]",
+    "a[m & 3] = b[(m + 1) & 3]",
+];
+
+/// Run one call of a loop with `body` in the evaluator and in both builds.
+/// Returns the code of the trap, if there is one.
+fn inclusive(body: &str, head: &str, tail: &str, call: [i64; 3]) -> Option<&'static str> {
+    let literal = |n: i64| match n {
+        i64::MIN => "Int.MIN".into(),
+        n => n.to_string(),
+    };
+    let [from, to, step] = call.map(literal);
+    let src = format!(
+        "struct P {{ x: Int, y: Int }}
+fn run(mut a: Array[Int], b: Array[Int], mut x: Array[F64], mut p: Array[P], from: Int, to: Int, step: Int) -> Int {{
+    let mut s = 7
+    {head}
+        {body}
+        {tail}
+    }}
+    for v in a {{ s = (s * 31 + (v & 1023)) % 1000003 }}
+    for v in x {{ if v > 1.0 {{ s = s * 3 % 1000003 }} }}
+    for v in p {{ s = (s * 31 + v.x * 7 + v.y) % 1000003 }}
+    s
+}}
+fn main() {{
+    let a = [1, 2, 3, 4, 5]
+    let p = [P {{ x: 1, y: 2 }}, P {{ x: 3, y: 4 }}, P {{ x: 5, y: 6 }}, P {{ x: 7, y: 8 }}, P {{ x: 9, y: 0 }}]
+    let first = run(a, [5, 4, 3, 2, 1], [1.0, 0.5, 1.5, 0.0, 1.0], p, {from}, {to}, {step})
+    let again = run([1, 2, 3, 4, 5], [5, 4, 3, 2, 1], [1.0, 0.5, 1.5, 0.0, 1.0], p, {from}, {to}, {step})
+    let alias = run(a, a, [1.0, 0.5, 1.5, 0.0, 1.0], p, {from}, {to}, {step})
+    assert first == again && alias >= 0
+    assert a == [1, 2, 3, 4, 5] && p[1].x == 3
+}}"
+    );
+    let ast = parse(&src).unwrap();
+    let checked = check(&ast).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+    let expected = checked.run(&mut vec![]).err();
+    for j in [
+        jit::compile_with_config(&checked, NativeOptConfig::default()).unwrap(),
+        jit::compile_with_scalar_clif_loop(&checked, true).unwrap(),
+        jit::compile(&checked).unwrap(),
+    ] {
+        let mut counts = jit::Counts::default();
+        let main = j.function("main").unwrap();
+        let actual = j.call_counted(main, None, &mut counts).err();
+        assert_eq!(
+            actual.as_ref().map(|d| (d.code, d.span, &d.message)),
+            expected.as_ref().map(|d| (d.code, d.span, &d.message)),
+            "{src}"
+        );
+        assert_eq!(counts.alloc_count, counts.free_count, "{src}");
+    }
+    expected.map(|d| d.code)
+}
+
+#[test]
+fn inclusive_loops_agree_at_every_boundary() {
+    const MAX: i64 = i64::MAX;
+    const MIN: i64 = i64::MIN;
+    let bodies = |(n, body): (usize, &'static str)| {
+        let bounded = n >= 7;
+        for (call, near, far) in [
+            // No iteration, one, all, and every second one.
+            ([3, 2, 1], None, None),
+            ([0, -1, 1], None, None),
+            ([0, MIN, 1], None, None),
+            ([MAX, MIN, 1], None, None),
+            ([MAX, MAX - 1, 1], None, None),
+            ([2, 2, 1], None, None),
+            ([4, 4, 9], None, None),
+            ([0, 4, 1], None, None),
+            ([0, 4, 2], None, None),
+            ([1, 5, 2], None, Some("SHK-R007")),
+            // The bound is no index, but the counter never gets there.
+            ([0, 5, 2], None, None),
+            ([0, 4, MAX], Some("SHK-R001"), None),
+            ([0, 4, MAX - 4], None, None),
+            ([1, 4, MAX - 3], None, None),
+            ([2, 4, MAX - 3], None, None),
+            ([2, 4, MAX - 1], Some("SHK-R001"), Some("SHK-R001")),
+            // Past the end, and before the start.
+            ([0, 5, 1], None, Some("SHK-R007")),
+            ([-1, 3, 1], None, Some("SHK-R007")),
+            ([3, 4, -1], Some("SHK-R001"), Some("SHK-R007")),
+            // The next counter overflows, or it just fits.
+            ([MAX - 9, MAX, 1], Some("SHK-R001"), Some("SHK-R007")),
+            ([MAX - 9, MAX - 1, 1], None, Some("SHK-R007")),
+            ([MAX - 9, MAX, 3], Some("SHK-R001"), Some("SHK-R007")),
+            ([MAX - 9, MAX - 3, 3], None, Some("SHK-R007")),
+            ([MAX - 9, MAX - 1, 4], Some("SHK-R001"), Some("SHK-R007")),
+            ([MAX, MAX, 1], Some("SHK-R001"), Some("SHK-R007")),
+            ([MAX, MAX, MAX], Some("SHK-R001"), Some("SHK-R007")),
+        ] {
+            // `-1` goes down to `Int.MIN` where no index stops it.
+            if bounded && call[2] < 0 {
+                continue;
+            }
+            let found = inclusive(
+                body,
+                "let mut m = from\n    while m <= to {",
+                "m += step",
+                call,
+            );
+            // `(m + 1) & 3` traps before the counter does, with the same code.
+            let want = if bounded { near } else { far };
+            if call == [0, 4, MAX] {
+                assert_eq!(found, None, "{body} {call:?}");
+            } else if n < 8 {
+                assert_eq!(found, want, "{body} {call:?}");
+            }
+        }
+        // The language counts such a range without a step past its end.
+        for [from, to] in [[0, 4], [3, 2], [4, 4], [0, 5], [-1, 2], [0, MIN]] {
+            inclusive(body, "for m in from..=to {", "", [from, to, 1]);
+        }
+        if bounded {
+            for [from, to] in [[MAX - 3, MAX], [MAX, MAX], [MAX, MIN], [MAX - 3, MAX - 1]] {
+                inclusive(body, "for m in from..=to {", "", [from, to, 1]);
+            }
+        }
+        // Down to a bound, which has no copy. An index stops the last one.
+        for call in [[4, 0, 1], [0, 0, 1], [0, 1, 1], [4, 1, 3], [3, -1, 1]] {
+            inclusive(
+                body,
+                "let mut m = from\n    while m >= to {",
+                "m -= step",
+                call,
+            );
+        }
+    };
+    let bodies = &bodies;
+    std::thread::scope(|scope| {
+        for body in INCLUSIVE.into_iter().enumerate() {
+            let thread = std::thread::Builder::new().stack_size(32 << 20);
+            thread.spawn_scoped(scope, move || bodies(body)).unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_trap_inside_an_inclusive_loop_stops_at_its_iteration() {
+    for (body, call, code) in [
+        ("a[m] = a[m] / (3 - m)", [0, 4, 1], "SHK-R002"),
+        ("s = s + a[m] + Int.MAX - 12", [0, 4, 2], "SHK-R001"),
+        ("a[m] = b[m + 1]", [0, 4, 1], "SHK-R007"),
+        ("a[m + 2] = m", [0, 4, 2], "SHK-R007"),
+        ("a[m * 2] = m", [0, 4, 1], "SHK-R007"),
+        ("a[4 - m] = m", [0, 5, 1], "SHK-R007"),
+        ("s = s + b[step * 9 - m]", [5, 10, 1], "SHK-R007"),
+    ] {
+        let head = "let mut m = from\n    while m <= to {";
+        let found = inclusive(body, head, "m += step", call);
+        assert_eq!(found, Some(code), "{body}");
+    }
+    // The ends of such an index are no ends of the array.
+    for (body, call) in [
+        ("a[4 - m] = m", [0, 4, 1]),
+        ("a[m * 2] = m", [0, 2, 1]),
+        ("s = s + b[step * 9 - m]", [5, 9, 1]),
+    ] {
+        let head = "let mut m = from\n    while m <= to {";
+        inclusive(body, head, "m += step", call);
     }
 }

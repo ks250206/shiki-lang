@@ -745,6 +745,125 @@ fn loop_regions_agree_under_sanitizers() {
     }
 }
 
+/// Issue #1264: loops up to and including a bound, and loops that keep the
+/// buffers of the arrays they only read while they edit Strings, maps, heaps and
+/// other arrays, call, defer and return early. The last call reads past the end.
+const SCANS: &str = r#"
+struct Edge { to: Int, cost: Int }
+struct Graph { first: Array[Int], edges: Array[Edge], names: Array[String] }
+fn sieve(n: Int) -> Array[Int] {
+  let mut flags: Array[Int] = []
+  for _ in 0..=n { flags = flags.push(1) }
+  let mut p = 2
+  while p * p <= n {
+    if flags[p] == 1 {
+      let mut m = p * p
+      while m <= n {
+        flags[m] = 0
+        m += p
+      }
+    }
+    p += 1
+  }
+  flags
+}
+fn paths(g: Graph, from: Int) -> (Array[Int], String) effects { Console } {
+  let queue: BinaryHeap[Int] = BinaryHeap.min()
+  let mut queue = queue.push(from)
+  let mut best: Map[Int, Int] = Map.new().insert(from, 0)
+  let mut out: Array[Int] = []
+  let mut log = ""
+  defer { println(log) }
+  while true {
+    let (key, rest) = match queue.pop() {
+      Some(top) => top,
+      None => { break },
+    }
+    queue = rest
+    let at = key % 16
+    if key / 16 > best.get(at).unwrap_or(1000) { continue }
+    defer { log += "." }
+    log += g.names[at]
+    out = out.push(key)
+    let mut e = g.first[at]
+    while e < g.first[at + 1] {
+      let cost = key / 16 + g.edges[e].cost
+      let to = g.edges[e].to
+      if cost < best.get(to).unwrap_or(1000) {
+        best = best.insert(to, cost)
+        queue = queue.push(cost * 16 + to)
+      }
+      e += 1
+    }
+  }
+  (out, log)
+}
+fn code(c: Int) -> String { if c > 9 { "<" + c.to_string() + ">" } else { c.to_string() } }
+fn scan(codes: Array[Int], stop: Int) -> (String, Map[String, Int]) effects { Console } {
+  let mut out = ""
+  let mut seen: Map[String, Int] = Map.new()
+  let mut i = 0
+  defer { println((i, seen)) }
+  while i < 100 {
+    let text = code(codes[i])
+    defer { out += "," }
+    if codes[i] == stop { return (out + text, seen) }
+    seen = seen.insert(text, seen.get(text).unwrap_or(0) + codes[i])
+    out += text
+    i += 1
+  }
+  (out, seen)
+}
+// The loop changes the array that it reads, next to a call.
+fn mark(codes: Array[Int], mut own: Array[Int]) -> (String, Array[Int]) {
+  let mut out = ""
+  let mut i = 0
+  while i < codes.len() {
+    own[i] = codes[i] + own[(i + 1) % own.len()]
+    out += code(own[i])
+    i += 1
+  }
+  (out, own)
+}
+fn main() effects { Console } {
+  println(sieve(30))
+  println(sieve(4))
+  println(sieve(0))
+  let edge = fn(to: Int, cost: Int) { Edge { to, cost } }
+  let g = Graph {
+    first: [0, 2, 4, 5, 5], names: ["a", "b", "c", "d"],
+    edges: [edge(1, 7), edge(2, 2), edge(3, 1), edge(0, 1), edge(1, 3)]
+  }
+  println(paths(g, 0))
+  println(paths(g, 3))
+  let codes = [3, 12, 3, 40, 12, 5]
+  println(mark(codes, codes))
+  println(mark(codes, [1, 2, 3, 4, 5, 6]))
+  println(codes)
+  println(scan(codes, 5))
+  println(scan(codes, 3))
+  println(scan(codes, 6))
+}
+"#;
+
+#[test]
+fn scans_agree_in_objects() {
+    compare(SCANS, "bce", &["-O2"], false);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn scans_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    for passes in ["bce", "rc-elision", "heap-calls,composite-calls"] {
+        compare(SCANS, passes, &flags, false);
+    }
+}
+
 fn agree(flags: &[&str]) {
     let ast = shiki_syntax::parse(PROGRAM).unwrap();
     let checked = check(&ast).unwrap();

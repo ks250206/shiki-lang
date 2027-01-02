@@ -178,11 +178,31 @@ pub(super) fn need(
 /// A loop without array guards, and its copy for an activation with room.
 pub(super) struct Copy {
     pub header: usize,
-    /// Every edge from outside the loop arrives here.
+    /// Every edge from outside the loop arrives here, or every edge from its
+    /// original latches, see [`Copy::late`].
     pub entry: Block,
     pub blocks: BTreeMap<usize, Block>,
     pub chunks: BTreeMap<usize, chunks::Chunk>,
-    pub need: Need,
+    pub need: Option<Need>,
+    /// The arrays whose buffers this copy keeps in registers, see [`invariant`].
+    pub arrays: Vec<invariant::Array>,
+    /// Whether each read takes their data pointer and length from memory.
+    pub reload: bool,
+    /// The blocks of a loop that runs its first iteration before it asks the
+    /// guards. Empty if the guards come before it.
+    pub late: BTreeSet<usize>,
+}
+
+impl Copy {
+    /// Whether the edge from the original block `from` to the header leads to
+    /// the guards, like [`general::Region::retried`].
+    pub fn retried(&self, from: usize) -> bool {
+        if self.late.is_empty() {
+            !self.blocks.contains_key(&from)
+        } else {
+            self.late.contains(&from)
+        }
+    }
 }
 
 // The copy has the same work as the original, which then is cold.
@@ -240,7 +260,10 @@ pub(super) fn analyze(
                 entry: b.create_block(),
                 blocks: body.into_iter().map(|i| (i, b.create_block())).collect(),
                 chunks,
-                need,
+                need: Some(need),
+                arrays: vec![],
+                reload: false,
+                late: BTreeSet::new(),
             },
         );
     }

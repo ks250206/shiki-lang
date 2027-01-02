@@ -142,6 +142,8 @@ pub struct Generated {
     pub hoisted_call_checks: usize,
     /// Issue #1255: general loops with a copy of all or some of their blocks.
     pub general_copies: usize,
+    /// Loop copies that only keep the buffers of read-only arrays.
+    pub invariant_copies: usize,
     /// Issue #1255: branches of emitted blocks which select the results of two
     /// scalar arms instead.
     pub selected_branches: usize,

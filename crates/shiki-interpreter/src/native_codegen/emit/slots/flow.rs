@@ -139,6 +139,12 @@ impl Flow {
         }
     }
 
+    /// What [`Flow::leave`] has recorded for block `b`.
+    pub(super) fn left(&self, b: usize) -> impl Iterator<Item = ValueId> {
+        let all = self.origin.iter();
+        all.filter_map(move |(&v, blocks)| blocks.contains(&b).then_some(v))
+    }
+
     /// Whether `slot` holds `id` when the current block starts, because of a
     /// store recorded earlier. A dominator that is emitted later has no
     /// record, which is only pessimistic.
