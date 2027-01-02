@@ -9,6 +9,8 @@
 //! zero-argument function against an in-process runtime that reports traps
 //! with the evaluator's codes, messages, spans and backtraces.
 mod entry;
+#[cfg(test)]
+mod symbols;
 
 use super::{
     EXPLICIT_TRAP, Error, Frame, Generated, IMPORTS, NativeOptConfig, emit, generate_internal,

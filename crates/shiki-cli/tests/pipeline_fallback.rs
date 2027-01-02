@@ -6,6 +6,9 @@ use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 use tempfile::tempdir;
 
+#[path = "selfhost/emitter.rs"]
+mod emitter;
+
 // F16 still requires legacy lowering for the interpreter.
 const PROGRAM: &str = "fn add_one(x: Int) -> Int {\n  x + 1\n}\nfn main() effects { Console } {\n  println(if add_one(1) == 2 && 0.5.to_f16().to_f64() == 0.5 { \"式\" } else { \"no\" })\n}\n";
 
@@ -36,6 +39,14 @@ fn shiki(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Run {
         .env_remove("SHIKI_PIPELINE")
         .env_remove("SHIKI_OPT_DISABLE")
         .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK");
+    // Interpreting the emitter takes 30 to 60 s for each module in CI, and the
+    // WASI tests build about 30. `interpreted_emitter` covers that one.
+    let target = args.windows(2).find(|w| w[0] == "--target").map(|w| w[1]);
+    if args[0] == "build" && target.is_none_or(|t| t == "wasm") {
+        emitter::compiled(&mut command);
+    } else {
+        command.env_remove("SHIKI_TEST_EMITTER");
+    }
     for (key, value) in env {
         command.env(key, value);
     }
@@ -879,6 +890,18 @@ fn wasmtime_available() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+#[cfg(not(target_family = "wasm"))]
+const WASI_PROGRAM: &str = "// UNIQUE_DIRECT_SENTINEL_0373\nfn helper_0373(n: Int) -> Int { n * 6 }\nfn main() effects { Console } {\n  println(helper_0373(7))\n}\n";
+
+#[cfg(not(target_family = "wasm"))]
+const WASI_PROVIDER_PROGRAM: &str = "// UNIQUE_PROVIDER_SENTINEL_0373\nimport std.crypto\nfn main() -> Result[Unit, String] effects { Console } {\n  println(crypto.hmac_sha256([1], [2])?.len())\n  Ok(())\n}\n";
+
+#[cfg(not(target_family = "wasm"))]
+fn http_client() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/wasm-matrix/capability/http-client.shiki")
+}
+
 // Direct WASI rejects the Database effect. No query or runtime grant is needed.
 #[cfg(not(target_family = "wasm"))]
 const WASI_UNSUPPORTED: &str = r#"const VALUE: Int = 4
@@ -892,8 +915,7 @@ fn wasip1_default_build_never_bundles_and_structurally_verifies_direct_output() 
     let root = dir.path();
     let cache = root.join("cache");
     let src = root.join("main.shiki");
-    let direct_src = "// UNIQUE_DIRECT_SENTINEL_0373\nfn helper_0373(n: Int) -> Int { n * 6 }\nfn main() effects { Console } {\n  println(helper_0373(7))\n}\n";
-    fs::write(&src, direct_src).unwrap();
+    fs::write(&src, WASI_PROGRAM).unwrap();
 
     // Supported program: omitted --target and explicit --target wasm, with and without cache.
     for (extra, label) in [
@@ -1040,8 +1062,7 @@ fn wasip1_provider_program_builds_directly_without_bundling() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let cache = root.join("cache");
-    let src = "// UNIQUE_PROVIDER_SENTINEL_0373\nimport std.crypto\nfn main() -> Result[Unit, String] effects { Console } {\n  println(crypto.hmac_sha256([1], [2])?.len())\n  Ok(())\n}\n";
-    fs::write(root.join("main.shiki"), src).unwrap();
+    fs::write(root.join("main.shiki"), WASI_PROVIDER_PROGRAM).unwrap();
 
     for (extra, label) in [
         (&[][..], "default-cached"),
@@ -1207,8 +1228,7 @@ fn wasip1_forced_legacy_env_cannot_bypass_explicit_legacy_on_build() {
 fn wasip1_network_refusal_preserves_source_span_and_operation() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/wasm-matrix/capability/http-client.shiki");
+    let src = http_client();
     let source_text = fs::read_to_string(&src).unwrap();
     let out = root.join("http-client.wasm");
 
@@ -1572,6 +1592,96 @@ fn wasip1_explicit_legacy_bundles_with_shk_b007_deprecation_warning() {
     assert_eq!(warning["code"], "SHK-B007");
     let record: Value = serde_json::from_str(&json_run.stdout).unwrap();
     assert_eq!(record["backend"], "wasm");
+}
+
+/// The other WASI tests of this file emit with a compiled compiler/main.shiki
+/// when one is available (ADR 0461). A source build interprets it. Both must
+/// give the same module or refusal, so that those tests hold for it too.
+#[cfg(not(any(shiki_embedded_stage2, target_family = "wasm")))]
+fn interpreted_emitter(source: &Path, built: bool) {
+    let Some(compiled) = emitter::stage2() else {
+        // Every other test interprets the emitter.
+        return;
+    };
+    let build = |compiled: Option<&std::ffi::OsStr>| {
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("out.wasm");
+        let trace = dir.path().join("trace.jsonl");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shiki"));
+        command
+            .arg("build")
+            .arg(source)
+            .args(["--no-cache", "--format=json", "-o"])
+            .arg(&out)
+            .env("SHIKI_PIPELINE_TRACE", &trace)
+            .env_remove("SHIKI_PIPELINE")
+            .env_remove("SHIKI_FRONTEND")
+            .env_remove("SHIKI_STAGE2_BIN")
+            .env_remove("SHIKI_TEST_FORCE_LEGACY_FALLBACK")
+            .env_remove("SHIKI_TEST_EMITTER");
+        if let Some(compiled) = compiled {
+            command.env("SHIKI_TEST_EMITTER", compiled);
+        }
+        let run = command.output().unwrap();
+        let trace: Value = serde_json::from_str(&fs::read_to_string(trace).unwrap()).unwrap();
+        (
+            run.status.code(),
+            String::from_utf8(run.stderr).unwrap(),
+            trace["actualRoute"].clone(),
+            fs::read(out).ok(),
+        )
+    };
+    let interpreted = build(None);
+    let expected = if built {
+        (Some(0), "core", true)
+    } else {
+        (Some(1), "unsupported", false)
+    };
+    let (status, stderr, route, module) = &interpreted;
+    assert_eq!(
+        (*status, route.as_str().unwrap(), module.is_some()),
+        expected,
+        "{stderr}"
+    );
+    assert_eq!(stderr.is_empty(), built, "{stderr}");
+    assert!(interpreted == build(Some(&compiled)), "the emitters differ");
+}
+
+#[cfg(not(any(shiki_embedded_stage2, target_family = "wasm")))]
+#[test]
+fn the_interpreted_emitter_writes_the_same_wasi_module() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("main.shiki");
+    fs::write(&source, WASI_PROGRAM).unwrap();
+    interpreted_emitter(&source, true);
+}
+
+#[cfg(not(any(shiki_embedded_stage2, target_family = "wasm")))]
+#[test]
+fn the_interpreted_emitter_links_the_same_provider_module() {
+    if !has_wasi_artifact("shiki_providers.wasm") {
+        eprintln!("skipping: shiki_providers.wasm not built");
+        return;
+    }
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("main.shiki");
+    fs::write(&source, WASI_PROVIDER_PROGRAM).unwrap();
+    interpreted_emitter(&source, true);
+}
+
+#[cfg(not(any(shiki_embedded_stage2, target_family = "wasm")))]
+#[test]
+fn the_interpreted_emitter_refuses_an_effect_at_the_same_place() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("main.shiki");
+    fs::write(&source, WASI_UNSUPPORTED).unwrap();
+    interpreted_emitter(&source, false);
+}
+
+#[cfg(not(any(shiki_embedded_stage2, target_family = "wasm")))]
+#[test]
+fn the_interpreted_emitter_refuses_an_operation_at_the_same_place() {
+    interpreted_emitter(&http_client(), false);
 }
 
 /// No module declares the standard trait `Error`, so its objects, its default

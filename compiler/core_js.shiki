@@ -296,6 +296,9 @@ struct Emitter {
   chains: Array[wasm_opt.Chain],
   // Literals that are written into the one string that reads them.
   texts: Map[Int, String],
+  // Text sizes that are only compared with a limit, and the texts they measure.
+  limits: Map[Int, Int],
+  joined: Set[Int],
 }
 
 pub fn value_types(f: ir.Function) -> Map[Int, ir.Ty] {
@@ -484,10 +487,52 @@ fn dead_handles(f: ir.Function, ts: Map[Int, ir.Ty]) -> Array[Array[Int]] {
   release
 }
 
+// Sizes whose only use is `size <= n` or `size > n` for a literal n, as in
+// `format`, and the joined texts that they measure. A JavaScript string does
+// not know its UTF-8 length, so `textBound` and `joinText` avoid reading it.
+fn size_limits(f: ir.Function) -> (Map[Int, Int], Set[Int]) {
+  let mut sizes: Map[Int, Int] = Map.new()
+  for b in f.blocks {
+    for i in b.instructions { if let ir.Op.ByteLength(x) = i.op { sizes = sizes.insert(i.result.id, x) } }
+  }
+  let mut limits: Map[Int, Int] = Map.new()
+  let mut joined: Set[Int] = Set.new()
+  if sizes.is_empty() {
+    return (limits, joined)
+  }
+  let defs = core_opt.definitions(f)
+  let uses = core_opt.uses(f)
+  for b in f.blocks {
+    for i in b.instructions {
+      match i.op {
+        ir.Op.Compare("le", size, limit) | ir.Op.Compare("gt", size, limit) if sizes.contains_key(size) && uses.get(size) == Some(1) => {
+          if let Some(ir.Op.Literal(ir.Literal.Int(n))) = defs.get(limit) {
+            limits = limits.insert(size, n)
+            // The first part of a joined text can be joined as well.
+            let mut text = sizes.get(size).unwrap()
+            loop {
+              let first = match defs.get(text) {
+                Some(ir.Op.Concat(x, _)) => x,
+                Some(ir.Op.Intrinsic("text.concat", xs)) => xs[0],
+                _ => break,
+              }
+              joined = joined.insert(text)
+              text = first
+            }
+          }
+        },
+        _ => {},
+      }
+    }
+  }
+  (limits, joined)
+}
+
 fn emitter(p: ir.Program, f: ir.Function, webgpu: Bool, tuning: wasm_opt.Tuning, direct: Set[Int], mode: Option[Bool], transfers: Map[Int, Int]) -> Emitter {
   let ts = value_types(f)
   let columns = if !webgpu && tuning.growth { column_ops(p, f, ts) } else { Set.new() }
-  let plain = Emitter { release: [], tracked: false, waiting: Set.new(), slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), chains: [], texts: if !webgpu && tuning.scalars { wasm_opt.part_texts(f) } else { Map.new() }, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, raw: !webgpu && tuning == wasm_opt.raw() }
+  let (limits, joined) = if !webgpu && tuning.scalars { size_limits(f) } else { (Map.new(), Set.new()) }
+  let plain = Emitter { release: [], tracked: false, waiting: Set.new(), slots: Map.new(), p, f, webgpu, direct, columns, cooperative: Set.new(), cell_moves: Set.new(), chains: [], texts: if !webgpu && tuning.scalars { wasm_opt.part_texts(f) } else { Map.new() }, types: ts, structured: None, webs: Map.new(), used: Set.new(), wide: Set.new(), scalars: false, limits, joined, raw: !webgpu && tuning == wasm_opt.raw() }
   if webgpu || mode.is_none() || !(tuning.structured || tuning.growth || tuning.scalars) {
     return plain
   }
@@ -1039,7 +1084,10 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     },
     ir.Op.Intrinsic("array.flatten", xs) => "flattenArrays([" + list(e, xs) + "]," + s + ")",
     ir.Op.Intrinsic("console.text", xs) => "$shown(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + "," + v(e, xs[1]) + ")",
-    ir.Op.Intrinsic("text.concat", xs) => xs.iter().map(fn(x: Int) { match e.texts.get(x) { Some(text) => quote(text), None => reg(e, x) } }).collect().join("+"),
+    ir.Op.Intrinsic("text.concat", xs) => {
+      let parts = xs.iter().map(fn(x: Int) { match e.texts.get(x) { Some(text) => quote(text), None => reg(e, x) } }).collect()
+      if e.joined.contains(i.result.id) { "joinText(" + parts.join(",") + ")" } else { parts.join("+") }
+    },
     ir.Op.Intrinsic("value.text", xs) if e.scalars && type_of(e, xs[0]) == ir.Ty.Int => "String(" + reg(e, xs[0]) + ")",
     ir.Op.Intrinsic("value.text", xs) => "display(" + v(e, xs[0]) + "," + debug_shape(type_of(e, xs[0])) + ")",
     ir.Op.Intrinsic(name, xs) if name.starts_with("dense.") || ["value.eq", "value.cmp", "value.nests", "trap.text", "str.bytes", "str.byte", "str.from_bytes", "char.code", "char.from", "int.bit_and", "int.bit_or", "int.bit_xor", "int.shl", "int.shr"].contains(name) => "denseBytes(" + quote(name) + ",[" + list(e, xs) + "]," + s + ")",
@@ -1254,6 +1302,10 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
       get + v(e, source) + ",'view',[" + v(e, start) + "," + v(e, end) + "]," + s + ")"
     },
     ir.Op.Text(text) => quote(text),
+    ir.Op.ByteLength(x) if e.limits.contains_key(i.result.id) => {
+      let size = "textBound(" + v(e, x) + "," + e.limits.get(i.result.id).unwrap().to_string() + ")"
+      if e.scalars { size } else { "BigInt(" + size + ")" }
+    },
     ir.Op.ByteLength(x) if e.scalars => "textSize(" + reg(e, x) + ")",
     ir.Op.ByteLength(x) => "BigInt(textSize(" + v(e, x) + "))",
     ir.Op.Update(source, index, value) if e.columns.contains(i.result.id) => "columnSet(" + reg(e, source) + "," + reg(e, index) + "," + v(e, value) + "," + s + ")",
@@ -1271,6 +1323,7 @@ fn expr(e: Emitter, i: ir.Instruction) -> Result[String, Unsupported] {
     // ADR 0298 raw-output comparisons use the Stage 0 library special cases.
     ir.Op.Push(x, y) if e.raw && (t == ir.Ty.Array(ir.Ty.F64) || t == ir.Ty.Array(ir.Ty.F32)) && ["<prelude>.array_filled", "std.linalg.Matrix.add", "std.linalg.Matrix.sub", "std.linalg.Matrix.scale", "std.linalg.Matrix.transpose", "std.linalg.Matrix.mul_vec"].contains(display_name(e.f.signature.item.name)) => "ownedMethod(ctx," + v(e, x) + ",'push',[" + v(e, y) + "]," + s + ")",
     ir.Op.Push(x, y) => "array([..." + reg(e, x) + "," + v(e, y) + "]," + s + ")",
+    ir.Op.Concat(x, y) if e.joined.contains(i.result.id) => "joinText(" + v(e, x) + "," + v(e, y) + ")",
     ir.Op.Concat(x, y) => v(e, x) + "+" + v(e, y),
     ir.Op.Own(x) => match t {
       ir.Ty.String => v(e, x),
@@ -2520,6 +2573,22 @@ pub fn preamble(p: ir.Program) -> Module {
     for r in 0..<4 {
       assert now.get("r[" + r.to_string() + "]") == Some(from[r])
     }
+  }
+}
+
+@test fn a_size_limit_does_not_read_a_joined_text() {
+  let code = fn(body: String) -> String {
+    let sources = [("@", "fn f(s: String, t: String) -> Bool { " + body + " }\nfn main() effects { Console } { println(f(\"a\", \"b\")) }")]
+    functions(lower.package(sources).unwrap(), false, wasm_opt.Tuning { scalars: true, ..wasm_opt.raw() }, Set.new()).unwrap().code
+  }
+  for body in ["(s + t).byte_len() <= 9", "!((s + t).byte_len() > 9)", "(s + \"-\" + t).byte_len() <= 9"] {
+    let text = code(body)
+    assert text.contains("textBound(") && text.contains(",9)") && text.contains("joinText(") && !text.contains("textSize(")
+  }
+  // Every other reader needs the exact size.
+  for body in ["(s + t).byte_len() < 9", "(s + t).byte_len() == 9", "(s + t).byte_len() <= s.len()", "{ let n = (s + t).byte_len(); n <= 9 && n > 3 }"] {
+    let text = code(body)
+    assert text.contains("textSize(") && !text.contains("textBound(") && !text.contains("joinText(")
   }
 }
 

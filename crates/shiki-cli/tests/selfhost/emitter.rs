@@ -5,9 +5,17 @@
 //! smoke test which interprets the emitter and expects the same bytes.
 use std::{ffi::OsString, process::Command};
 
-/// A prebuilt Stage 2 of this source tree. An embedded one needs no path.
+/// A prebuilt Stage 2 of this source tree. An embedded one needs no path. The
+/// `rust` and `release` shards of CI name theirs only for JS requests, and a
+/// draft there has a Stage 1, which runs the same compiler/main.shiki.
 pub fn stage2() -> Option<OsString> {
-    std::env::var_os("SHIKI_TEST_STAGE2").or_else(|| std::env::var_os("SHIKI_STAGE2_BIN"))
+    [
+        "SHIKI_TEST_STAGE2",
+        "SHIKI_STAGE2_BIN",
+        "SHIKI_TEST_JS_STAGE2",
+    ]
+    .into_iter()
+    .find_map(std::env::var_os)
 }
 
 /// Emit with Stage 2 when it is available. The front end stays Stage 0. A

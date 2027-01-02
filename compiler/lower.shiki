@@ -7956,7 +7956,7 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
   let mut s = initial
   let mut out = -1
   let mut part = ""
-  // An upper bound of the output length, or above the limit.
+  // An upper bound of the output length in bytes, or above the limit.
   let mut size = text.byte_len()
   for piece in pieces {
     match piece {
@@ -7974,7 +7974,8 @@ fn formatted(cx: Context, initial: State, id: Int, vs: Array[Int]) -> Out {
           part = ""
         }
         let t = inferred(cx, cx.arena[id].children[index])?
-        size += if types.is_numeric(t) && parsed.width_arg < 0 { parsed.width + 512 } else { template.LIMIT }
+        // The width counts characters, and a fill takes up to four bytes.
+        size += if types.is_numeric(t) && parsed.width_arg < 0 { parsed.width * 4 + 512 } else { template.LIMIT }
         let (d, arg) = if spec == "" && t == types.Ty.TyString {
           (s, vs[index])
         } else if spec == "?" && is_soa(cx, t) {

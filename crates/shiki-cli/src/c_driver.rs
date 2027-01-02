@@ -1,6 +1,7 @@
 //! The C driver of native builds when neither `CC` nor `--cc` names one.
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
 use std::{
-    ffi::OsStr,
     fs,
     io::{Read, Seek},
     process::{Command, Output, Stdio},
@@ -25,18 +26,17 @@ pub(crate) const PROBE_LIMIT: Duration = Duration::from_secs(30);
 pub fn default_driver() -> &'static str {
     static DRIVER: OnceLock<&str> = OnceLock::new();
     DRIVER.get_or_init(|| {
-        if cfg!(windows)
-            || (cfg!(target_os = "linux") && clang_builds_for_host(None, PROBE_LIMIT).is_some())
-        {
-            "clang"
-        } else {
-            "cc"
-        }
+        #[cfg(target_os = "linux")]
+        let clang = clang_builds_for_host(None, PROBE_LIMIT).is_some();
+        #[cfg(not(target_os = "linux"))]
+        let clang = cfg!(windows);
+        if clang { "clang" } else { "cc" }
     })
 }
 
 /// The headers and libraries that the runtime needs on Linux. The program
 /// fails if its data model is not the one of this compiler.
+#[cfg(target_os = "linux")]
 const PROBE: &str = "#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -52,6 +52,7 @@ int main(int argc, char **argv) {
 /// Whether `clang` on `PATH` builds programs that run here. A cross SDK may
 /// put its own Clang there, and a sysroot may have no loader, headers or
 /// startup files. `-v` also reports the target and the GCC installation.
+#[cfg(target_os = "linux")]
 fn clang_builds_for_host(path: Option<&OsStr>, limit: Duration) -> Option<()> {
     let deadline = Instant::now() + limit;
     // Every return removes it.
@@ -76,6 +77,7 @@ fn clang_builds_for_host(path: Option<&OsStr>, limit: Duration) -> Option<()> {
     output.status.success().then_some(())
 }
 
+#[cfg(target_os = "linux")]
 fn reports_host(text: &str) -> bool {
     let value = |key| text.lines().find_map(|line| line.strip_prefix(key));
     value("Target: ").is_some_and(|triple| is_host(triple.trim()))
@@ -84,6 +86,7 @@ fn reports_host(text: &str) -> bool {
 
 /// The vendor may differ, but the ABI must not: `gnux32`, `musl` and
 /// `android21` are other ABIs than `gnu`.
+#[cfg(target_os = "linux")]
 fn is_host(triple: &str) -> bool {
     let abi = if cfg!(target_env = "musl") {
         "musl"
@@ -140,7 +143,8 @@ pub(crate) fn bounded_output(command: &mut Command, deadline: Instant) -> Option
     })
 }
 
-#[cfg(test)]
+// They run a probe with the C library of the host, or compare with its ABI.
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
 mod tests {
     use super::*;
 
@@ -150,7 +154,6 @@ mod tests {
         format!("clang version 18.1.3\nTarget: {target}\nThread model: posix\n{gcc}")
     }
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn only_the_abi_of_the_host_is_accepted() {
         let arch = std::env::consts::ARCH;
@@ -176,7 +179,6 @@ mod tests {
         assert!(!reports_host(""));
     }
 
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     mod probe {
         use super::*;
         use std::{os::unix::fs::PermissionsExt, path::Path};

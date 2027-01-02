@@ -5,9 +5,9 @@
     shard_tests.py gate --expect NAME=N ... REPORT.json ...
     shard_tests.py durations REPORT.json ...
 
-Every shard lists the suite and computes the same plan. Interop splits by binary. Other suites assign the
-longest test to the least loaded shard and start long tests first. The gate compares what ran, from the JUnit
-report, with what every shard listed. Only the standard library is used.
+Every shard lists the suite and computes the same plan: the longest test goes to the least loaded shard and
+starts first. The gate compares what ran, from the JUnit report, with what every shard listed. Only the
+standard library is used.
 """
 
 import argparse
@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DURATIONS = ROOT / "scripts/ci_test_durations.json"
 # `rust` runs many tests of `release` in the development profile, where their times have other proportions.
+# `interop` runs the ignored binding tests in that profile. No other suite has them.
 DEV_DURATIONS = ROOT / "scripts/ci_test_durations_dev.json"
 # Tests that are absent from the file are new or took less than a second.
 DEFAULT_SECONDS = 1.0
@@ -60,16 +61,13 @@ def plan(tests, durations, total):
     return shards
 
 
-def interop_plan(tests, total):
-    """The component binary alone took 11 minutes, about as long as all the other bindings together."""
-    if total != 2:
-        raise ValueError("interop requires two shards")
-    components, bindings = [], []
-    for name in tests:
-        (components if name.startswith("shiki-cli::interop ") else bindings).append(name)
-    if not components or not bindings:
-        raise ValueError("missing interop or binding tests")
-    return [components, bindings]
+def check_interop(tests):
+    """Both groups must be listed. The gate compares what ran with this list, so it cannot see that a whole group,
+    the component tests or the tests of the other bindings, was never built or no longer matches the filter."""
+    components = sum(name.startswith("shiki-cli::interop ") for name in tests)
+    for kind, count in (("component", components), ("binding", len(tests) - components)):
+        if not count:
+            raise ValueError(f"interop: the list has no {kind} tests")
 
 
 def exactly(names):
@@ -121,8 +119,14 @@ def run(args):
     if not tests:
         print(f"{args.name}: the filter selects no test", file=sys.stderr)
         return 1
+    if args.name == "interop":
+        try:
+            check_interop(tests)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 1
     durations = json.loads(durations_of(args.name).read_text("utf-8"))
-    shards = interop_plan(tests, total) if args.name == "interop" else plan(tests, durations, total)
+    shards = plan(tests, durations, total)
     mine = shards[index - 1]
     for i, names in enumerate(shards, 1):
         print(f"{args.name} {i}/{total}: {len(names)} tests, "

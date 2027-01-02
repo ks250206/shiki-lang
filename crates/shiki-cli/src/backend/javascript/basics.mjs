@@ -39,6 +39,26 @@ function textSize(s) {
   if (n >= 256) remember(sizedTexts, s, size);
   return size;
 }
+// Stands for the UTF-8 length of s where it is only compared with a limit that
+// it may reach: three bytes a code unit if they stay in the limit, otherwise
+// the exact length.
+function textBound(s, limit) {
+  const most = s.length * 3;
+  return most <= limit ? most : textSize(s);
+}
+// The parts as one text. `textBound` has to measure it if it is long. Reading
+// all of it again after each `format` that extends a text takes quadratic time,
+// so add up the lengths of the parts, one of which is then the text before.
+function joinText(...parts) {
+  let text = "";
+  for (const part of parts) text += part;
+  if (text.length > textLimit / 3) {
+    let size = 0;
+    for (const part of parts) size += textSize(part);
+    remember(sizedTexts, text, size);
+  }
+  return text;
+}
 function checkedText(s, span) {
   // A UTF-16 code unit takes at most three UTF-8 bytes.
   if (s.length > textLimit / 3 && (s.length > textLimit || textSize(s) > textLimit))
@@ -245,6 +265,8 @@ function formatValues([template, ...args], span, widths = "") {
     result += part;
   }
   if (used.includes(false)) invalid();
+  // The next call may extend this text. Do not read all of it again.
+  if (exact && result.length >= 256) remember(sizedTexts, result, size);
   return result;
 }
 

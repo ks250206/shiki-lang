@@ -42,6 +42,7 @@ static U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuff
         build
             .define("SHIKI_PROVIDERS", "1")
             .define("shiki_provider_v1_free", "shiki_jit_packet_free");
+        // `jit/symbols.rs` checks that this list has every helper.
         for suffix in [
             "version",
             "check_abi",
@@ -62,6 +63,7 @@ static U shiki_provider_v1_packet(const unsigned char *p, size_t n, ProviderBuff
             "set_int",
             "simd",
             "heap",
+            "parallel",
         ] {
             build.define(
                 &format!("shiki_rt_{suffix}"),
