@@ -1997,3 +1997,69 @@ fn loop_exits_pass_the_last_state_to_a_virtual_join() {
         }
     });
 }
+
+/// #1266: an option of a box is the owner of that box, or null. It needs no
+/// Slot, neither in a field nor across a call, a join or a tail edge.
+#[test]
+fn options_of_boxes_need_no_frame() {
+    let src = |last: &str| {
+        format!(
+            r#"
+struct Tree {{ left: Option[Tree], right: Option[Tree], item: Int }}
+enum Shape {{ Dot, Line(Int, String), Pair(Shape, Shape) }}
+struct Plain {{ name: String, n: Int }}
+fn tree(item: Int, depth: Int) -> Tree {{
+  if depth > 0 {{
+    Tree {{ left: Some(tree(item - depth, depth - 1)), right: if item % 3 == 0 {{ None }} else {{ Some(tree(item + 1, depth - 1)) }}, item: item }}
+  }} else {{ Tree {{ left: None, right: None, item: item }} }}
+}}
+fn sum(t: Tree) -> Int {{
+  let mut total = t.item
+  if let Some(l) = t.left {{ total = total + sum(l) }}
+  if let Some(r) = t.right {{ total = total + sum(r) }}
+  total
+}}
+fn child(t: Tree, right: Bool) -> Option[Tree] {{ if right {{ t.right }} else {{ t.left }} }}
+fn first(a: Option[Tree], b: Option[Tree]) -> Option[Tree] {{ match a {{ Some(_) => a, None => b }} }}
+fn item(o: Option[Tree]) -> Int {{ match o {{ Some(t) => 100 / t.item, None => -1 }} }}
+fn shape(n: Int) -> Option[Shape] {{
+  if n == 0 {{ None }} else if n == 1 {{ Some(Shape.Dot) }} else {{ Some(Shape.Pair(Shape.Line(n, "l" + n.to_string()), Shape.Dot)) }}
+}}
+fn size(o: Option[Shape]) -> Int {{
+  match o {{ Some(s) => match s {{ Dot => 1, Line(n, t) => n + t.byte_len(), Pair(a, b) => size(Some(a)) + size(Some(b)) }}, None => 0 }}
+}}
+// A record of plain fields can be a row of an array, so this one keeps a Slot.
+fn plain(o: Option[Plain]) -> Int {{ match o {{ Some(p) => p.n, None => 0 }} }}
+fn main() effects {{ Console }} {{
+  let t = tree(4, 5)
+  println(sum(t))
+  println((item(child(t, true)), item(child(t, false)), item(first(None, child(t, true)))))
+  println(item(first(child(tree(3, 1), true), None)))
+  let kept = [child(t, true), None, first(child(t, false), None)]
+  for o in kept {{ println(match o {{ Some(x) => sum(x), None => 0 }}) }}
+  for n in 0..<3 {{ println((shape(n), size(shape(n)))) }}
+  let rows = [Plain {{ name: "a" + "b", n: 1 }}, Plain {{ name: "c", n: 2 }}]
+  println((plain(Some(rows[1])), plain(None)))
+  println(item(Some(Tree {{ left: child(t, true), right: None, item: {last} }})))
+}}
+"#
+        )
+    };
+    for last in ["7", "0"] {
+        let src = src(last);
+        let run = states::agree(&src);
+        assert_eq!(run.code, (last == "0").then_some("SHK-R002"));
+        on_big_stack(|| {
+            let ast = parse(&src).unwrap();
+            let checked = check(&ast).unwrap();
+            let all = NativeOptConfig::all();
+            let new = native(&checked, "inline", all, true, None);
+            for name in ["tree", "sum", "child", "first", "item", "shape", "size"] {
+                assert!(new.of(name).frameless, "{name}");
+            }
+            // The callers keep each tree alive, so walking one counts nothing.
+            let old = native(&checked, "inline,composite-calls", all, true, None);
+            assert!(new.counts.retain_count * 4 < old.counts.retain_count);
+        });
+    }
+}

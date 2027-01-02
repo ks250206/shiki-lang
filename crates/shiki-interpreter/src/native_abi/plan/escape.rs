@@ -35,10 +35,9 @@ pub(in crate::native_abi) fn summaries(
             || f.lifted.is_some()
             || f.signature.effects != Effects::default()
             || f.blocks.iter().any(|b| {
-                matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_))
-                    || b.instructions.iter().any(|i| {
-                        matches!(i.op, Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..))
-                    })
+                b.instructions
+                    .iter()
+                    .any(|i| matches!(i.op, Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..)))
             });
         #[cfg(not(target_family = "wasm"))]
         let boundary = boundary || f.parallel_leaf();
@@ -144,6 +143,36 @@ pub(in crate::native_abi) fn summaries(
                 work.push((n, dst));
             }
         }
+    }
+    // The parameters behind a tail edge get the next arguments from this
+    // activation, so the steps above never reach them. As the arguments of a
+    // real call they would be pins again. Hence take the greatest fixed point:
+    // every value comes from one that existed before it, and the first ones
+    // are parameters of the caller (#1266).
+    for (n, f) in funcs.iter().enumerate() {
+        let tail =
+            |b: &core::BasicBlock| matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_));
+        if !f.blocks.iter().any(tail) || result[n].pinned.is_empty() {
+            continue;
+        }
+        let sources: Vec<_> = sources
+            .range((n, ValueId(0))..(n + 1, ValueId(0)))
+            .map(|(&(_, dst), from)| (dst, from))
+            .collect();
+        let mut pinned = result[n].pinned.clone();
+        pinned.extend(sources.iter().map(|(dst, _)| dst));
+        loop {
+            let before = pinned.len();
+            for (dst, from) in &sources {
+                if !from.iter().all(|v| pinned.contains(v)) {
+                    pinned.remove(dst);
+                }
+            }
+            if pinned.len() == before {
+                break;
+            }
+        }
+        result[n].pinned = pinned;
     }
     result
 }

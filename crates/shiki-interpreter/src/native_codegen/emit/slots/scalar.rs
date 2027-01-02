@@ -574,6 +574,11 @@ impl<M: Module> Slots<'_, '_, M> {
         if let Some(tag) = self.pair_tag(id) {
             return tag;
         }
+        if let Some(owner) = self.niche(id) {
+            let b = &mut self.body.b;
+            let some = b.ins().icmp_imm_s(IntCC::NotEqual, owner, 0);
+            return b.ins().uextend(I64, some);
+        }
         if repr == Repr::NicheOption {
             let inner = self.load(id, INNER, I32);
             let some = self.body.b.ins().icmp_imm_s(IntCC::NotEqual, inner, 0);

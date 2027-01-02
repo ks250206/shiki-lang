@@ -327,6 +327,38 @@ fn main() effects {{ Console }} {{
     }
 }
 
+/// An option of a box, which is that box or null outside a Slot, is one level
+/// deeper than the box. Nothing else here could notice the depth.
+pub fn niche() -> Case {
+    Case {
+        name: "niche",
+        program: format!(
+            "{TYPES}
+struct Tree {{ left: Option[Tree], right: Option[Tree], item: List }}
+fn lift(t: List, k: Int) -> Option[List] {{ if k > 0 {{ Some(t) }} else {{ None }} }}
+fn head(o: Option[List]) -> Int {{
+  match o {{ Some(t) => match t {{ End => 0, More(v, rest) => v + head(lift(rest, v - 5)) }}, None => 9 }}
+}}
+fn grow(t: Tree, n: Int) -> Tree {{
+  if n == 0 {{ t }} else {{ grow(Tree {{ left: None, right: Some(t), item: List.End }}, n - 1) }}
+}}
+fn main() effects {{ Console }} {{
+  let leaf = Tree {{ left: None, right: None, item: list(9) }}
+  let big = grow(leaf, 300)
+  println(match big.right {{ Some(t) => match t.left {{ Some(_) => 1, None => 2 }}, None => 3 }})
+  for d in [99_998, 99_999] {{
+    let t = list(d)
+    defer {{ println(\"end\") }}
+    println(head(lift(t, 0 - d)))
+    println(head(lift(t, d)))
+  }}
+}}
+"
+        ),
+        at: "Some(t) } else",
+    }
+}
+
 /// The constructor is the last thing that could notice: nobody reads the field.
 pub fn unread() -> Case {
     Case {

@@ -6,6 +6,8 @@ use scalar::{INNER, KIND, LEN, OWNER, PTR};
 use shiki_rt::layout::{SLOTS, STRIDE};
 
 const MAX_OPERANDS: usize = 8;
+/// `NICHE_OPT` in memory.c.
+const NICHE_OPT: i64 = 12;
 pub(super) const MAX_ARGUMENT_WORDS: usize = 12;
 
 pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass> {
@@ -28,6 +30,17 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
                 _ => unreachable!(),
             };
             Pass::Result([kind(&args[0]), kind(&args[1])])
+        }
+        (IrTy::Adt(_, args), Repr::NicheOption) => {
+            let item = args.first()?;
+            if Repr::of_core(p, item, true)? != Repr::BoxedAdt {
+                return None;
+            }
+            match pass(p, item, Repr::BoxedAdt)? {
+                Pass::Boxed(6) => Pass::Niche(6),
+                Pass::Boxed(5) if !packs(p, item) => Pass::Niche(5),
+                _ => return None,
+            }
         }
         (IrTy::Adt(id, _), Repr::BoxedAdt) => {
             let adt = &p.adts[id.0];
@@ -62,6 +75,22 @@ pub(super) fn pass(p: &Program<Function>, ty: &IrTy, repr: Repr) -> Option<Pass>
         }
         _ => return None,
     })
+}
+
+/// Whether an array may hold the record `ty` as a row, so that its pointer is
+/// not the one in the header. The runtime packs no option with a niche
+/// (`typed_desc` in memory.c), and hence no record around one.
+fn packs(p: &Program<Function>, ty: &IrTy) -> bool {
+    // Only the declared types: the layout of a field may ask for this one.
+    let IrTy::Adt(id, args) = ty else {
+        return true;
+    };
+    let Shape::Record(fields) = &p.adts[id.0].shape else {
+        return true;
+    };
+    let niche =
+        |f: &ir::Field| Repr::of_core(p, &ir::subst(&f.ty, args), true) == Some(Repr::NicheOption);
+    !fields.iter().any(niche)
 }
 
 pub(super) fn convention(
@@ -638,7 +667,7 @@ impl<M: Module> Slots<'_, '_, M> {
             Pass::Scalar(ty) => vec![b.ins().load(ty, MemFlagsData::new(), at, 0)],
             Pass::RowVariant => vec![load(OWNER), load(PTR), load(LEN), load(0)],
             Pass::Boxed(5) => vec![load(OWNER), load(PTR), load(LEN)],
-            Pass::Boxed(_) => vec![load(OWNER)],
+            Pass::Boxed(_) | Pass::Niche(_) => vec![load(OWNER)],
             Pass::View(_) => vec![load(OWNER), load(PTR), load(LEN)],
             Pass::Closure => vec![load(OWNER), load(0)],
             Pass::Handle { .. } => vec![load(OWNER)],
@@ -696,6 +725,10 @@ impl<M: Module> Slots<'_, '_, M> {
             Pass::Result(_) => Some(self.body.data(b"Ok\0\0\0\0\0\0Err\0".to_vec())?),
             _ => None,
         };
+        if let Pass::Niche(kind) = pass {
+            self.materialize_niche(at, kind, lanes[0]);
+            return Ok(());
+        }
         let b = &mut self.body.b;
         let flags = MemFlagsData::new();
         let z = b.ins().iconst(I64, 0);
@@ -790,6 +823,89 @@ impl<M: Module> Slots<'_, '_, M> {
             b.ins().store(flags, value, at, off);
         }
         Ok(())
+    }
+
+    /// The Slot that opcode 33 writes: the one of the payload, whose kind moves
+    /// to `inner`, or zeros for `None`.
+    fn materialize_niche(&mut self, at: Value, kind: i64, owner: Value) {
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let (some, done) = (b.create_block(), b.create_block());
+        let z = b.ins().iconst(I64, 0);
+        for off in [0, INNER, OWNER, PTR, LEN] {
+            b.ins().store(flags, z, at, off);
+        }
+        let outer = b.ins().iconst(I32, NICHE_OPT);
+        let owned = b.ins().iconst(I32, 0);
+        b.ins().store(flags, outer, at, KIND);
+        b.ins().store(flags, owned, at, scalar::BORROWED);
+        b.ins().brif(owner, some, &[], done, &[]);
+        b.switch_to_block(some);
+        if kind == 6 {
+            let tag = b.ins().uload32(flags, owner, shiki_rt::layout::H_TAG);
+            b.ins().store(flags, tag, at, 0);
+        }
+        let inner = b.ins().iconst(I32, kind);
+        let [ptr, len] = self.header_view(owner);
+        let b = &mut self.body.b;
+        for (value, off) in [(inner, INNER), (owner, OWNER), (ptr, PTR), (len, LEN)] {
+            b.ins().store(flags, value, at, off);
+        }
+        b.ins().jump(done, &[]);
+        b.switch_to_block(done);
+    }
+
+    /// The address and the number of the fields of a box that is no row.
+    fn header_view(&mut self, owner: Value) -> [Value; 2] {
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::new();
+        let len = b.ins().load(I64, flags, owner, shiki_rt::layout::H_LEN);
+        let fields = b.ins().load(I64, flags, owner, shiki_rt::layout::FIELDS);
+        // A static nullary constructor stores its name after Header.
+        let literal = b
+            .ins()
+            .iadd_imm_s(owner, i64::from(shiki_rt::layout::BUFFER_SIZE));
+        [b.ins().select(fields, fields, literal), len]
+    }
+
+    /// The owner of an option with a niche, if `id` is one.
+    pub(super) fn niche(&mut self, id: ValueId) -> Option<Value> {
+        let (pass, vars) = self.heap.as_ref()?.vars.get(&id)?;
+        matches!(pass, Pass::Niche(_)).then(|| self.body.b.use_var(vars[0]))
+    }
+
+    /// `None` or `Some(box)`, like opcode 33. False for anything else.
+    fn niche_variant(
+        &mut self,
+        inst: &Instruction,
+        step: &abi::Step,
+        failure: Block,
+    ) -> Result<bool, Error> {
+        let d = &inst.result;
+        let Op::Variant(_, args) = &inst.op else {
+            return Ok(false);
+        };
+        let pass = self.heap.as_ref().unwrap().values[&d.id];
+        if !matches!(pass, Pass::Niche(_)) {
+            return Ok(false);
+        }
+        let owner = match args.as_slice() {
+            [] => self.body.b.ins().iconst(I64, 0),
+            &[v] => {
+                let owner = self.load(v, OWNER, I64);
+                self.check_niche(d, owner, failure)?;
+                let pinned = self.heap.as_ref().unwrap().pins.contains(&v);
+                if step.args.first() == Some(&Action::Move(v)) && !pinned {
+                    self.forget(v);
+                } else {
+                    self.retain_owner(owner);
+                }
+                owner
+            }
+            _ => unreachable!("verified option"),
+        };
+        self.bind(d.id, pass, &[owner]);
+        Ok(true)
     }
 
     fn temp(&mut self, n: usize) -> Value {
@@ -1007,6 +1123,9 @@ impl<M: Module> Slots<'_, '_, M> {
             self.bind(id, pass, &values);
             return Ok(());
         }
+        if self.niche_variant(inst, step, failure)? {
+            return Ok(());
+        }
         let args = ir::seq::operands(&inst.op);
         // Only the runtime path needs the operands and the result in Slots.
         let update = self.dense_update(inst, step);
@@ -1060,6 +1179,13 @@ impl<M: Module> Slots<'_, '_, M> {
                 let src = selector.unwrap();
                 if let Some(&pair) = self.pairs.get(&src) {
                     vec![self.payload(d.id, pair)]
+                } else if let Some(owner) = self.niche(src) {
+                    // The case of `None` has no payload.
+                    let mut lanes = vec![owner];
+                    if pass == Pass::Boxed(5) {
+                        lanes.extend(self.header_view(owner));
+                    }
+                    lanes
                 } else {
                     self.heap_field(src, j, pass)
                 }

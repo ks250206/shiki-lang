@@ -372,7 +372,7 @@ struct Slots<'a, 'b, M> {
     tests: BTreeMap<usize, Value>,
     /// Whether the virtual frames of this activation stay virtual, see
     /// [`frames`]. `None` if it has none.
-    room: Option<Value>,
+    room: Option<frames::Room>,
     /// The virtual frames around the current block.
     frames: frames::Virtual,
 }
@@ -2207,7 +2207,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .blocks
         .iter()
         .any(|b| matches!(b.terminator.as_ref().unwrap().kind, Exit::TailJump(_)));
-    let frames = if body.rt.limits && !wrapper && !tails && !tracking {
+    let frames = if body.rt.limits && !wrapper && !tracking {
         frames::plan(f, frameless, |bi| {
             let routed = config.value_ops && !frameless;
             pure(f, plan, bi, &regs, direct.as_ref(), routed, &trees, false)
@@ -2732,7 +2732,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         (local, spec)
     };
     let pairs = if direct.as_ref().is_some_and(|d| d.composite) {
-        direct::pairs(&mut body.b, plan)
+        direct::pairs(&mut body.b, plan, layout.map(|l| &**l))
     } else {
         BTreeMap::new()
     };
@@ -2869,7 +2869,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         overflow: None,
         entry: None,
         tests: BTreeMap::new(),
-        room,
+        room: room.map(frames::Room::Fixed),
         frames: Default::default(),
     };
     s.body.b.switch_to_block(ready);
@@ -2890,6 +2890,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     if let Some(v) = &frames {
         // This test also covers every `NativeCallCheck` of the activation.
         if !v.own {
+            if tails {
+                s.room = Some(frames::Room::Moving(s.body.b.declare_var(I8)));
+            }
             s.test_room(v.levels);
         }
     } else if entry_depth.is_none() {
@@ -3541,7 +3544,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     let ffi = out.frames[id.0].name.starts_with("std.ffi.");
                     own = (id.0, d.span);
                     checks = batches.at((bi, at), &own).unwrap();
-                    if let Some(valid) = s.room.or_else(|| s.tests.get(&path.len()).copied()) {
+                    let room = s.current_room();
+                    if let Some(valid) = room.or_else(|| s.tests.get(&path.len()).copied()) {
                         out.shared_call_checks += 1;
                         let b = &mut s.body.b;
                         let runtime = b.create_block();
@@ -4029,7 +4033,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                 let zero = s.body.number(0);
                 let done = [zero.into(), none.into(), none.into()];
                 if let Some(quick) = quick {
-                    let room = s.room.unwrap();
+                    let room = s.current_room().unwrap();
                     s.body.b.ins().brif(room, quick, &[], exit, &done);
                 } else {
                     s.body.b.ins().jump(exit, &done);
@@ -4247,6 +4251,9 @@ pub(in crate::native_codegen) fn translate<M: Module>(
                     .store(MemFlagsData::new(), caller, ctx, offset);
                 let code = s.body.enter_frame(frame);
                 s.check(code, failure);
+                if let Some(v) = &frames {
+                    s.test_room(v.levels);
+                }
             } else if !chunked && polled.contains(&(bi, e.target.0)) {
                 let remaining = s.body.b.use_var(budget);
                 let remaining = s.body.b.ins().iadd_imm_s(remaining, -1);
@@ -4589,12 +4596,26 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     body.b.switch_to_block(exit);
     if let Some(depth) = entry_depth {
         // Leave the frames entered by tail edges, innermost first. The JIT
-        // runtime pops its caller list on each leave, so do not store the
-        // depth directly.
+        // runtime pops its caller list on each leave.
         let test = body.b.create_block();
         let pop = body.b.create_block();
         let done = body.b.create_block();
-        body.b.ins().jump(test, &[]);
+        // With a published limit there is no such list, and every leave would
+        // only store the depth and this same frame.
+        let limit = body.b.ins().load(
+            I32,
+            MemFlagsData::new(),
+            ctx,
+            shiki_rt::layout::LIMIT_OFFSET,
+        );
+        let quick = body.b.create_block();
+        body.b.ins().brif(limit, quick, &[], test, &[]);
+        body.b.switch_to_block(quick);
+        let at = body.rt.layout.depth_offset;
+        body.b.ins().store(MemFlagsData::new(), depth, ctx, at);
+        let at = body.rt.layout.frame_offset;
+        body.b.ins().store(MemFlagsData::new(), frame, ctx, at);
+        body.b.ins().jump(done, &[]);
         body.b.switch_to_block(test);
         let at = body.rt.layout.depth_offset;
         let current = body.b.ins().load(I32, MemFlagsData::new(), ctx, at);

@@ -459,6 +459,79 @@ fn scalar_pair_sorts_agree_under_sanitizers() {
     compare(&sorts(), "inline", &flags, false);
 }
 
+/// Issue #1266: the last self call is a loop with an accumulator.
+const TAILS: &str = include_str!("../../shiki-interpreter/tests/fixtures/tail_accumulators.shiki");
+
+/// The object with the loops, and the one with every call. Returns the
+/// relocations of each to functions of the program.
+fn tails(src: &str, flags: &[&str]) -> [usize; 2] {
+    let core = cells::Seed::new(src).core();
+    let sources = vec![("main.shiki", src); core.source_file_count];
+    let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut seen = vec![];
+    let all = [("calls", "tail-rec"), ("loops", "")].map(|(name, disable)| {
+        let dir = tmp.path().join(name);
+        emit_without(&dir, &input, ("SHIKI_OPT_DISABLE", disable));
+        let (status, stdout, stderr) = execute(&dir, flags);
+        assert!(!stderr.contains("runtime error"), "{stderr}");
+        assert!(!stderr.contains("AddressSanitizer"), "{stderr}");
+        balanced(&stderr);
+        // Everything but the counters, so the whole backtrace too.
+        let report = stderr.lines().filter(|l| !l.contains("_count="));
+        let report: Vec<_> = report.map(str::to_owned).collect();
+        seen.push((status, stdout, report));
+        let object = fs::read(dir.join("program.o")).unwrap();
+        (0..core.functions.len())
+            .map(|n| calls(&object, &format!("shiki_fn_{n}")))
+            .sum()
+    });
+    assert_eq!(seen[0], seen[1]);
+    all
+}
+
+/// The runtime publishes its depth limit here, so inlined calls have virtual
+/// frames, and a tail edge has to ask for their room again.
+fn tail_loops(flags: &[&str]) {
+    compare(TAILS, "rc-elision,composite-calls", flags, false);
+    let [calls, loops] = tails(TAILS, flags);
+    // One call less in each of the eight functions with a loop.
+    assert_eq!(calls - loops, 8);
+    let rest = TAILS.split("fn main()").next().unwrap();
+    std::thread::scope(|scope| {
+        for spine in [9994, 9995, 9996, 9997, 12_000] {
+            scope.spawn(move || {
+                let main = format!(
+                    "fn main() effects {{ Console }} {{
+  defer {{ println(\"end\") }}
+  let t = Tree {{ left: Some(spine(3)), right: Some(spine({spine})), item: 1 }}
+  println((sum_obj(t), bits_or(t, 0), bits_xor(t), bits_and(t)))
+  println(rightmost(Some(t), t).item)
+  println(sum_obj(Tree {{ left: Some(t), right: None, item: 1 }}))
+}}
+"
+                );
+                tails(&format!("{rest}{main}"), flags);
+            });
+        }
+    });
+}
+
+#[test]
+fn tail_loops_agree_in_objects() {
+    tail_loops(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn tail_loops_agree_under_sanitizers() {
+    tail_loops(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
 /// Issue #1254: containers, cells and boxed values in records without a box.
 const HANDLES: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_fields.shiki");
 const WORKERS: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_workers.shiki");
@@ -591,6 +664,7 @@ fn depth_limits(flags: &[&str]) {
         depths::unread(),
         depths::returned(),
         depths::joined(),
+        depths::niche(),
     ]);
     std::thread::scope(|scope| {
         for case in cases {

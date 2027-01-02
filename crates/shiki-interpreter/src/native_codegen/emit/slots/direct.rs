@@ -45,6 +45,9 @@ pub(in crate::native_codegen) enum Pass {
     /// Closure environment owner and function index.
     Closure,
     Result([i64; 2]),
+    /// A `NicheOption` of a box which its owner describes completely, here
+    /// with the Slot kind of that box. Null is `None` ([`heap::pass`]).
+    Niche(i64),
     /// Owner of a container of the prelude or of a cell. These records carry
     /// neither a tag nor an inner kind, and their fields and arity are in the
     /// header. The Slot of a cell has no length.
@@ -89,7 +92,7 @@ impl Pass {
             Self::Option { payload, .. } => (I64, 1 + usize::from(payload)),
             Self::Boxed(5) => (I64, 3),
             Self::RowVariant => (I64, 4),
-            Self::Presence | Self::Boxed(_) | Self::Handle { .. } => (I64, 1),
+            Self::Presence | Self::Boxed(_) | Self::Niche(_) | Self::Handle { .. } => (I64, 1),
             Self::Slot => (I64, 5),
             Self::Result(_) | Self::Closure => (I64, 2),
             Self::View(_) => (I64, 3),
@@ -116,6 +119,7 @@ impl Pass {
                 | Self::RowVariant
                 | Self::View(_)
                 | Self::Closure
+                | Self::Niche(_)
                 | Self::Handle { .. }
                 | Self::Slot
                 | Self::Fields(_)
@@ -345,6 +349,7 @@ fn convention(
         }
         match &block.terminator.as_ref().unwrap().kind {
             Exit::Jump(_)
+            | Exit::TailJump(_)
             | Exit::Branch { .. }
             | Exit::Return(_)
             | Exit::Resume
@@ -353,7 +358,6 @@ fn convention(
             Exit::Switch { value, .. }
                 if repr(value) == Some(Repr::EnumTag) || composite && is_option(repr(value)) => {}
             Exit::Trap { .. } => return Err(("trap", None)),
-            Exit::TailJump(_) => return Err(("tail-jump", None)),
             Exit::Switch { value, .. } => return Err(("switch", repr(value))),
         }
     }
@@ -835,10 +839,16 @@ pub(super) struct Pair {
     pub(super) payload: Option<Variable>,
 }
 
-pub(super) fn pairs(b: &mut FunctionBuilder<'_>, plan: &abi::Frame) -> BTreeMap<ValueId, Pair> {
+pub(super) fn pairs(
+    b: &mut FunctionBuilder<'_>,
+    plan: &abi::Frame,
+    layout: Option<&heap::Layout>,
+) -> BTreeMap<ValueId, Pair> {
     let mut out = BTreeMap::new();
     for (&id, repr) in &plan.values {
         let lane = match repr {
+            // Its owner is the tag.
+            Repr::NicheOption if layout.is_some() => continue,
             Repr::InlineOption(lane) => lane.is_some(),
             Repr::NicheOption => false,
             Repr::InlineResult(_) => true,
@@ -1102,6 +1112,7 @@ impl<M: Module> Slots<'_, '_, M> {
             | Pass::RowVariant
             | Pass::View(_)
             | Pass::Closure
+            | Pass::Niche(_)
             | Pass::Handle { .. }
             | Pass::Slot
                 if self.heap.is_none() =>
@@ -1593,9 +1604,14 @@ fn main() effects { Console } {
             r#"
 enum List { End, More(Int, List) }
 struct Whole { tree: List, unit: Unit }
+struct Item { tree: List, n: Int }
 struct In[T] { item: T, k: Int, unread: Int }
 struct Out[T] { a: In[T], n: Int }
 fn option(i: In[Option[List]], n: Int) -> Int {
+  let o = Out { a: i, n: n }
+  o.n + o.a.k
+}
+fn packed(i: In[Option[Item]], n: Int) -> Int {
   let o = Out { a: i, n: n }
   o.n + o.a.k
 }
@@ -1618,6 +1634,7 @@ fn bounded(i: In[Option[String]], n: Int) -> Int {
 fn main() effects { Console } {
   let t = List.More(1, List.End)
   println(option(In { item: Some(t), k: 1, unread: 2 }, 3))
+  println(packed(In { item: Some(Item { tree: t, n: 1 }), k: 1, unread: 2 }, 3))
   println(result(In { item: Ok(t), k: 1, unread: 2 }, 3))
   println(record(In { item: Whole { tree: t, unit: () }, k: 1, unread: 2 }, 3))
   println(owner(In { item: t, k: 1, unread: 2 }, 3))
@@ -1630,7 +1647,9 @@ fn main() effects { Console } {
         abi::plan_moves(&verified, &mut plan);
         let (calls, _) = direct_calls(&p, true, 4, &plan.functions, true, true, true, |_| false);
         let expected = BTreeMap::from([
-            ("option", vec![0, 1, 4, 5]),
+            // The owner of a box without rows is the whole option.
+            ("option", vec![0, 1]),
+            ("packed", vec![0, 1, 4, 5]),
             ("result", vec![0, 1, 4, 5]),
             ("record", vec![0, 1, 3]),
             ("owner", vec![0, 1]),

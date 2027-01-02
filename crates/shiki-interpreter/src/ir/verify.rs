@@ -626,11 +626,16 @@ impl<'p, 'o> FunctionCheck<'p, 'o> {
             || (tails == 1
                 && f.blocks.iter().any(|b| {
                     b.unwind.is_some()
-                        || b.instructions.iter().any(|i| {
-                            matches!(
-                                i.op,
-                                Op::Call { .. } | Op::Perform(..) | Op::HandleGroup(..)
-                            )
+                        || b.instructions.iter().any(|i| match &i.op {
+                            Op::Call {
+                                target: Callee::Direct(_),
+                                effects,
+                                ..
+                            } if f.tail_calls => {
+                                effects.tail.is_some() || !effects.operations.is_empty()
+                            }
+                            Op::Call { .. } | Op::Perform(..) | Op::HandleGroup(..) => true,
+                            _ => false,
                         })
                 }))
         {

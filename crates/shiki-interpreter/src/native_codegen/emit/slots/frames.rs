@@ -7,7 +7,8 @@
 //! nothing to do. So with a published limit that leaves room for every level of
 //! an activation, a body that calls nothing needs no frames until it traps.
 //!
-//! One test per activation, [`Slots::room`], decides for all its levels. If it
+//! One test per activation, [`Slots::test_room`], decides for all its levels. A
+//! tail edge starts another logical activation and tests again. If it
 //! holds, the frames of such bodies stay virtual, and the cold path of a trap
 //! enters them just before its report. The report and the unwinding then see
 //! the same frames as ever. If it does not hold (a deadline, a cancellation
@@ -104,6 +105,14 @@ pub(super) fn plan(f: &Function, leaf: bool, pure: impl Fn(usize) -> bool) -> Op
     })
 }
 
+/// The outcome of the test of an activation.
+#[derive(Clone, Copy)]
+pub(super) enum Room {
+    Fixed(Value),
+    /// Each tail edge tests again.
+    Moving(cranelift_frontend::Variable),
+}
+
 /// The virtual frames around the block that is being emitted.
 #[derive(Clone, Default)]
 pub(super) struct Virtual {
@@ -143,8 +152,17 @@ impl<M: Module> Body<'_, '_, M> {
 }
 
 impl<M: Module> Slots<'_, '_, M> {
-    /// Test once per activation, and keep the outcome in one register. A plain
-    /// `band` moves into each use, and then both of its operands stay live.
+    /// The outcome of the last [`Self::test_room`], if there was one.
+    pub(super) fn current_room(&mut self) -> Option<Value> {
+        self.room.map(|room| match room {
+            Room::Fixed(outcome) => outcome,
+            Room::Moving(var) => self.body.b.use_var(var),
+        })
+    }
+
+    /// Test once per activation, and again behind a tail edge, which makes it
+    /// one level deeper. Keep the outcome in one register. A plain `band`
+    /// moves into each use, and then both of its operands stay live.
     pub(super) fn test_room(&mut self, levels: i64) {
         let valid = self.body.room(levels, true);
         let b = &mut self.body.b;
@@ -153,13 +171,16 @@ impl<M: Module> Slots<'_, '_, M> {
         let [yes, no] = [1, 0].map(|v| b.ins().iconst(I8, v));
         b.ins().brif(valid, done, &[yes.into()], done, &[no.into()]);
         b.switch_to_block(done);
-        self.room = Some(outcome);
+        match self.room {
+            Some(Room::Moving(var)) => b.def_var(var, outcome),
+            _ => self.room = Some(Room::Fixed(outcome)),
+        }
     }
 
     /// Continue in the returned block if there is room. The code emitted from
     /// here to the jump there runs otherwise.
     fn without_room(&mut self) -> Block {
-        let room = self.room.unwrap();
+        let room = self.current_room().unwrap();
         let b = &mut self.body.b;
         let real = b.create_block();
         b.set_cold_block(real);
@@ -228,7 +249,9 @@ impl<M: Module> Slots<'_, '_, M> {
         let done = b.create_block();
         if !self.promoted.room {
             let enter = b.create_block();
-            b.ins().brif(self.room.unwrap(), enter, &[], done, &[]);
+            let room = self.current_room().unwrap();
+            let b = &mut self.body.b;
+            b.ins().brif(room, enter, &[], done, &[]);
             b.switch_to_block(enter);
         }
         let calls = frames.calls.iter().map(|&(row, id)| (Some(row), id));

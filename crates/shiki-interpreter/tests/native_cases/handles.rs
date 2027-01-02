@@ -550,6 +550,8 @@ fn constructors_without_a_box_check_the_depth_of_every_field() {
     });
     assert_eq!(stops(&depths::unread()).output, "3\nend\nend\n");
     assert_eq!(stops(&depths::returned()).output, "left\n15\nleft\n");
+    let run = stops(&depths::niche());
+    assert!(run.output.ends_with("end\n9\nend\n"), "{}", run.output);
 }
 
 #[test]

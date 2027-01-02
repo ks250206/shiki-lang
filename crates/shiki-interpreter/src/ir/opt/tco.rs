@@ -1,8 +1,10 @@
 //! Single-site countdown loops with a logical call-depth check (ADR 0281).
+use super::accumulate::{self, Kind, Operand, Site};
 use super::*;
 use crate::ir::{
-    FnId, Literal,
+    FnId, IrTy, Literal,
     core::{Compare, Function},
+    intrinsic::Intrinsic,
 };
 
 fn op(b: &BasicBlock, v: ValueId) -> Option<&Op> {
@@ -104,6 +106,37 @@ fn convert(f: &mut Function, site: usize, physical: bool) {
     let Op::Call { args, .. } = call.op else {
         unreachable!()
     };
+    let span = call.result.span;
+    let mut next = next_value(f);
+    enter_loop(f, &mut next, site, span, args, None, physical);
+    compact_function(f);
+}
+
+fn next_value(f: &Function) -> usize {
+    f.blocks
+        .iter()
+        .flat_map(|b| {
+            b.params
+                .iter()
+                .chain(b.instructions.iter().map(|i| &i.result))
+        })
+        .map(|d| d.id.0 + 1)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Let `site` continue at the old entry with `args`. A fresh entry goes
+/// there first, because nothing may jump to an entry. It also starts the last
+/// parameter of the loop at `first`, if there is one.
+fn enter_loop(
+    f: &mut Function,
+    next: &mut usize,
+    site: usize,
+    at: shiki_syntax::Span,
+    args: Vec<ValueId>,
+    first: Option<i64>,
+    physical: bool,
+) {
     // Shift existing blocks by one. No original edge targets entry.
     let remap: Vec<_> = (1..=f.blocks.len()).map(|i| Some(BlockId(i))).collect();
     for b in &mut f.blocks {
@@ -114,41 +147,42 @@ fn convert(f: &mut Function, site: usize, physical: bool) {
         args,
     };
     f.blocks[site].terminator = Some(Terminator {
-        span: call.result.span,
+        span: at,
         kind: if physical {
             Exit::Jump(edge)
         } else {
             Exit::TailJump(edge)
         },
     });
-    let next = f
-        .blocks
-        .iter()
-        .flat_map(|b| {
-            b.params
-                .iter()
-                .chain(b.instructions.iter().map(|i| &i.result))
-        })
-        .map(|d| d.id.0 + 1)
-        .max()
-        .unwrap_or(0);
     let entry = &f.blocks[0];
     let span = entry.span;
-    let params: Vec<_> = entry
-        .params
+    let outside = entry.params.len() - usize::from(first.is_some());
+    let mut define = |ty: &IrTy, span| {
+        *next += 1;
+        Definition {
+            id: ValueId(*next - 1),
+            ty: ty.clone(),
+            span,
+        }
+    };
+    let params: Vec<_> = entry.params[..outside]
         .iter()
-        .enumerate()
-        .map(|(i, d)| Definition {
-            id: ValueId(next + i),
-            ty: d.ty.clone(),
-            span: d.span,
-        })
+        .map(|d| define(&d.ty, d.span))
         .collect();
-    let args = params.iter().map(|d| d.id).collect();
+    let mut args: Vec<_> = params.iter().map(|d| d.id).collect();
+    let mut instructions = Vec::new();
+    if let Some(n) = first {
+        let result = define(&IrTy::Int, span);
+        args.push(result.id);
+        instructions.push(Instruction {
+            result,
+            op: Op::Literal(Literal::Int(n)),
+        });
+    }
     f.blocks.push(BasicBlock {
         span,
         params,
-        instructions: Vec::new(),
+        instructions,
         terminator: Some(Terminator {
             span,
             kind: Exit::Jump(Edge {
@@ -162,7 +196,82 @@ fn convert(f: &mut Function, site: usize, physical: bool) {
     if !f.inline_paths.is_empty() {
         f.inline_paths.insert(0, Vec::new());
     }
-    compact_function(f);
+}
+
+/// Turn the call of `site` into a tail edge. With an accumulator `acc` of its
+/// kind, the edge passes `acc op x` for the operand `x`, and every `return v`
+/// becomes `return acc op v`.
+fn accumulate(f: &mut Function, site: Site) {
+    let mut next = next_value(f);
+    let b = &mut f.blocks[site.block];
+    let behind = b.instructions.split_off(site.at);
+    let mut behind: Vec<_> = behind.into_iter().map(Some).collect();
+    let call = behind[0].take().unwrap();
+    let kept = site.kept.iter().map(|k| behind[k - site.at].take());
+    b.instructions.extend(kept.map(Option::unwrap));
+    let Op::Call { mut args, .. } = call.op else {
+        unreachable!("self call")
+    };
+    let span = call.result.span;
+    let mut first = None;
+    if site.kind != Kind::Plain {
+        let mut define = |span| {
+            next += 1;
+            Definition {
+                id: ValueId(next - 1),
+                ty: IrTy::Int,
+                span,
+            }
+        };
+        let mut combine = |to: &mut Vec<Instruction>, span, a, x| {
+            let mut push = |op| {
+                let result = define(span);
+                let id = result.id;
+                to.push(Instruction { result, op });
+                id
+            };
+            let x = match x {
+                Operand::Value(v) => v,
+                Operand::Int(n) => push(Op::Literal(Literal::Int(n))),
+            };
+            let out = push(Op::Intrinsic(site.kind.op(), vec![a, x]));
+            let Kind::Masked(mask) = site.kind else {
+                return out;
+            };
+            let mask = push(Op::Literal(Literal::Int(mask)));
+            push(Op::Intrinsic(Intrinsic::IntBitAnd, vec![out, mask]))
+        };
+        let acc = ValueId(usize::MAX);
+        let mut sum = acc;
+        for &x in &site.operands {
+            sum = combine(&mut f.blocks[site.block].instructions, span, sum, x);
+        }
+        args.push(sum);
+        for (n, b) in f.blocks.iter_mut().enumerate() {
+            let t = b.terminator.as_mut().unwrap();
+            if n == site.block {
+                continue;
+            }
+            if let Exit::Return(v) = &mut t.kind {
+                *v = combine(&mut b.instructions, t.span, acc, Operand::Value(*v));
+            }
+        }
+        let param = define(f.blocks[0].span);
+        for i in f.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+            visit_op_values_mut(&mut i.op, |v| {
+                if *v == acc {
+                    *v = param.id;
+                }
+            });
+        }
+        f.blocks[0].params.push(param);
+        first = Some(site.kind.identity());
+    }
+    enter_loop(f, &mut next, site.block, span, args, first, false);
+    // The old path to the `return` still reads the result of the call.
+    if !dce::eliminate_function_unreachable_blocks(f) {
+        compact_function(f);
+    }
 }
 
 pub(super) fn run(p: &mut Program<Function>) -> bool {
@@ -282,14 +391,18 @@ fn single_use(f: &Function, result: ValueId) -> bool {
     uses == 1
 }
 
-/// The block whose final direct self-call is the function's only call and
-/// is returned unchanged (#587). The verifier's tail-loop rule (one tail
-/// edge, no unwind handler, `Call` or `Perform`) is checked here before the
-/// rewrite instead of being discovered after it. A handler body may run
-/// callbacks, so it is excluded as well. Contracts stay ordinary blocks:
-/// preconditions are re-checked on every logical entry, and a postcondition
-/// reads the call result, which disqualifies the site.
-fn self_tail(f: &Function, id: FnId) -> Option<usize> {
+/// The self call that can continue at the entry (#587, #1266). Its result is
+/// returned, possibly after the operations of [`accumulate`](super::accumulate).
+/// The verifier's tail-loop rule (one tail edge, no unwind handler or
+/// `Perform`) is checked here before the rewrite instead of being discovered
+/// after it. A handler body may run callbacks, so it is excluded as well.
+/// Contracts stay ordinary blocks: preconditions are re-checked on every
+/// logical entry, and a postcondition reads the call result, which
+/// disqualifies the site.
+///
+/// The flag tells whether other calls remain. They have to be direct and free
+/// of effects, so that no handler can see the repeated frames from inside.
+fn self_tail(f: &Function, id: FnId) -> Option<(Site, bool)> {
     if f.lifted.is_some()
         || f.direct_lambda
         || f.declaration.is_some()
@@ -300,39 +413,42 @@ fn self_tail(f: &Function, id: FnId) -> Option<usize> {
     {
         return None;
     }
-    let mut site = None;
-    for (index, b) in f.blocks.iter().enumerate() {
-        for (k, i) in b.instructions.iter().enumerate() {
-            match &i.op {
-                Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..) => return None,
-                Op::Call {
-                    target: Callee::Direct(g),
-                    ..
-                } if *g == id && k + 1 == b.instructions.len() && site.is_none() => {
-                    site = Some(index)
-                }
-                Op::Call { .. } => return None,
-                _ => {}
+    let mut calls = 0;
+    let mut simple = true;
+    for i in f.blocks.iter().flat_map(|b| &b.instructions) {
+        match &i.op {
+            Op::Perform(..) | Op::Handle(..) | Op::HandleGroup(..) => return None,
+            Op::Call {
+                target, effects, ..
+            } => {
+                calls += 1;
+                simple &= matches!(target, Callee::Direct(_))
+                    && effects.tail.is_none()
+                    && effects.operations.is_empty();
             }
+            _ => {}
         }
     }
-    let site = site?;
-    let body = &f.blocks[site];
-    let call = body.instructions.last()?.result.id;
-    (returns(f, body, call) && single_use(f, call)).then_some(site)
+    let others = calls > 1;
+    // The code generator knows the recursion of the prelude by its shape.
+    if others && (!simple || f.prelude_item().is_some()) {
+        return None;
+    }
+    accumulate::site(f, id).map(|site| (site, others))
 }
 
-/// AOT-only rewrite of every verified self tail call to `Exit::TailJump`
-/// (#587, ADR 0281 downstream contract 1). The native code generator keeps
-/// the logical frame: each tail edge polls, checks the call-depth limit and
-/// records the call span exactly like a direct call, but reuses the physical
-/// frame. The VM and the bootstrap compiler never see this output.
-/// A self edge remains in the same specialization, so even a tracked
+/// AOT-only rewrite of the last self tail call of a function to
+/// `Exit::TailJump` (#587, ADR 0281 downstream contract 1). The native code
+/// generator keeps the logical frame: each tail edge polls, checks the
+/// call-depth limit and records the call span exactly like a direct call, but
+/// reuses the physical frame. The VM and the bootstrap compiler never see this
+/// output. A self edge remains in the same specialization, so even a tracked
 /// callback keeps its full Slots and the adapter's tape across the jump.
 pub(super) fn run_self_tail(p: &mut Program<Function>) {
     for (idx, f) in p.functions.iter_mut().enumerate() {
-        if let Some(site) = self_tail(f, FnId(idx)) {
-            convert(f, site, false);
+        if let Some((site, others)) = self_tail(f, FnId(idx)) {
+            f.tail_calls = others;
+            accumulate(f, site);
         }
     }
 }
