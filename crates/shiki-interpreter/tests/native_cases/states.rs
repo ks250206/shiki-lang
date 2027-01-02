@@ -9,7 +9,7 @@ use shiki_interpreter::{
     check, ir,
     native_codegen::{NativeOptConfig, NativeOptPass, jit},
 };
-use shiki_syntax::Diagnostic;
+use shiki_syntax::{Diagnostic, StackFrame};
 use std::collections::BTreeMap;
 
 const PASSES: [&str; 8] = [
@@ -25,10 +25,13 @@ const PASSES: [&str; 8] = [
 
 type Key = Option<(&'static str, String, String, Option<Vec<String>>)>;
 
+/// The evaluator has no frames for the methods that the prelude implements.
 fn key(d: &Option<Diagnostic>) -> Key {
     d.as_ref().map(|d| {
+        let own = |f: &&StackFrame| !f.function.starts_with(ir::prelude::MODULE);
         let trace = d.backtrace.as_ref();
-        let trace = trace.map(|t| t.frames.iter().map(|f| format!("{f:?}")).collect());
+        let trace = trace.map(|t| t.frames.iter().filter(own).map(|f| format!("{f:?}")));
+        let trace = trace.map(Iterator::collect);
         (d.code, format!("{:?}", d.span), d.message.clone(), trace)
     })
 }

@@ -451,6 +451,30 @@ fn dense_kernels_match_scalar_references_with_and_without_simd() {
     assert!(digests.iter().all(|(_, d)| d == expected), "{digests:?}");
 }
 
+/// Issue #1268. A flat table probes 16 control bytes at once, or one by one,
+/// and leaves the same entries in the same buckets.
+#[cfg(unix)]
+#[test]
+fn flat_tables_probe_alike_with_and_without_simd() {
+    let mut digests = vec![];
+    for (build, flags) in c_test_builds("flat_probes") {
+        for (probes, define) in [("groups", None), ("bytes", Some("-DSHIKI_RT_DISABLE_SIMD"))] {
+            let warnings = ["-Wall", "-Wextra", "-Werror"];
+            let flags: Vec<_> = flags
+                .iter()
+                .copied()
+                .chain(warnings)
+                .chain(define)
+                .collect();
+            let name = format!("flat_probes-{build}-{probes}");
+            digests.push((run_c_test("tests/flat_probes.c", &name, &flags), name));
+        }
+    }
+    let expected = &digests[0].0;
+    assert_eq!(expected.trim().len(), 16, "{digests:?}");
+    assert!(digests.iter().all(|(d, _)| d == expected), "{digests:?}");
+}
+
 #[cfg(unix)]
 #[test]
 #[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
@@ -701,6 +725,7 @@ fn c_harnesses_under_sanitizers() {
     for name in [
         "counts",
         "hotpaths",
+        "flat_probes",
         "host_ops",
         "tensor",
         "tree_keys",

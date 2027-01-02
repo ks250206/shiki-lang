@@ -1,0 +1,121 @@
+// #1268: updates of map entries by small closures, whose bodies run in the
+// frame of the caller, and by others, which stay calls. New and old keys,
+// shared maps, values of every kind, and a closure that stops in the end.
+enum Level { Low, High(Int) }
+struct Row { name: String, hits: Int, xs: Array[Int] }
+@derive(Eq, Hash)
+struct Point { x: Int, y: Int }
+fn words(text: String) -> Map[String, Int] {
+  let mut m: Map[String, Int] = Map.new()
+  let mut at = 0
+  for i in 0..<text.len() {
+    if text.substring(i, i + 1).unwrap() == " " {
+      m = m.upsert(text.substring(at, i).unwrap(), 1, fn(c: Int) { c + 1 })
+      at = i + 1
+    }
+  }
+  m.upsert(text.substring(at, text.len()).unwrap(), 1, fn(c: Int) { c + 1 })
+}
+fn shared(n: Int) effects { Console } {
+  let mut m: Map[Int, Int] = Map.new()
+  let mut old: Array[Map[Int, Int]] = []
+  for i in 0..<n {
+    if i % 9 == 4 { old = old.push(m) }
+    m = m.upsert(i * 7 % 11, i, fn(v: Int) { v * 2 + i })
+  }
+  println(old)
+  println(m)
+}
+fn texts(n: Int) -> Map[String, String] {
+  let mut m: Map[String, String] = Map.new()
+  for i in 0..<n {
+    let key = "k" + (i % 5).to_string()
+    m = m.upsert(key, key + ":", fn(s: String) { s + key })
+    m = m.update("absent", fn(s: String) { s + "!" })
+    m = m.update("k0", fn(s: String) { s + "." })
+  }
+  m
+}
+fn lists(n: Int) -> Map[Int, Array[Int]] {
+  let mut m: Map[Int, Array[Int]] = Map.new()
+  for i in 0..<n { m = m.upsert(i % 3, [i], fn(xs: Array[Int]) { xs.push(i) }) }
+  m
+}
+fn rows(n: Int) -> (Map[Point, Row], Map[Point, Row]) {
+  let mut m: Map[Point, Row] = Map.new()
+  let mut half = m
+  for i in 0..<n {
+    let first = Row { name: "r" + i.to_string(), hits: 1, xs: [i] }
+    m = m.upsert(Point { x: i % 2, y: i % 3 }, first, fn(r: Row) {
+      Row { name: r.name, hits: r.hits + 1, xs: r.xs.push(i) }
+    })
+    if i == n / 2 { half = m }
+  }
+  (half, m)
+}
+fn kinds(n: Int) effects { Console } {
+  let mut levels: Map[Int, Level] = Map.new()
+  let mut flags: Map[(Int, String), Bool] = Map.new()
+  let mut reals: Map[Int, F64] = Map.new()
+  let mut maybe: Map[Char, Option[Int]] = Map.new()
+  for i in 0..<n {
+    levels = levels.upsert(i % 4, Level.Low, fn(v: Level) {
+      match v { Low => Level.High(i), High(k) => if k > 6 { Level.Low } else { Level.High(k + 1) } }
+    })
+    flags = flags.upsert((i % 3, "f"), false, fn(b: Bool) { !b })
+    reals = reals.upsert(i % 3, 1.0, fn(x: F64) { x / 2.0 + 1.0 })
+    maybe = maybe.upsert(if i % 2 == 0 { 'a' } else { 'b' }, None, fn(o: Option[Int]) {
+      match o { Some(k) => if k > 9 { None } else { Some(k + i) }, None => Some(i) }
+    })
+  }
+  println(levels)
+  println(flags)
+  println(reals)
+  println(maybe)
+}
+fn steps(k: Int) -> Int { if k < 2 { k } else { steps(k - 2) + 1 } }
+fn called(n: Int) -> Map[Int, Int] {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<n {
+    m = m.upsert(i % 2, 5, fn(v: Int) { steps(v) + 10 })
+    m = m.upsert(i % 2, 5, fn(v: Int) {
+      let mut s = v
+      for j in 0..<3 { s = s + j * i }
+      s
+    })
+  }
+  m
+}
+fn nested(n: Int) -> Map[Int, Map[Int, Int]] {
+  let mut m: Map[Int, Map[Int, Int]] = Map.new()
+  for i in 0..<n {
+    let one: Map[Int, Int] = Map.new()
+    m = m.upsert(i % 2, one.insert(i, 0), fn(t: Map[Int, Int]) { t.upsert(i % 4, 1, fn(c: Int) { c + 1 }) })
+  }
+  m
+}
+fn twice(f: fn(Int) -> Int, n: Int) -> Map[Int, Int] {
+  let mut m: Map[Int, Int] = Map.new()
+  for i in 0..<n { m = m.upsert(i % 2, 1, f).upsert(7, 1, f) }
+  m
+}
+fn pick(m: Map[String, Int], xs: Array[Int], key: String) -> Map[String, Int] effects { Console } {
+  defer { println("after " + key) }
+  errdefer { println(m) }
+  m.upsert(key, 0, fn(v: Int) { xs[v] })
+}
+fn main() effects { Console } {
+  println(words("a bb a ccc bb a a-key-that-is-longer-than-any-inline-text a-key-that-is-longer-than-any-inline-text a"))
+  shared(40)
+  println(texts(17))
+  println(lists(20))
+  println(rows(20))
+  kinds(30)
+  println(called(6))
+  println(nested(9))
+  println(twice(fn(v: Int) { v + 3 }, 5))
+  let m = words("a b b b")
+  println(pick(m, [5, 6], "a"))
+  println(pick(m, [5, 6], "c"))
+  println(pick(m, [5, 6], "b"))
+}

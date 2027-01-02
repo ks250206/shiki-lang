@@ -545,6 +545,34 @@ fn split_handles_agree_in_objects() {
     compare(TREES, "composite-calls", &["-O2"], true);
 }
 
+/// Issue #1268: updates of map entries with the closure in the caller.
+const UPDATES: &str = include_str!("../../shiki-interpreter/tests/fixtures/map_updates.shiki");
+
+#[test]
+fn map_updates_agree_in_objects() {
+    map_updates(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn map_updates_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    map_updates(&flags);
+    map_updates(&[&flags[..], &["-DSHIKI_RT_DISABLE_SIMD"]].concat());
+}
+
+fn map_updates(flags: &[&str]) {
+    let stderr = compare(UPDATES, "inline", flags, true);
+    // The expanded bodies keep their frames in the trace.
+    for frame in ["<closure>", "map_upsert", "pick", "main"] {
+        assert!(stderr.contains(frame), "{frame}: {stderr}");
+    }
+}
+
 /// The first recursion has no Slot frame, the second one keeps it for its loop
 /// behind a private boundary. Both reach the depth limit on the main stack.
 #[test]

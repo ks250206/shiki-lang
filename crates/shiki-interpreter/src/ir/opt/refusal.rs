@@ -189,6 +189,35 @@ pub(crate) fn accept_in(pass: Pass, id: usize) {
     accept(pass);
 }
 
+/// Return to one site in function `id` that `pass` refused before, and forget
+/// this refusal. All of it has to match: other sites may have the same subject.
+pub(crate) fn overturn(pass: Pass, id: usize, reason: Reason, looped: bool, subject: &str) {
+    with(|r| {
+        r.current.insert(pass, id);
+    });
+    update(pass, |e| {
+        let site = (reason, subject.to_owned(), looped);
+        debug_assert!(e.refused.contains_key(&site), "{site:?}");
+        if let Some(n) = e.refused.get_mut(&site) {
+            *n -= 1;
+            if *n == 0 {
+                e.refused.remove(&site);
+            }
+        }
+    });
+}
+
+/// Return to function `id`, and forget what `pass` refused there for the
+/// chosen subjects.
+pub(crate) fn retract(pass: Pass, id: usize, chosen: impl Fn(&str) -> bool) {
+    with(|r| {
+        r.current.insert(pass, id);
+    });
+    update(pass, |e| {
+        e.refused.retain(|(_, subject, _), _| !chosen(subject))
+    });
+}
+
 /// Forget what succeeded in all functions, because `pass` starts over.
 pub(crate) fn withdraw(pass: Pass) {
     with(|r| {

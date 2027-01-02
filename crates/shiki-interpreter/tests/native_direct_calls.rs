@@ -26,6 +26,8 @@ mod depths;
 mod handles;
 #[path = "native_cases/states.rs"]
 mod states;
+#[path = "native_cases/updates.rs"]
+mod updates;
 
 struct Run {
     output: String,

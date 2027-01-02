@@ -8,6 +8,8 @@ use crate::ir::{
 };
 use std::{collections::BTreeSet, rc::Rc};
 
+mod updates;
+
 fn leaf(f: &Function, physical: bool) -> Option<BasicBlock> {
     // Backends attach the optimization barrier to the identity function itself.
     if matches!(
@@ -1207,7 +1209,10 @@ pub(super) fn expand(p: &mut Program<Function>, config: &OptConfig) -> bool {
         }
     }
     let visits = expansion.visits(p, &post, &closed);
-    let changed = expansion.spend(p, visits);
+    let mut changed = expansion.spend(p, visits);
+    if config.escape_analysis {
+        changed |= expansion.updates(p, &post, &closed);
+    }
     for (name, k) in [("inline-program", 0), ("inline-library", 1)] {
         let limit = limits[k];
         refusal::budget(name, limit - expansion.budgets[k], limit);
