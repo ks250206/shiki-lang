@@ -411,13 +411,15 @@ fn pair(a: Array[Int], b: Array[Int]) -> Int {
 }
 fn main() {
     assert apply([1, 2, 3], fn(x: Int) { x + 1 }) == 9
+    assert apply([], fn(x: Int) { x + 1 }) == 0
     assert pair([1, 2], [3, 4]) == 10
 }
 "#,
     );
     let mut funcs = clif.split("\n}");
-    // The guard of the copy for the read-only array reads the other one.
-    assert_eq!(stride_loads(funcs.next().unwrap()), 2);
+    // The guard of the copy for the read-only array reads one more, and so does
+    // the private entry (#1263), which tells an array from bytes by its stride.
+    assert_eq!(stride_loads(funcs.next().unwrap()), 3);
     let pair = funcs.next().unwrap();
     // A cold trap also reads the stride of the array that it reports.
     let hot = blocks(pair)
@@ -478,9 +480,10 @@ fn entry() -> Int {
     array.op = Op::Intrinsic(Intrinsic::DenseArray, vec![bytes]);
     let verified = ir::opt::verify_native(&mut p, &ir::opt::OptConfig::default()).unwrap();
     let j = jit::compile_verified_with_config(&verified, NativeOptConfig::default()).unwrap();
-    // One dispatch per entry into the inner loop, plus the generic Index.
+    // One dispatch per entry into the inner loop, plus the generic Index, and
+    // one for each of the two parameters in the private entry (#1263).
     let inner = j.clif().split("\n}").next().unwrap();
-    assert_eq!(stride_loads(inner), 2, "{inner}");
+    assert_eq!(stride_loads(inner), 2 + 2, "{inner}");
     assert_eq!(
         j.call(j.function("entry").unwrap(), None).unwrap(),
         Literal::Int(2 * (1000 + 2000 + 195 + 169))
@@ -1075,7 +1078,8 @@ fn main() {{ assert sum([1],[2],[3],[4]) == 100 }}
     );
     let clif = parity(&src);
     let sum = clif.split("\n}").next().unwrap();
-    assert_eq!(stride_loads(sum), (10 + 8) * 4, "{sum}");
+    // The private entry also reads the stride of each parameter (#1263).
+    assert_eq!(stride_loads(sum), (1 + 10 + 8) * 4, "{sum}");
 }
 
 #[test]

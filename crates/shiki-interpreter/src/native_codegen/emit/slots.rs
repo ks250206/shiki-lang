@@ -3011,6 +3011,10 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         .flat_map(|l| l.blocks.keys().copied())
         .chain(regions.values().flat_map(|r| r.blocks.keys().copied()))
         .collect();
+    let light = |b: usize| {
+        let routed = config.value_ops && !frameless;
+        pure(f, plan, b, &s.regs, direct.as_ref(), routed, &trees, true)
+    };
     // What is left only keeps the buffers of arrays that it does not change.
     let pinned = {
         let edits = keyed::edits(p, f);
@@ -3024,6 +3028,8 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             general: &context,
             virtual_records: &s.fields.keys().copied().collect(),
             apart: &apart,
+            pure: &light,
+            need: &|blocks| need(&mut blocks.iter().copied()),
         };
         invariant::analyze(
             &context,
@@ -3064,10 +3070,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             &polled,
             &order,
             &s.integers,
-            |b| {
-                let routed = config.value_ops && !frameless;
-                pure(f, plan, b, &s.regs, direct.as_ref(), routed, &trees, true)
-            },
+            light,
             |b| {
                 versioned.contains(&b)
                     || twins.contains_key(&b)

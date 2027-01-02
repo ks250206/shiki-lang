@@ -35,6 +35,10 @@
 //! or parses one factor often ends before its second iteration, and then the
 //! guards would cost more than the reads they save.
 //!
+//! [`hoist`] takes no loop that has a copy already. So where it could have left
+//! out the depth checks, the guards here ask for the same room, and this copy
+//! has no checks either (#1262).
+//!
 //! An inner loop may read none of the arrays. Then it does not pay for their
 //! registers: each read takes the pointer and the length from the Slot, where
 //! the original finds them too. The guards still save it the layout checks.
@@ -84,6 +88,10 @@ pub(super) struct Context<'a> {
     pub virtual_records: &'a BTreeSet<ValueId>,
     /// Blocks which another copy has or whose code can exist only once.
     pub apart: &'a dyn Fn(usize) -> bool,
+    /// Whether a block could be in a copy of [`hoist::analyze`].
+    pub pure: &'a dyn Fn(usize) -> bool,
+    /// What a copy of these blocks without depth checks asks for.
+    pub need: &'a dyn Fn(&BTreeSet<usize>) -> Option<hoist::Need>,
 }
 
 /// What a loop reads, by the access.
@@ -187,6 +195,8 @@ pub(super) fn analyze(
             refusal::accept(Pass::GeneralLoop);
             covered.extend(body.iter().copied());
             let chunks = chunks::plain(f, b, g.polled, g.integers, |b| !body.contains(&b));
+            let pure = natural.iter().all(|&b| (x.pure)(b));
+            let need = pure.then(|| (x.need)(&body)).flatten();
             found.insert(
                 header,
                 hoist::Copy {
@@ -194,7 +204,7 @@ pub(super) fn analyze(
                     entry: b.create_block(),
                     blocks: body.into_iter().map(|i| (i, b.create_block())).collect(),
                     chunks,
-                    need: None,
+                    need,
                     arrays,
                     reload,
                     late: natural.clone(),

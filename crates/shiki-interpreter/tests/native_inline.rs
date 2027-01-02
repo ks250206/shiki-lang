@@ -457,7 +457,9 @@ fn loop_copies_decode_characters() {
         count(|op| matches!(op, Op::Intrinsic(CharFrom, _))),
     ];
     assert_eq!(found, [1, 1, 1]);
-    assert_eq!(jit::compile_verified(&v).unwrap().hoisted_checks(), 1);
+    let code = jit::compile_verified(&v).unwrap();
+    // The one copy of the loop also keeps the buffer of `codes` (#1264).
+    assert_eq!((code.hoisted_checks(), code.invariant_copies()), (1, 1));
     let run = jit_run(&v, None);
     assert_eq!(String::from_utf8(run.output).unwrap(), decoder::OUTPUT);
     let trap = run.result.unwrap_err();

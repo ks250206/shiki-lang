@@ -19,6 +19,16 @@ recursion still traps with `SHK-R005` at the applicable depth or stack limit
 on all targets. Self calls left as logical tail jumps also retain their depth
 checks. Set `SHIKI_OPT_DISABLE=tail-rec` to disable loop conversion.
 
+## Amendment for [#1266](https://github.com/ks250206/shiki-lang/issues/1266)
+
+In native AOT objects, a self call may become a loop although other direct
+calls stay in the function, and although its result still goes into an
+associative operation. `sum(left) + sum(right)` keeps the call of `sum(left)`
+and continues with `right` in the same frame. This replaces the earlier rules
+that the loop contains no other call and that any trailing work disqualifies
+the site. The limit on the call depth, `SHK-R005` and the backtraces do not
+change. See [Accumulators and other calls](#accumulators-and-other-calls-1266).
+
 ## Decision
 
 Run `inline`, `tail-rec`, `const-fold`, `unreachable-blocks`, then
@@ -69,7 +79,8 @@ entry arguments to b1 because the verifier forbids incoming edges to b0.
 The recursive site becomes a `tail_jump` to b1 at the original call span.
 Parallel edge copies rebind the parameters. The verifier checks this edge
 like a jump and rejects multiple logical sites, nested calls, `perform`
-operations and unwind handlers in a tail loop. The dump, borrow analysis,
+operations and unwind handlers in a tail loop. Only the native AOT pass may
+[allow direct calls](#accumulators-and-other-calls-1266). The dump, borrow analysis,
 SCCP, DCE and VM liveness all follow the edge.
 
 The literal threshold is a selection heuristic. It cannot prove remaining
@@ -115,17 +126,18 @@ as before. It then rewrites each remaining self tail call. The VM, the
 JIT, `core_js` and the compiler's own bootstrap build keep `verify_native`.
 `SHIKI_OPT_DISABLE=tail-rec` keeps every call.
 
-A site qualifies when the function's only `Call` is a final direct self
-call in its block. The call result must have one use: either a return or a
-jump to an empty one-parameter return join. The function must have no
-`perform`, `handle`, unwind edge, existing tail edge, `local` parameter,
-lifted or direct-lambda body. A program with AD adapters is skipped. These
-are the verifier's `InvalidTailLoop` rules plus `handle`, checked before
-the rewrite. Preconditions stay in the loop body and run on every logical
-entry. A postcondition or any trailing work reads the result, which
-disqualifies the site. Traps, checked arithmetic, indexing and intrinsics
-remain allowed. Mutual recursion, calls through closures or trait objects,
-and tail calls in effectful functions keep real calls.
+The pass takes the last self call whose result reaches a `return` unchanged
+or through an [accumulator](#accumulators-and-other-calls-1266). On its only
+path there, the result may pass joins and the blocks of inlined calls. The
+function must have no `perform`, `handle`, unwind edge, existing tail edge,
+`local` parameter, declaration, lifted or direct-lambda body. A program with
+AD adapters is skipped. These are the verifier's `InvalidTailLoop` rules plus
+`handle`, checked before the rewrite. Preconditions stay in the loop body and
+run on every logical entry. A postcondition, or any other work on the result,
+disqualifies the site. In front of the call, traps, checked arithmetic,
+indexing and intrinsics remain allowed. Instructions behind it must be total,
+because they now run before the edge. Mutual recursion, calls through closures
+or trait objects, and tail calls in effectful functions keep real calls.
 
 The tail edge first stores a call-site row at the original call span in
 `ctx.frame`. It then calls `shiki_rt_enter` for the function, as the callee
@@ -138,19 +150,55 @@ released once. Failure or cancellation therefore never observes a partial
 copy, and the failure path releases the unchanged frame. At the common
 exit, after a return or a trap, the function calls `shiki_rt_leave` until
 `ctx.depth` equals its value after the first entry, then leaves normally.
-It never stores the depth directly, because the JIT runtime pops its caller
-list on each leave. A trap in iteration *k* reports the same code, span,
+The JIT runtime pops its caller list on each leave. A runtime that publishes
+its depth limit has no such list, so there the exit stores the depth and the
+frame at once (#1266). A trap in iteration *k* reports the same code, span,
 message and backtrace with *k* repeated frames as real recursion. The
 physical frame and slot allocation are shared by all iterations.
 
 Runtime ABI 3, Slot ABI 3 and the Provider ABI are unchanged. The layout
 only names the existing `depth` offset (0) next to `frame`. Direct internal
 calls (#610) must keep this order: call-site row, `enter`, then the
-parallel copy. They must also keep one `leave` per logical frame. A tail
-loop body has no other call, so it stays a leaf under any calling
-convention. The Stage 2 `--emit clif` plan prints `; tail enter` before
+parallel copy. They must also restore the depth of every logical frame. A
+tail loop may call other functions (#1266), so it is not always a leaf. The
+Stage 2 `--emit clif` plan prints `; tail enter` before
 the edge. Stage 2 Core itself never contains `tail_jump`, because the
 bridge applies the rewrite.
+
+#### Accumulators and other calls (#1266)
+
+`f(a) = x op f(b)` may fold `x` into an accumulator and continue with `b` if
+`op` is associative and commutative for every input and cannot trap. The loop
+gets the accumulator as one more parameter, which starts at the identity.
+The edge passes `acc op x`, and every `return v` becomes `return acc op v`.
+`ir/opt/accumulate.rs` accepts these operations on `Int`:
+
+| Operation | Identity |
+| --- | --- |
+| wrapping `+`, `\|`, `^` | 0 |
+| wrapping `*` | 1 |
+| `&` | -1 |
+| `(x + f(b)) & M` with checked `+` and `M = 2^k - 1` | 0 |
+
+The last one needs a proof that `x` and every result of `f` are in `0..=M`,
+with `2 * M` in the range of `Int`. Then no order of the sum can overflow.
+Any other checked operation keeps its call, since another order could trap
+at another place or not at all. So do all operations on floats, which round.
+
+Other calls may stay beside the edge if each is direct and its type has no
+effects, so that no handler can observe the repeated frames from inside. They
+are real calls at the depth of the current iteration. Functions of the
+prelude keep their shape and do not take part. The pass marks such a function
+with `Function::tail_calls`, and only then does the verifier accept the calls.
+The flag is not part of serialized Core: a bridge can neither send nor set it.
+Without it, the verifier rejects any call in a tail loop, as before.
+
+Each edge still stores its call site, polls and enters a logical frame as
+described above. An iteration is exactly as deep as the call that it replaces.
+So `SHK-R005` stops the same recursion at the same call, with the same
+backtrace, whether the limit is hit at the edge or in a call beside it. The
+loop saves machine stack and the work of a call, but no logical depth. Inlined
+calls with virtual frames ask for their room again behind each edge.
 
 ## Reproduction
 
