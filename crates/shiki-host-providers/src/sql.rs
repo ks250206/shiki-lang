@@ -8,8 +8,9 @@ use crate::{
 };
 use rusqlite::types::{Value as Sql, ValueRef};
 use std::{
+    cell::RefCell,
     collections::VecDeque,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 static POLICY: OnceLock<SqlPolicy> = OnceLock::new();
@@ -35,34 +36,73 @@ pub struct Field {
     pub name: String,
 }
 
-#[derive(Default)]
-struct Schemas(VecDeque<(String, Arc<Schema>)>);
+/// Parsed schemas by their text, the oldest first. Only an equal text is a hit.
+struct Schemas {
+    limit: usize,
+    entries: VecDeque<(Box<str>, Arc<Schema>)>,
+}
+
+impl Schemas {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, text: &str) -> Option<Arc<Schema>> {
+        let mut entries = self.entries.iter();
+        let (_, schema) = entries.find(|(key, _)| **key == *text)?;
+        Some(Arc::clone(schema))
+    }
+
+    fn insert(&mut self, text: &str, schema: &Arc<Schema>) {
+        if self.entries.len() == self.limit {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((text.into(), Arc::clone(schema)));
+    }
+}
+
+/// The schemas of the process, and of each thread in front of them.
+const SHARED: usize = 64;
+const LOCAL: usize = 8;
+/// A thread keeps no longer texts, so it holds a few KiB at most.
+const LOCAL_TEXT: usize = 1024;
+
+static SCHEMAS: RwLock<Schemas> = RwLock::new(Schemas::new(SHARED));
+thread_local! {
+    static RECENT: RefCell<Schemas> = const { RefCell::new(Schemas::new(LOCAL)) };
+}
 
 impl Schema {
+    /// A call site passes the same text every time. Its thread finds the
+    /// schema without a lock that other threads use.
     pub fn parse(text: &str) -> Result<Arc<Self>> {
-        static CACHE: Mutex<Schemas> = Mutex::new(Schemas(VecDeque::new()));
-        let lookup = |cache: &Schemas| {
-            cache
-                .0
-                .iter()
-                .find(|(key, _)| key == text)
-                .map(|(_, schema)| Arc::clone(schema))
-        };
-        if let Some(schema) = lookup(&CACHE.lock().unwrap()) {
+        // The thread may be ending, and then has no cache of its own.
+        if let Ok(Some(schema)) = RECENT.try_with(|recent| recent.borrow().get(text)) {
+            return Ok(schema);
+        }
+        let schema = Self::shared(&SCHEMAS, text)?;
+        if text.len() <= LOCAL_TEXT {
+            let _ = RECENT.try_with(|recent| recent.borrow_mut().insert(text, &schema));
+        }
+        Ok(schema)
+    }
+
+    fn shared(schemas: &RwLock<Schemas>, text: &str) -> Result<Arc<Self>> {
+        if let Some(schema) = schemas.read().unwrap().get(text) {
             return Ok(schema);
         }
         // Parse outside the lock. Oversized schemas retain the same diagnostics
         // and never occupy a slot in the process-wide FIFO.
         let schema = Arc::new(Self::decode(text)?);
         if text.len() <= LIMIT {
-            let mut cache = CACHE.lock().unwrap();
-            if let Some(existing) = lookup(&cache) {
+            let mut schemas = schemas.write().unwrap();
+            if let Some(existing) = schemas.get(text) {
                 return Ok(existing);
             }
-            if cache.0.len() == 64 {
-                cache.0.pop_front();
-            }
-            cache.0.push_back((text.to_owned(), schema.clone()));
+            schemas.insert(text, &schema);
         }
         Ok(schema)
     }
@@ -151,7 +191,7 @@ fn read(
         format!("{what} SQL column")
     })?;
     let mut found = statement.query(rusqlite::params_from_iter(args))?;
-    let mut rows = Rows::default();
+    let mut rows = Rows::with_width(columns.len());
     let mut budget = LIMIT;
     let mut line = vec![Rows::cell(Cell::NULL, 0, 0.0); columns.len()];
     let mut charge = |n: usize| -> Result<()> {
@@ -312,6 +352,117 @@ mod tests {
                     "invalid row schema"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn schema_caches_stay_bounded_under_concurrent_lookups() {
+        let cache = RwLock::new(Schemas::new(SHARED));
+        let text = |n: usize| format!("Row{n}\niid\n?sname{n}");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let (cache, barrier) = (&cache, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    // More texts than slots, in a different order per thread,
+                    // between lookups of one that every thread wants.
+                    for i in 0..1000 {
+                        let n = (i * (2 * thread + 1)) % (3 * SHARED);
+                        for n in [n, 0] {
+                            let schema = Schema::shared(cache, &text(n)).unwrap();
+                            assert_eq!(schema.name, format!("Row{n}"));
+                            assert_eq!(schema.fields[1].name, format!("name{n}"));
+                        }
+                        assert!(Schema::shared(cache, "Row\n!bad").is_err());
+                        assert!(cache.read().unwrap().entries.len() <= SHARED);
+                    }
+                });
+            }
+        });
+        let cache = cache.into_inner().unwrap();
+        assert_eq!(cache.entries.len(), SHARED);
+        let keys: std::collections::BTreeSet<_> = cache.entries.iter().map(|e| &e.0).collect();
+        assert_eq!(keys.len(), SHARED);
+    }
+
+    #[test]
+    fn a_thread_keeps_few_and_short_schemas() {
+        let recent = || RECENT.with(|recent| recent.borrow().entries.len());
+        // A thread of its own starts with an empty cache.
+        let check = move || {
+            for n in 0..2 * LOCAL {
+                let text = format!("Local{n}\niid");
+                let first = Schema::parse(&text).unwrap();
+                assert!(Arc::ptr_eq(&first, &Schema::parse(&text).unwrap()));
+                assert_eq!(recent(), LOCAL.min(n + 1));
+            }
+            let long = format!("Long\ni{}", "x".repeat(LOCAL_TEXT));
+            let first = Schema::parse(&long).unwrap();
+            assert!(RECENT.with(|recent| recent.borrow().get(&long).is_none()));
+            assert!(Arc::ptr_eq(&first, &Schema::parse(&long).unwrap()));
+            // Too long for either cache, and still parsed.
+            let huge = format!("Huge\ni{}", "x".repeat(LIMIT));
+            let first = Schema::parse(&huge).unwrap();
+            let second = Schema::parse(&huge).unwrap();
+            assert!(!Arc::ptr_eq(&first, &second));
+            assert!(Schema::parse("Local\n!bad").is_err());
+            assert_eq!(recent(), LOCAL);
+        };
+        std::thread::spawn(check).join().unwrap();
+    }
+
+    #[test]
+    fn a_warm_transaction_still_checks_names_parameters_and_columns() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        rusqlite::Connection::open(file.path())
+            .unwrap()
+            .execute_batch("CREATE TABLE t(id INTEGER, body TEXT); INSERT INTO t VALUES (1, 'a')")
+            .unwrap();
+        let policy: SqlPolicy = serde_json::from_value(serde_json::json!({
+            "database": {"path": file.path(), "transactions": {
+                "read": ["SELECT id, body FROM t WHERE id=?1"],
+            }}
+        }))
+        .unwrap();
+        let run = |name: &str, params: Vec<Sql>, schema: &str| {
+            let schema = Schema::parse(schema)?;
+            let params = |_| Ok(vec![params]);
+            policy
+                .run(&Control::default(), name, false, params, |stmt, a, c| {
+                    read(stmt, a, &schema, c)
+                })
+                .map(|reply| reply.rows.unwrap().count)
+        };
+        let row = "Row\niid\nsbody";
+        let one = || vec![Sql::Integer(1)];
+        for (name, params, schema, error) in [
+            ("other", one(), row, "permission denied: Sql.transaction"),
+            (
+                "read",
+                vec![],
+                row,
+                "expected positional SQL parameters matching the statement",
+            ),
+            (
+                "read",
+                vec![Sql::Integer(1); 257],
+                row,
+                "invalid transaction plan or parameter count",
+            ),
+            ("read", one(), "Row\niid", "unknown SQL column"),
+            (
+                "read",
+                one(),
+                "Row\niid\nibody",
+                "column body: invalid SQL column type or value",
+            ),
+            ("read", one(), "Row\n!bad", "invalid row schema"),
+        ] {
+            assert_eq!(run("read", one(), row).unwrap(), 1);
+            assert_eq!(run("read", vec![Sql::Integer(2)], row).unwrap(), 0);
+            let found = run(name, params, schema).err().map(|e| e.to_string());
+            assert_eq!(found.as_deref(), Some(error));
         }
     }
 

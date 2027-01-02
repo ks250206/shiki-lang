@@ -1,3 +1,4 @@
+use super::pool::{Lease, recheck, warm};
 use super::*;
 use rusqlite::StatementStatus;
 use std::{fs, panic::AssertUnwindSafe};
@@ -164,6 +165,209 @@ fn simultaneous_checkouts_are_exclusive_and_idle_count_is_bounded() {
         .unwrap();
     }
     assert_eq!(db.idle.lock().unwrap().len(), 5);
+}
+
+/// Another task may return its session while `warm` checks the one it took.
+#[test]
+fn a_session_that_fails_the_warm_check_never_exceeds_the_idle_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let [path, next, away] = ["db", "next", "away"].map(|name| dir.path().join(name));
+    seed(&path, 1);
+    seed(&next, 2);
+    let db = database(&path);
+    let control = Control::default();
+    let read = |lease: Lease<'_>| {
+        let run = |stmt: &mut Statement<'_>, _: &[Sql], _: &Control| {
+            let n: i64 = stmt.query_row([], |r| r.get(0))?;
+            Ok((n, stmt.get_status(StatementStatus::Run)))
+        };
+        lease
+            .run(&[SELECT.into()], &[vec![]], &control, run)
+            .unwrap()
+    };
+    let idle = || db.idle.lock().unwrap().len();
+    for replaced in [false, true] {
+        // Four idle sessions of the file, and a fifth that is still in use.
+        let leases = [(); 5].map(|()| checkout(db.owner(), true, &control).unwrap());
+        let [last, rest @ ..] = leases;
+        for lease in rest {
+            assert_eq!(read(lease).0, 1);
+        }
+        assert_eq!(idle(), 4);
+        fs::rename(&path, &away).unwrap();
+        let Some((held, false)) = warm(db.owner(), true) else {
+            panic!("the file is not at its path");
+        };
+        assert_eq!(idle(), 3);
+        fs::rename(if replaced { &next } else { &away }, &path).unwrap();
+        // The fifth takes the free place before the check is over.
+        assert_eq!(read(last).0, 1);
+        assert_eq!(idle(), 4);
+        let lease = recheck(db.owner(), Some(held), true, &control).unwrap();
+        if replaced {
+            // Every session had the old file open, also the one in hand.
+            assert_eq!(idle(), 0);
+            assert_eq!(read(lease), (2, 1));
+            assert_eq!(idle(), 1);
+        } else {
+            // The file is back, so the one in hand serves the call.
+            assert_eq!(idle(), 4);
+            assert_eq!(read(lease), (1, 2));
+            assert_eq!(idle(), 4);
+        }
+    }
+}
+
+fn increment(db: &Database, control: &Control) -> Result<i64> {
+    db.transact(
+        control,
+        &["UPDATE t SET n=n+1".into(), SELECT.into()],
+        &[vec![], vec![]],
+        |stmt, _, _| Ok(stmt.query_row([], |r| r.get(0))?),
+    )
+}
+
+#[test]
+fn transaction_control_is_prepared_once_and_keeps_no_lock() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    seed(file.path(), 1);
+    let db = database(file.path());
+    let admin = Connection::open(file.path()).unwrap();
+    admin.busy_timeout(Duration::ZERO).unwrap();
+    for n in 1..=5 {
+        assert_eq!(query(&db, SELECT).unwrap().0, 2 * n - 1);
+        assert_eq!(increment(&db, &Control::default()).unwrap(), 2 * n);
+        // A cached statement that stayed active would hold a lock here.
+        admin.execute("UPDATE t SET n=n+1", []).unwrap();
+    }
+    let idle = db.idle.lock().unwrap();
+    assert_eq!(idle.len(), 2);
+    for session in idle.iter() {
+        let prepared = session.prepared();
+        let (begin, texts) = if prepared.contains_key("BEGIN DEFERRED") {
+            ("BEGIN DEFERRED", 4)
+        } else {
+            ("BEGIN IMMEDIATE", 5)
+        };
+        assert_eq!(prepared.len(), texts, "{prepared:?}");
+        for sql in [begin, "PRAGMA main.schema_version", SELECT, "COMMIT"] {
+            // SQLite prepares `BEGIN` again once, when it has read the schema.
+            let (runs, again) = prepared[sql];
+            assert!(runs == 5 && again <= 1, "{sql}: {runs} {again}");
+        }
+    }
+}
+
+#[test]
+fn a_plan_cannot_borrow_the_statements_of_the_runtime() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    seed(file.path(), 1);
+    let db = database(file.path());
+    for control in ["BEGIN DEFERRED", "PRAGMA main.schema_version", "COMMIT"] {
+        query(&db, SELECT).unwrap();
+        // The session has just run the same text for itself.
+        assert_eq!(
+            query(&db, control).unwrap_err().to_string(),
+            "invalid or disallowed transaction statement"
+        );
+        assert!(db.idle.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_warm_writer_waits_for_a_lock_only_until_its_deadline() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    seed(file.path(), 1);
+    let db = database(file.path());
+    assert_eq!(increment(&db, &Control::default()).unwrap(), 2);
+    let admin = Connection::open(file.path()).unwrap();
+    admin.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut control = Control::default();
+    let start = Instant::now();
+    let limit = Duration::from_millis(50);
+    control.deadlines.push(Deadline::new(start + limit));
+    assert_eq!(
+        increment(&db, &control).unwrap_err().to_string(),
+        "cannot start SQLite transaction"
+    );
+    assert!((limit..Duration::from_secs(5)).contains(&start.elapsed()));
+    admin.execute_batch("COMMIT").unwrap();
+    assert_eq!(increment(&db, &Control::default()).unwrap(), 3);
+    assert_eq!(increment(&db, &Control::default()).unwrap(), 4);
+}
+
+#[test]
+fn a_changed_schema_retires_every_cached_statement() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    seed(file.path(), 1);
+    let db = database(file.path());
+    for runs in 1..=3 {
+        assert_eq!(query(&db, SELECT).unwrap(), (1, runs));
+    }
+    Connection::open(file.path())
+        .unwrap()
+        .execute_batch("DROP TABLE t; CREATE TABLE t(other, n); INSERT INTO t VALUES (8, 9)")
+        .unwrap();
+    for runs in 1..=3 {
+        assert_eq!(query(&db, SELECT).unwrap(), (9, runs));
+    }
+    let idle = db.idle.lock().unwrap();
+    assert_eq!(idle.len(), 1);
+    assert!(idle[0].prepared().values().all(|counts| counts.0 == 3));
+}
+
+/// One inode under two names has two logs. The same file is not enough.
+#[test]
+fn another_directory_retires_a_session_even_for_the_same_inode() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let [one, two, link] = ["one", "two", "link"].map(|name| root.join(name));
+    for dir in [&one, &two] {
+        fs::create_dir(dir).unwrap();
+    }
+    seed(&one.join("db"), 1);
+    fs::hard_link(one.join("db"), two.join("db")).unwrap();
+    std::os::unix::fs::symlink(&one, &link).unwrap();
+    let linked = database(&link.join("db"));
+    let direct = database(&one.join("db"));
+    for runs in 1..=2 {
+        assert_eq!(query(&linked, SELECT).unwrap(), (1, runs));
+        assert_eq!(query(&direct, SELECT).unwrap(), (1, runs));
+    }
+    // The policy's link leads to the other directory.
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&two, &link).unwrap();
+    for runs in 1..=2 {
+        assert_eq!(query(&linked, SELECT).unwrap(), (1, runs));
+    }
+    // The name that SQLite opened becomes a link.
+    fs::rename(&one, root.join("old")).unwrap();
+    std::os::unix::fs::symlink(&two, &one).unwrap();
+    for runs in 1..=2 {
+        assert_eq!(query(&direct, SELECT).unwrap(), (1, runs));
+    }
+}
+
+#[test]
+fn a_file_replaced_during_a_read_is_not_read_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let next = dir.path().join("next");
+    seed(&path, 1);
+    seed(&next, 2);
+    let db = database(&path);
+    let read = db.transact(
+        &Control::default(),
+        &[SELECT.into()],
+        &[vec![]],
+        |stmt, _, _| {
+            fs::rename(&next, &path)?;
+            Ok(stmt.query_row([], |r| r.get::<_, i64>(0))?)
+        },
+    );
+    assert_eq!(read.unwrap(), 1);
+    assert_eq!(query(&db, SELECT).unwrap(), (2, 1));
+    assert_eq!(db.idle.lock().unwrap().len(), 1);
 }
 
 #[test]

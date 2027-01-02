@@ -1,0 +1,56 @@
+// One buffer takes the whole value: short fields, texts longer than what is
+// left of it, and the fields after them (#1275).
+struct Line { title: String, price: F64, ok: Bool, next: Option[Int], mark: Char }
+struct Page { lines: Array[Line], body: String, grid: Array[Array[Int]], about: Map[String, (Int, String)], last: Int }
+struct Node { kids: Array[Node] }
+
+fn nest(depth: Int) -> Node {
+  let mut node = Node { kids: [] }
+  for _ in 1..<depth { node = Node { kids: [node] } }
+  node
+}
+
+fn show(result: Result[String, String]) effects { Console } {
+  match result {
+    Ok(text) => println(text.byte_len().to_string() + " " + text),
+    Err(error) => println("error: " + error),
+  }
+}
+
+fn size(result: Result[String, String]) -> String {
+  match result { Ok(text) => "ok " + text.byte_len().to_string(), Err(error) => "error: " + error }
+}
+
+fn main() effects { Console } {
+  let floats = [0.0, -0.0, 1.0, 0.1, -2.5, 1e-7, 1e16, 1.7976931348623157e308, 5e-324]
+  let ints = [0, -1, 9223372036854775807, -9223372036854775807 - 1]
+  let words = ["", "日本語の文章", "\"引用\" \\ 逆斜線", "改行\nと\tタブ\r\u{1}\u{1f}", "𝄞 <b>&amp;</b> / é"]
+  let mut lines: Array[Line] = []
+  for i in 0..<floats.len() {
+    let title = words[i % words.len()]
+    lines = lines.push(Line { title, price: floats[i], ok: i % 2 == 0, next: if i % 3 == 0 { None } else { Some(ints[i % 4]) }, mark: if i % 2 == 0 { '雪' } else { '"' } })
+  }
+  for n in [0, 1, 7, 8, 23, 24, 25, 63, 64, 65, 200, 1000] {
+    for unit in ["a", "語", "\"", "\u{2}"] {
+      let page = Page { lines: lines[0..<n % 4], body: unit.repeat(n), grid: [ints, [], [n]], about: Map.from([(unit, (n, unit)), ("z", (0, "終"))]), last: n }
+      let text = Json.encode(page).unwrap()
+      println(text)
+      println(Json.encode_declared(page).unwrap())
+      let back: Result[Page, String] = Json.decode(text)
+      println(back.unwrap() == page)
+    }
+  }
+  show(Json.encode(lines))
+  show(Json.encode(ints))
+  for bad in [1.0 / 0.0, -1.0 / 0.0, 0.0 / 0.0] {
+    show(Json.encode([1.0, bad]))
+    show(Json.encode(Line { title: "x".repeat(40), price: bad, ok: true, next: None, mark: 'x' }))
+  }
+  for depth in [1, 2, 126, 127, 128, 129, 130, 140] { println(depth.to_string() + " " + size(Json.encode(nest(depth)))) }
+  // 16 MiB is the limit of the output, quotes, commas and brackets included.
+  let block = 1048576
+  let mut texts: Array[String] = []
+  for _ in 0..<15 { texts = texts.push("a".repeat(block - 3)) }
+  for n in [block - 5, block - 4, block - 3, block - 2] { println(size(Json.encode(texts.push("b".repeat(n))))) }
+  for unit in ["\"", "\u{1}"] { println(size(Json.encode(texts.push(unit.repeat(block / 2))))) }
+}

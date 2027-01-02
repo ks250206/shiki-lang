@@ -12,6 +12,16 @@ pub struct Rows {
 unsafe impl Send for Rows {}
 
 impl Rows {
+    /// Room for a few short rows, so that a small result does not grow its
+    /// buffers several times.
+    #[cfg(feature = "sql")]
+    pub fn with_width(width: usize) -> Self {
+        Self {
+            cells: Vec::with_capacity(8 * width),
+            count: 0,
+            data: Vec::with_capacity(512),
+        }
+    }
     pub fn cell(kind: u32, number: i64, real: f64) -> Cell {
         Cell {
             kind,

@@ -9,6 +9,8 @@ const STATEMENT_LIMIT: usize = 32;
 // references into the allocation are shared, even when installing hooks.
 pub(super) struct Statements {
     statements: VecDeque<(String, Statement<'static>)>,
+    /// The runtime's own transaction control: at most three texts.
+    host: Vec<(&'static str, Statement<'static>)>,
     db: Rc<Connection>,
 }
 
@@ -20,6 +22,7 @@ impl Statements {
     pub(super) fn new(db: Connection) -> Self {
         Self {
             statements: VecDeque::new(),
+            host: Vec::new(),
             db: Rc::new(db),
         }
     }
@@ -31,7 +34,29 @@ impl Statements {
     #[cfg(test)]
     pub(super) fn close(self) {
         drop(self.statements);
+        drop(self.host);
         Rc::try_unwrap(self.db).unwrap().close().unwrap();
+    }
+
+    /// Run a statement of the runtime, never one of a policy. The authorizer
+    /// must allow it while `Session::host` is set. It is reset on return, so
+    /// it holds no lock and does not keep a transaction open.
+    pub(super) fn host<T>(
+        &mut self,
+        sql: &'static str,
+        run: impl FnOnce(&mut Statement<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        let slot = match self.host.iter().position(|(key, _)| *key == sql) {
+            Some(slot) => slot,
+            None => {
+                // SAFETY: as in `cache`.
+                let db: &'static Connection = unsafe { &*Rc::as_ptr(&self.db) };
+                let stmt = db.prepare_with_flags(sql, PrepFlags::SQLITE_PREPARE_PERSISTENT)?;
+                self.host.push((sql, stmt));
+                self.host.len() - 1
+            }
+        };
+        Ok(run(&mut self.host[slot].1)?)
     }
 
     fn cache(&mut self, sql: &str) -> Result<usize> {

@@ -2436,7 +2436,10 @@ static U json_quote(Context *ctx, Frame *f, const Site *s) {
   Header *h = out->owner;
   if (!out->borrowed && h && unique(h) && out->ptr == h->fields &&
       left == buffer(h)->text_len && text.owner != h) {
-    if (!grow_text(f, h, left, total)) return SIMD_FALLBACK;
+    // A longer text than the buffer holds is often the longest of its value.
+    // Leave room for the rest: an exact fit would double at the next comma.
+    size_t size = total > buffer(h)->capacity ? total + total / 8 + 64 : total;
+    if (!grow_text(f, h, left, size)) return SIMD_FALLBACK;
     buffer(h)->text_len = total;
     (void)take(out);
   } else {

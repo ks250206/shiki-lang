@@ -2277,6 +2277,7 @@ fn format_kernels_match_the_interpreter_and_balance_references() {
         ("dom_parity", include_str!("codecs/dom_parity.shiki")),
         ("dom_lifetimes", include_str!("codecs/dom_lifetimes.shiki")),
         ("json_quotes", include_str!("codecs/json_quotes.shiki")),
+        ("json_growth", include_str!("codecs/json_growth.shiki")),
         ("regex_groups", include_str!("codecs/regex_groups.shiki")),
         ("format_tasks", include_str!("codecs/format_tasks.shiki")),
     ];
@@ -2292,6 +2293,43 @@ fn format_kernels_match_the_interpreter_and_balance_references() {
             });
         }
     });
+}
+
+/// #1275. One buffer takes a whole value. A text that outgrows it leaves room
+/// for the fields after it, so those do not double the buffer again.
+#[test]
+fn json_encoding_grows_one_buffer_and_leaves_room() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let stage = resolve_stage2(dir);
+    let exe = verify_source_parity(
+        dir,
+        stage.as_deref(),
+        "encode_work",
+        r#"
+struct Reply { id: Int, body: String, count: Int, name: String, total: Int }
+fn main() effects { Console } {
+  let body = "<li>\"日本語\"</li>".repeat(40)
+  let mut size = 0
+  for i in 0..<1000 {
+    size += Json.encode(Reply { id: i, body, count: 5, name: "高橋", total: 7 * i }).unwrap().byte_len()
+  }
+  println(size)
+}
+"#,
+    );
+    let out = Command::new(exe)
+        .env("SHIKI_NATIVE_COUNTS", "full")
+        .output()
+        .unwrap();
+    let counts = String::from_utf8(success(out).stderr).unwrap();
+    let count = |key: &str| -> usize {
+        let value = counts.split_whitespace().find_map(|s| s.strip_prefix(key));
+        value.unwrap().parse().unwrap()
+    };
+    // The body moves the short first text to a block of its own. An exact fit
+    // would take one more block per value for `,"count":5`.
+    assert!(count("realloc_count=") < 64, "{counts}");
 }
 
 /// A document that parses takes two blocks per container, one per tuple, scalar

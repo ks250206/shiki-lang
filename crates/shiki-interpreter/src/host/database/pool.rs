@@ -10,22 +10,53 @@ pub(in crate::host) type Idle = Mutex<Vec<Session>>;
 
 #[derive(PartialEq)]
 struct File {
+    /// The name in its directory, with every link on the way resolved.
     path: PathBuf,
     #[cfg(unix)]
     id: (u64, u64),
+    /// The directory of `path`.
+    #[cfg(unix)]
+    directory: (u64, u64),
+}
+
+#[cfg(unix)]
+fn inode(info: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (info.dev(), info.ino())
+}
+
+impl File {
+    /// Whether `path` still leads to the same name in the same directory and
+    /// to the same regular file. Resolving every component again costs more
+    /// than a query, so compare the directories instead of their names. A
+    /// false answer only means that `identify` has to decide.
+    #[cfg(unix)]
+    fn current(&self, path: &Path) -> bool {
+        let beside = |path: &Path| {
+            let directory = path.parent().and_then(|p| p.metadata().ok());
+            directory.is_some_and(|info| inode(&info) == self.directory)
+        };
+        // A link in the policy's path may lead elsewhere than SQLite's path.
+        path.file_name() == self.path.file_name()
+            && beside(path)
+            && (path == self.path || beside(&self.path))
+            && path
+                .symlink_metadata()
+                .is_ok_and(|info| info.is_file() && inode(&info) == self.id)
+    }
+
+    #[cfg(not(unix))]
+    fn current(&self, _: &Path) -> bool {
+        false
+    }
 }
 
 fn identify(path: &Path) -> Result<File> {
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
     if !path.is_absolute() {
         return Err("expected absolute database path".into());
     }
-    let path = path
-        .parent()
-        .ok_or("missing directory")?
-        .canonicalize()?
-        .join(path.file_name().ok_or("missing filename")?);
+    let directory = path.parent().ok_or("missing directory")?.canonicalize()?;
+    let path = directory.join(path.file_name().ok_or("missing filename")?);
     let info = path.symlink_metadata()?;
     if !info.is_file() {
         return Err("expected regular database file".into());
@@ -33,7 +64,9 @@ fn identify(path: &Path) -> Result<File> {
     Ok(File {
         path,
         #[cfg(unix)]
-        id: (info.dev(), info.ino()),
+        id: inode(&info),
+        #[cfg(unix)]
+        directory: inode(&directory.metadata()?),
     })
 }
 
@@ -84,6 +117,14 @@ impl Session {
         })
     }
 
+    /// Whether the session still has the file now at `path` open.
+    fn current(&self, path: &Path) -> bool {
+        // SQLite opened `file.path`, and `fresh` compared its descriptor with
+        // the file there. For that very path HAS_MOVED would only repeat the
+        // comparison that `File::current` has just made.
+        self.file.current(path) && (path == self.file.path || self.descriptor_matches())
+    }
+
     fn descriptor_matches(&self) -> bool {
         // Also check the open descriptor against the path (including a
         // rename during open followed by restoration of the original path).
@@ -105,6 +146,32 @@ impl Session {
         {
             true
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Session {
+    /// Every prepared statement of the connection by its text, with how often
+    /// it ran and how often SQLite prepared it again.
+    pub(super) fn prepared(&self) -> BTreeMap<String, (i32, i32)> {
+        let mut found = BTreeMap::new();
+        // SAFETY: the session is idle or owned by the caller, and no
+        // statement is finalized during the traversal.
+        unsafe {
+            let db = self.cache.db().handle();
+            let mut stmt = ffi::sqlite3_next_stmt(db, std::ptr::null_mut());
+            while !stmt.is_null() {
+                let sql = std::ffi::CStr::from_ptr(ffi::sqlite3_sql(stmt));
+                let count = |what| ffi::sqlite3_stmt_status(stmt, what, 0);
+                let counts = (
+                    count(ffi::SQLITE_STMTSTATUS_RUN),
+                    count(ffi::SQLITE_STMTSTATUS_REPREPARE),
+                );
+                found.insert(sql.to_str().unwrap().to_owned(), counts);
+                stmt = ffi::sqlite3_next_stmt(db, stmt);
+            }
+        }
+        found
     }
 }
 
@@ -150,16 +217,36 @@ pub(in crate::host) fn checkout<'a>(
     read_only: bool,
     control: &Control,
 ) -> Result<Lease<'a>> {
+    match warm(owner, read_only) {
+        Some((s, true)) => bind(owner, s, control),
+        held => recheck(owner, held.map(|(s, _)| s), read_only, control),
+    }
+}
+
+/// Resolve the path, retire every session of another file and reuse one of
+/// this file, first the one that `warm` still holds.
+pub(super) fn recheck<'a>(
+    owner: Owner<'a>,
+    held: Option<Session>,
+    read_only: bool,
+    control: &Control,
+) -> Result<Lease<'a>> {
     let file = identify(owner.path);
+    let outdated =
+        |s: &Session| Some(&s.file) != file.as_ref().ok() || s.since.elapsed() > IDLE_TIME;
     let mut stale = Vec::new();
     let cached = {
         let mut idle = owner.idle.lock().unwrap();
-        stale.extend(idle.extract_if(.., |s| {
-            Some(&s.file) != file.as_ref().ok() || s.since.elapsed() > IDLE_TIME
-        }));
-        idle.iter()
-            .position(|s| s.read_only == read_only)
-            .map(|i| idle.swap_remove(i))
+        stale.extend(idle.extract_if(.., |s| outdated(s)));
+        match held {
+            Some(s) if !outdated(&s) => Some(s),
+            held => {
+                stale.extend(held);
+                idle.iter()
+                    .position(|s| s.read_only == read_only)
+                    .map(|i| idle.swap_remove(i))
+            }
+        }
     };
     // Closing an old connection may perform checkpoint I/O.
     drop(stale);
@@ -172,6 +259,26 @@ pub(in crate::host) fn checkout<'a>(
         drop(s);
     }
     fresh(owner, file, read_only, control)
+}
+
+/// An idle session, and whether its file did not change. Otherwise the caller
+/// sorts the sessions out, with this one still in hand: its place may be taken
+/// by now, so putting it back could exceed the limit.
+pub(super) fn warm(owner: Owner<'_>, read_only: bool) -> Option<(Session, bool)> {
+    let session = {
+        let mut idle = owner.idle.lock().unwrap();
+        let i = idle.iter().position(|s| s.read_only == read_only)?;
+        let file = &idle[i].file;
+        if idle
+            .iter()
+            .any(|s| s.file != *file || s.since.elapsed() > IDLE_TIME)
+        {
+            return None;
+        }
+        idle.swap_remove(i)
+    };
+    let current = session.current(owner.path);
+    Some((session, current))
 }
 
 fn fresh<'a>(
@@ -198,21 +305,20 @@ fn bind<'a>(owner: Owner<'a>, session: Session, control: &Control) -> Result<Lea
 }
 
 impl Lease<'_> {
-    fn begin(&self) -> Result<i64> {
-        let s = self.session.as_ref().unwrap();
+    fn begin(&mut self) -> Result<i64> {
+        let s = self.session.as_mut().unwrap();
         let begin = if s.read_only {
             "BEGIN DEFERRED"
         } else {
             "BEGIN IMMEDIATE"
         };
         s.cache
-            .db()
-            .execute_batch(begin)
+            .host(begin, |stmt| stmt.raw_execute())
             .map_err(|_| "cannot start SQLite transaction")?;
         // Read the schema cookie inside the transaction's snapshot.
-        Ok(s.cache
-            .db()
-            .query_row("PRAGMA main.schema_version", [], |row| row.get(0))?)
+        s.cache.host("PRAGMA main.schema_version", |stmt| {
+            stmt.query_row([], |row| row.get(0))
+        })
     }
 
     pub(super) fn run<T>(
@@ -245,8 +351,7 @@ impl Lease<'_> {
             return Err("SQL transaction cancelled".into());
         }
         s.cache
-            .db()
-            .execute_batch("COMMIT")
+            .host("COMMIT", |stmt| stmt.raw_execute())
             .map_err(|_| "SQLite commit failed")?;
         self.reusable = true;
         Ok(rows)
@@ -292,8 +397,12 @@ impl Drop for Lease<'_> {
             && reset
             && rollback
             && s.cache.db().is_autocommit()
-            && identify(self.owner.path).ok().as_ref() == Some(&s.file)
-            && s.descriptor_matches()
+            // Every checkout compares the file before it reuses a session. A
+            // writer may also have a log to write back, so look right away.
+            && (s.read_only
+                || s.current(self.owner.path)
+                || identify(self.owner.path).ok().as_ref() == Some(&s.file)
+                    && s.descriptor_matches())
             && let Ok(mut idle) = self.owner.idle.lock()
             && idle
                 .iter()
