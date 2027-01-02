@@ -78,6 +78,13 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function) -> Option<u32> {
             Some(0x1133)
         }
         ("std.serde::j_append_quote", [String, String]) if s.result == String => Some(0x1134),
+        ("std.regex::span", [data, Int])
+            if bytes(data)
+                && matches!(&s.result, IrTy::Adt(id, args)
+                    if p.adts[id.0].item.name == "@tuple" && args.as_slice() == [Int, Int, Int]) =>
+        {
+            Some(0x1139)
+        }
         ("std.regex::groups", [data, Int, input]) if bytes(data) && bytes(input) => {
             let [row, Int] = pair(p, fallible(p, &s.result)?)? else {
                 return None;

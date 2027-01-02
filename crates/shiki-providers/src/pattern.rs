@@ -36,11 +36,11 @@ impl<T: Clone> Lru<T> {
 // a new worker takes the program from the process instead of compiling it.
 // Only a pattern that compiled enters either level.
 thread_local! {
-    static PATTERNS: RefCell<Lru<Rc<Regex>>> = const { RefCell::new(Lru::new()) };
+    static PATTERNS: RefCell<Lru<Rc<Program>>> = const { RefCell::new(Lru::new()) };
 }
-static PROGRAMS: Mutex<Lru<Regex>> = Mutex::new(Lru::new());
+static PROGRAMS: Mutex<Lru<Program>> = Mutex::new(Lru::new());
 
-fn compile_result(pattern: &str) -> Result<Rc<Regex>, String> {
+fn compile_result(pattern: &str) -> Result<Rc<Program>, String> {
     if let Some(re) = PATTERNS.with(|cache| cache.borrow_mut().get(pattern)) {
         return Ok(re);
     }
@@ -59,7 +59,109 @@ fn compile_result(pattern: &str) -> Result<Rc<Regex>, String> {
     Ok(re)
 }
 
-fn compile(pattern: &str) -> Result<Regex, String> {
+/// A matcher, and a scan for its captures if the pattern has a simple form.
+#[derive(Clone, Debug)]
+struct Program {
+    re: Regex,
+    delimited: Option<Delimited>,
+}
+
+impl std::ops::Deref for Program {
+    type Target = Regex;
+    fn deref(&self) -> &Regex {
+        &self.re
+    }
+}
+
+/// `open(.*?)close` or `open(.+?)close` between two literals, also after
+/// `(?s)` (#1265). The engine already finds `open` with a literal search, but
+/// then it runs three automata for the groups of each match. Here the match
+/// at an `open` ends at the next `close`, unless a line ends before it.
+#[derive(Clone, Debug)]
+struct Delimited {
+    open: Regex,
+    close: Regex,
+    widths: [usize; 2],
+    nonempty: bool,
+    lines: bool,
+}
+
+impl Delimited {
+    fn new(pattern: &str) -> Option<Self> {
+        let (lines, rest) = match pattern.strip_prefix("(?s)") {
+            Some(rest) => (false, rest),
+            None => (true, pattern),
+        };
+        let (open, rest) = literal(rest)?;
+        let (nonempty, rest) = match rest.strip_prefix("(.*?)") {
+            Some(rest) => (false, rest),
+            None => (true, rest.strip_prefix("(.+?)")?),
+        };
+        let (close, "") = literal(rest)? else {
+            return None;
+        };
+        let search = |text: &str| Regex::new(&regex::escape(text)).ok();
+        Some(Self {
+            widths: [open.len(), close.len()],
+            open: search(&open)?,
+            close: search(&close)?,
+            nonempty,
+            lines,
+        })
+    }
+
+    /// The groups of the first match at or after `from`. `next` holds the
+    /// start of a `close` with no other between it and an earlier search, so
+    /// that all calls for one text read it a bounded number of times.
+    fn find_at(&self, s: &str, from: usize, next: &mut usize) -> Option<[(usize, usize); 2]> {
+        let mut from = from;
+        loop {
+            let start = self.open.find_at(s, from)?.start();
+            let body = start + self.widths[0];
+            let mut first = body;
+            if self.nonempty {
+                first += s[body..].chars().next()?.len_utf8();
+            }
+            if *next < first {
+                // Without a `close` here there is none for a later `open`.
+                *next = self.close.find_at(s, first)?.start();
+            }
+            let end = *next;
+            let line = |b: &u8| *b == b'\n';
+            match s.as_bytes()[body..end].iter().position(line) {
+                Some(k) if self.lines => {
+                    // Every `open` that ends at or before this line feed has
+                    // it in the way too.
+                    from = body + k + 1 - self.widths[0];
+                    while !s.is_char_boundary(from) {
+                        from += 1;
+                    }
+                }
+                _ => return Some([(start, end + self.widths[1]), (body, end)]),
+            }
+        }
+    }
+}
+
+/// The nonempty literal at the start of `pattern`, and the rest. Only plain
+/// characters and escaped punctuation count.
+fn literal(pattern: &str) -> Option<(String, &str)> {
+    let mut text = String::new();
+    let mut rest = pattern.chars();
+    loop {
+        let after = rest.as_str();
+        match rest.next() {
+            Some('\\') => match rest.next() {
+                Some(c) if r"\.+*?()|[]{}^$#&-~".contains(c) => text.push(c),
+                _ => return None,
+            },
+            Some(c) if !r".+*?()|[]{^$".contains(c) => text.push(c),
+            _ => return (!text.is_empty()).then_some((text, after)),
+        }
+    }
+}
+
+fn compile(pattern: &str) -> Result<Program, String> {
     let build = |p: &str| {
         RegexBuilder::new(p)
             .size_limit(1 << 20)
@@ -80,9 +182,14 @@ fn compile(pattern: &str) -> Result<Regex, String> {
                 format!("invalid or oversized regex: {reason}")
             })
     };
-    match build(pattern) {
+    let program = |p: &str| {
+        let re = build(p)?;
+        let delimited = Delimited::new(p);
+        Ok(Program { re, delimited })
+    };
+    match program(pattern) {
         Ok(re) => Ok(re),
-        Err(error) => match literal_braces(pattern).map(|p| build(&p)) {
+        Err(error) => match literal_braces(pattern).map(|p| program(&p)) {
             Some(Ok(re)) => Ok(re),
             _ => Err(error),
         },
@@ -363,7 +470,36 @@ fn replace(
     Ok(out.into_bytes())
 }
 
-fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, String> {
+/// The groups of the matches of one pattern, in one text.
+enum Groups<'a> {
+    Engine(&'a Regex, regex::CaptureLocations),
+    Delimited(&'a Delimited, [(usize, usize); 2], usize),
+}
+
+impl Groups<'_> {
+    /// The first match at or after `from`. Its groups replace the last ones.
+    fn read_at(&mut self, s: &str, from: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Engine(re, caps) => {
+                let m = re.captures_read_at(caps, s, from)?;
+                Some((m.start(), m.end()))
+            }
+            Self::Delimited(d, groups, next) => {
+                *groups = d.find_at(s, from, next)?;
+                Some(groups[0])
+            }
+        }
+    }
+
+    fn get(&self, i: usize) -> Option<(usize, usize)> {
+        match self {
+            Self::Engine(_, caps) => caps.get(i),
+            Self::Delimited(_, groups, _) => groups.get(i).copied(),
+        }
+    }
+}
+
+fn captures(re: &Program, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, String> {
     let index = match (op, extra) {
         (_, []) => None,
         ("captures" | "captures_all", [name]) => {
@@ -383,12 +519,16 @@ fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, S
     };
     let mut last = 0;
     // The matches of `captures_iter`, with one set of locations for all.
-    let mut caps = re.capture_locations();
+    let mut caps = match &re.delimited {
+        Some(d) => Groups::Delimited(d, [(0, 0); 2], 0),
+        None => Groups::Engine(re, re.capture_locations()),
+    };
+    let len = re.captures_len();
     let mut from = 0;
     let mut previous = None;
     let mut count = 0;
-    while let Some(m) = re.captures_read_at(&mut caps, s, from) {
-        if m.is_empty() && previous == Some(m.end()) {
+    while let Some((start, end)) = caps.read_at(s, from) {
+        if start == end && previous == Some(end) {
             // An empty match may not touch the match before it.
             let Some(c) = s[from..].chars().next() else {
                 break;
@@ -397,7 +537,7 @@ fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, S
             previous = None;
             continue;
         }
-        from = m.end();
+        from = end;
         previous = Some(from);
         if count >= MATCHES {
             return Err("regex match limit exceeded".into());
@@ -408,15 +548,15 @@ fn captures(re: &Regex, s: &str, op: &str, extra: &[&[u8]]) -> Result<Vec<u8>, S
         count += 1;
         if op == "segments" {
             out.push(b'[');
-            serde_json::to_writer(&mut out, &s[last..m.start()]).map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut out, &s[last..start]).map_err(|e| e.to_string())?;
             out.push(b',');
-            last = m.end();
+            last = end;
         }
         if let Some(idx) = index {
             write_span(&mut out, caps.get(idx));
         } else {
             out.push(b'[');
-            for i in 0..caps.len() {
+            for i in 0..len {
                 if i > 0 {
                     out.push(b',');
                 }
@@ -748,7 +888,7 @@ fn captures_visit_the_matches_of_captures_iter() {
         "b(a)?$",
         "(?:)(a)?",
     ] {
-        let re = Regex::new(pattern).unwrap();
+        let re = compile(pattern).unwrap();
         for subject in subjects {
             let want: Vec<Vec<_>> = re
                 .captures_iter(subject)
@@ -760,5 +900,131 @@ fn captures_visit_the_matches_of_captures_iter() {
                 "{pattern:?} in {subject:?}"
             );
         }
+    }
+}
+
+#[test]
+fn only_literal_delimiters_select_the_scan() {
+    for pattern in [
+        r"\{\{(.*?)}}",
+        "{{(.*?)}}",
+        "<b>(.+?)</b>",
+        r"(?s)/\*(.*?)\*/",
+        "é(.*?)日本",
+        "a(.*?)a",
+        "\n(.*?)\n",
+    ] {
+        assert!(compile(pattern).unwrap().delimited.is_some(), "{pattern:?}");
+    }
+    for pattern in [
+        "(?i)a(.*?)b",
+        "(?m)a(.*?)b",
+        "(?x)a (.*?)b",
+        "(?U)a(.*?)b",
+        "^a(.*?)b",
+        "a(.*?)b$",
+        r"\ba(.*?)b",
+        r"a(.*?)b\b",
+        r"\d(.*?)b",
+        r"a(.*?)\n",
+        "a|c(.*?)b",
+        "a(.*?)b|c",
+        "a(.*?)b|",
+        "a+(.*?)b",
+        "a{2}(.*?)b",
+        "a(.*?)b?",
+        "a(.*?)b*",
+        "a(.*?)b{0}",
+        "a(.*?)[b]",
+        "a(.*)b",
+        "a(.+)b",
+        "a(.??)b",
+        "a(.*?)+b",
+        "a(.*?){2}b",
+        "a(?:.*?)b",
+        "a(?P<x>.*?)b",
+        "a(.*?)(b)",
+        "(a)(.*?)b",
+        "a([^b]*?)b",
+        "a(.*?)",
+        "(.*?)b",
+        "a.*?b",
+        "ab",
+    ] {
+        assert!(compile(pattern).unwrap().delimited.is_none(), "{pattern:?}");
+    }
+    for pattern in ["a(.*?)b)", "a(.*?)[b", "a(.*?)b**{", "a(.*?)b\\"] {
+        let error = compile(pattern).err();
+        assert_eq!(error, compile_result(pattern).err());
+    }
+}
+
+/// The scan against the groups of the engine itself, on every text of up to
+/// six pieces that can start, end, split or misalign a match.
+#[test]
+fn delimited_captures_agree_with_the_engine() {
+    let check = |re: &Program, subject: &str| {
+        let want: Vec<Vec<_>> = re
+            .captures_iter(subject)
+            .map(|caps| caps.iter().map(|m| m.map(span)).collect())
+            .collect();
+        let got = captures(re, subject, "captures_all", &[]).unwrap();
+        assert_eq!(
+            got,
+            serde_json::to_vec(&want).unwrap(),
+            "{:?} in {subject:?}",
+            re.as_str()
+        );
+        // `null` without a match, like the packet.
+        let first = serde_json::to_vec(&want.first()).unwrap();
+        assert_eq!(captures(re, subject, "captures", &[]).unwrap(), first);
+        let engine = Program {
+            re: re.re.clone(),
+            delimited: None,
+        };
+        assert_eq!(
+            captures(re, subject, "segments", &[]).unwrap(),
+            captures(&engine, subject, "segments", &[]).unwrap()
+        );
+    };
+    for (open, close, pieces) in [
+        (r"\{\{", "}}", ["{", "}", "\n", "é"]),
+        ("a", "a", ["a", "b", "\n", "𝄞"]),
+        ("aa", "ab", ["a", "b", "\n", "é"]),
+        ("a\n", "\nb", ["a", "b", "\n", "é"]),
+        ("éa", "é", ["é", "a", "\n", "\u{301}"]),
+        ("éé", "a", ["é", "a", "\n", "\r"]),
+    ] {
+        for body in [".*?", ".+?"] {
+            for flag in ["", "(?s)"] {
+                let re = compile(&format!("{flag}{open}({body}){close}")).unwrap();
+                assert!(re.delimited.is_some());
+                for len in 0..7 {
+                    for n in 0..4usize.pow(len) {
+                        let subject: String =
+                            (0..len).map(|k| pieces[n / 4usize.pow(k) % 4]).collect();
+                        check(&re, &subject);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Starts without an end, and ends past many lines, do not rescan the text.
+#[test]
+fn delimited_scan_is_linear() {
+    let n = 200_000;
+    for (subject, matches) in [
+        ("{{".repeat(n), 0),
+        ("{{ \n".repeat(n), 0),
+        ("{{ \n".repeat(n) + "}}", 0),
+        ("{{\n".repeat(n) + "{{x}}", 1),
+        ("}}".repeat(n) + "{{}}", 1),
+        ("{{}}".repeat(n), n),
+    ] {
+        let out = run_result("captures_all", &[b"{{(.*?)}}", subject.as_bytes()]).unwrap();
+        let out: Vec<serde_json::Value> = serde_json::from_slice(&out).unwrap();
+        assert_eq!(out.len(), matches);
     }
 }

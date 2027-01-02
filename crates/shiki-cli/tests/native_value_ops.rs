@@ -417,6 +417,48 @@ fn split_states_agree_under_sanitizers() {
     }
 }
 
+/// Issue #1265: radix sorts by pairs of scalars, and keys taken from an array.
+#[path = "../../shiki-interpreter/tests/support/tuple_sort_program.rs"]
+mod tuple_sort_program;
+use tuple_sort_program::sorts;
+
+#[test]
+fn scalar_pair_sorts_agree_in_objects() {
+    compare(&sorts(), "inline", &["-O2"], false);
+}
+
+/// Keys of an indexed array need neither a call nor a box for each item.
+#[test]
+fn indexed_sort_keys_do_not_allocate_per_item() {
+    let allocations = |key: &str| {
+        let src = format!(
+            "fn main() effects {{ Console }} {{
+  let mut ks = Array.filled(1000, (0, 0.0))
+  let mut xs = Array.filled(1000, 0)
+  for i in 0..<1000 {{ ks[i] = (i * 7 % 13, 0.5) }}
+  for i in 0..<1000 {{ xs[i] = 999 - i }}
+  println(xs.sort_by_key(fn(i: Int) {{ {key} }}))
+  println(xs[1000])
+}}"
+        );
+        balanced(&compare(&src, "inline", &["-O2"], false))
+    };
+    let calls = allocations("if i < 0 { ks[0] } else { ks[i] }");
+    let lookups = allocations("ks[i]");
+    assert!(lookups + 900 < calls, "{lookups} and {calls}");
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn scalar_pair_sorts_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    compare(&sorts(), "inline", &flags, false);
+}
+
 /// Issue #1254: containers, cells and boxed values in records without a box.
 const HANDLES: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_fields.shiki");
 const WORKERS: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_workers.shiki");

@@ -2604,23 +2604,26 @@ pub(in crate::native_codegen) fn translate<M: Module>(
         body.b.ins().return_(&failed);
         if let Some(code) = kernel {
             body.b.switch_to_block(entry);
-            if code == sequence::HEAP_KEY_DIRECTION {
-                // Pass the proven projection (or zero for AVL) in the result
-                // scratch word, just as sort_by passes its column below.
+            type Describe = fn(&ir::core::Function, &IrTy) -> Option<i64>;
+            let described: Option<(usize, Describe)> = match code {
+                sequence::HEAP_KEY_DIRECTION => Some((0, sequence::heap_key)),
+                sequence::SORTED_BY_LOOKUP => Some((1, sequence::lookup_key)),
+                _ => None,
+            };
+            if let Some((closure, describe)) = described {
+                // Pass the proven projection (or zero for the portable body)
+                // in the result scratch word, as sort_by does below.
                 use shiki_rt::layout::{SLOTS, STRIDE};
                 let flags = MemFlagsData::new();
                 let at = |i: usize| i64::from(SLOTS) + i as i64 * i64::from(STRIDE);
                 let arg = body
                     .b
                     .ins()
-                    .iadd_imm_s(local, at(map.slot(params[0]).0 as usize));
+                    .iadd_imm_s(local, at(map.slot(params[closure]).0 as usize));
                 let id = body.b.ins().load(ptr, flags, arg, 0);
                 let mut key = null;
                 for (i, candidate) in p.functions.iter().enumerate() {
-                    if let Some(column) = crate::native_codegen::sequence::heap_key(
-                        candidate,
-                        &f.signature.params[0].ty,
-                    ) {
+                    if let Some(column) = describe(candidate, &f.signature.params[closure].ty) {
                         let hit = body.b.ins().icmp_imm_s(IntCC::Equal, id, i as i64);
                         let column = body.b.ins().iconst(ptr, column);
                         key = body.b.ins().select(hit, column, key);

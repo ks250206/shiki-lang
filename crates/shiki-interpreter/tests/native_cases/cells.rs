@@ -10,8 +10,8 @@ use shiki_interpreter::{
 use shiki_syntax::{Program, load_package_with, parse};
 
 pub fn load(src: &str) -> Program {
-    let containers = ["Map[", "Set[", "BinaryHeap["];
-    let ast = if containers.iter().any(|c| src.contains(c)) {
+    let linked = ["Map[", "Set[", "BinaryHeap[", ".sort_by_key("];
+    let ast = if linked.iter().any(|c| src.contains(c)) {
         let prelude = [ir::prelude::MODULE.into()];
         let name = |_, name: &str| (0, name.into());
         let load = |_, _: &str, _| Ok(ir::prelude::stage0().into());

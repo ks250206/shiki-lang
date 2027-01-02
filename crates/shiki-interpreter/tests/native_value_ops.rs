@@ -1228,6 +1228,11 @@ fn a_dispatch_is_one_jump_and_a_literal_needs_no_call() {
 // These methods live in the linked prelude. Exercise both its original
 // calls and the expansions left by the native inliner.
 fn prelude_runs(src: &str) -> [Seen; 2] {
+    prelude_runs_until(src, false)
+}
+
+/// The same for a program that ends with a trap if `traps`.
+fn prelude_runs_until(src: &str, traps: bool) -> [Seen; 2] {
     use shiki_interpreter::ir::{self, prelude};
     let ast = shiki_syntax::load_package_with(
         src,
@@ -1238,14 +1243,16 @@ fn prelude_runs(src: &str) -> [Seen; 2] {
     .unwrap();
     let checked = check(&ast).unwrap();
     let mut expected = vec![];
-    checked.run(&mut expected).unwrap();
+    let error = checked.run(&mut expected).err();
+    assert_eq!(error.is_some(), traps, "{error:?}");
     let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
     let raw = ir::verify(&core).unwrap();
     let a = jit::compile_verified_with_opt(&raw, BOTH, &ir::opt::OptConfig::none()).unwrap();
     let b = jit::compile_with_config(&checked, BOTH).unwrap();
     [a, b].map(|jit| {
         let seen = run(&jit);
-        assert!(seen.error.is_none(), "{:?}", seen.error);
+        let key = |d: &Option<Diagnostic>| d.as_ref().map(|d| (d.code, d.span, d.message.clone()));
+        assert_eq!(key(&seen.error), key(&error));
         assert_eq!(seen.output.as_bytes(), expected);
         seen
     })
@@ -1273,6 +1280,16 @@ fn main() effects { Console } {
     for result in seen {
         assert!(result.output.starts_with("[0, 6, 12, 18, "));
         assert!(result.output.contains("\n96\ntrue\ntrue\nfalse\n"));
+    }
+}
+
+#[path = "support/tuple_sort_program.rs"]
+mod tuple_sort_program;
+
+#[test]
+fn scalar_pair_keys_sort_like_the_evaluator() {
+    for seen in prelude_runs_until(&tuple_sort_program::sorts(), true) {
+        assert_eq!(seen.error.unwrap().code, "SHK-R007");
     }
 }
 
