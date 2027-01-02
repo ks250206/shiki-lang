@@ -5,9 +5,9 @@ description: v0.9 から移行する方法、言語の変更を検出する方�
 
 import Conformance from '../../../Conformance.astro'
 
-ADR 0317 で SemVer 0.x に移行しました。マイルストーンは `0.5.0 → … → 0.10.0 → 0.11.0 → 0.12.0 → 0.13.0 → 0.14.0 → 0.14.1 → 0.14.2 → 0.14.3 → 0.15.0 → 0.15.1` です。0.11.0 で配布・LSP・VS Code 拡張・ワークスペースキャッシュを整備し、0.12.0 で Native/Wasm 最適化と Runtime ABI v4 を導入、0.13.0 で WasmGC/WASI 高速化・BigInt 連携・Native 静的借用（RC 除去）・`Array[Struct]` ループ特殊化と Stage 2 Core 運用ゲートを完了し、0.14.0 で全ターゲット標準ライブラリの信頼性・実用性（Wasm マトリクス必須 57/57 件・`Soa[T]` 共通 Core・WASI 0.2 TCP/HTTPS/ストリーミング・Native/Wasm 性能予算ゲート）を完成しました。0.15.0 では JavaScript の生成を検証済みの Core IR に一本化し、Native の実行と JSON の出力を高速化しました。0.15.1 では Native のレコード・配列・ヒープ・文字列処理と JSON の読み込みを高速化しました。
+ADR 0317 で SemVer 0.x に移行しました。マイルストーンは `0.5.0 → … → 0.10.0 → 0.11.0 → 0.12.0 → 0.13.0 → 0.14.0 → 0.14.1 → 0.14.2 → 0.14.3 → 0.15.0 → 0.15.1 → 0.15.2` です。0.11.0 で配布・LSP・VS Code 拡張・ワークスペースキャッシュを整備し、0.12.0 で Native/Wasm 最適化と Runtime ABI v4 を導入、0.13.0 で WasmGC/WASI 高速化・BigInt 連携・Native 静的借用（RC 除去）・`Array[Struct]` ループ特殊化と Stage 2 Core 運用ゲートを完了し、0.14.0 で全ターゲット標準ライブラリの信頼性・実用性（Wasm マトリクス必須 57/57 件・`Soa[T]` 共通 Core・WASI 0.2 TCP/HTTPS/ストリーミング・Native/Wasm 性能予算ゲート）を完成しました。0.15.0 では JavaScript の生成を検証済みの Core IR に一本化し、Native の実行と JSON の出力を高速化しました。0.15.1 では Native のレコード・配列・ヒープ・文字列処理と JSON の読み込みを高速化しました。0.15.2 では Native の大きなプログラム・ループ・正規表現・JSON の解析を高速化し、`String.with_capacity` と `String.push_char` を追加しました。
 
-Edition はソースコードに適用する言語規則の版です。処理系の版は `shiki --version` で確認できます。現在の [`0.15.1`](../../guide/rc/) は開発版です。
+Edition はソースコードに適用する言語規則の版です。処理系の版は `shiki --version` で確認できます。現在の [`0.15.2`](../../guide/rc/) は開発版です。
 
 Edition 2026 では非推奨の材料モジュール 5 件を引き続き利用できます。新規コードでは [zairyo](https://github.com/ks250206/zairyo) を使います。`crystal`、`xps`、`eis`、`battery`、`spectroscopy` の接頭辞を `std.` から `zairyo.` に変更し、単位やモデルの設定を確認してください。移行例は [ADR 0347](https://github.com/ks250206/shiki-lang/blob/main/specification/0347-materials-deprecation-and-shiki-ext-boundary.md) にあります。
 
@@ -64,7 +64,7 @@ v0.9 で使っていた `edition = "2026"` とロック形式 1 を引き継げ�
 shiki abi app.wasm --metadata app.json --compatible
 ```
 
-通常の照合はコンパイラの版まで一致することを求めます。`--compatible` を指定すると、同じメジャー系列の古い安定版（例: `0.15.1` 上での `0.15.0` や `0.13.0`）が生成した ABI 4 のビルド記録も受け入れます。ターゲット、ABI バージョン、機能一覧、SHA-256 は引き続き照合します。旧 ABI 3 の記録（`0.9.0-dev` や `1.0.0-dev` などの開発版）は ABI 4 では `SHK-B002` で拒否されるため、現行コンパイラで再ビルドして記録を更新してください。詳細は [ビルド記録](../../guide/profile/) を参照してください。
+通常の照合はコンパイラの版まで一致することを求めます。`--compatible` を指定すると、同じメジャー系列の古い安定版（例: `0.15.2` 上での `0.15.1` や `0.13.0`）が生成した ABI 4 のビルド記録も受け入れます。ターゲット、ABI バージョン、機能一覧、SHA-256 は引き続き照合します。旧 ABI 3 の記録（`0.9.0-dev` や `1.0.0-dev` などの開発版）は ABI 4 では `SHK-B002` で拒否されるため、現行コンパイラで再ビルドして記録を更新してください。詳細は [ビルド記録](../../guide/profile/) を参照してください。
 
 ## プロジェクトの基準を保存する
 
