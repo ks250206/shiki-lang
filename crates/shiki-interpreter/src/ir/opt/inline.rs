@@ -380,7 +380,10 @@ pub(super) fn components(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<u
 }
 
 /// DFS postorder and the nontrivial SCC of each node, named by one member.
-fn cycles(edges: &[Vec<usize>], reverse: &[Vec<usize>]) -> (Vec<usize>, Vec<Option<usize>>) {
+pub(crate) fn cycles(
+    edges: &[Vec<usize>],
+    reverse: &[Vec<usize>],
+) -> (Vec<usize>, Vec<Option<usize>>) {
     let n = edges.len();
     let mut done = vec![false; n];
     let mut post = Vec::with_capacity(n);

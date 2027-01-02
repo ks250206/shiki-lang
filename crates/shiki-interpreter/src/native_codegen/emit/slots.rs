@@ -222,7 +222,10 @@ fn cyclic(f: &Function, polled: &BTreeSet<(usize, usize)>) -> BTreeSet<usize> {
 
 /// Whether a block neither calls nor observes the context, unless it traps. A
 /// trap reports through [`Slots::operation`], which a pure block reaches in no
-/// other way.
+/// other way. With `leaves`, it may also have operations on registers with a
+/// call on their cold path, which returns at the same depth: to push to a full
+/// array, or to reject a `Char`.
+#[allow(clippy::too_many_arguments)]
 fn pure(
     f: &Function,
     plan: &abi::Frame,
@@ -231,6 +234,7 @@ fn pure(
     direct: Option<&direct::DirectCall>,
     routed: bool,
     trees: &BTreeSet<ValueId>,
+    leaves: bool,
 ) -> bool {
     let block = &f.blocks[bi];
     let exit = &block.terminator.as_ref().unwrap().kind;
@@ -241,6 +245,10 @@ fn pure(
         step.acquire.is_none()
             && match &i.op {
                 Op::NativeCallCheck(_) => true,
+                Op::Push(_, v) => leaves && regs.contains_key(v),
+                Op::Intrinsic(ir::intrinsic::Intrinsic::CharFrom, args) => {
+                    leaves && args.iter().all(|v| regs.contains_key(v))
+                }
                 // In a pair of registers, or written to its Slot in place.
                 Op::Variant(_, args)
                     if matches!(
@@ -2180,7 +2188,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
     let frames = if body.rt.limits && !wrapper && !tails && !tracking {
         frames::plan(f, frameless, |bi| {
             let routed = config.value_ops && !frameless;
-            pure(f, plan, bi, &regs, direct.as_ref(), routed, &trees)
+            pure(f, plan, bi, &regs, direct.as_ref(), routed, &trees, false)
         })
     } else {
         None
@@ -2989,7 +2997,7 @@ pub(in crate::native_codegen) fn translate<M: Module>(
             &s.integers,
             |b| {
                 let routed = config.value_ops && !frameless;
-                pure(f, plan, b, &s.regs, direct.as_ref(), routed, &trees)
+                pure(f, plan, b, &s.regs, direct.as_ref(), routed, &trees, true)
             },
             |b| versioned.contains(&b) || dots.contains_key(&b) || simd_candidates.contains_key(&b),
         )

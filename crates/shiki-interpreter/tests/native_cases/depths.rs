@@ -286,3 +286,35 @@ fn main() effects {{ Console }} {{
 "
     )
 }
+
+/// A recursion that returns the record to itself, which puts it into the next
+/// one (#1262). Only the outermost caller reads it without a box, and one of
+/// the inner constructors stops.
+pub fn returned() -> Case {
+    Case {
+        name: "returned",
+        program: format!(
+            "{TYPES}
+struct Node {{ left: Option[Node], end: List, item: Int }}
+fn node(t: List, n: Int) -> Node effects {{ Console }} {{
+  defer {{ if n == 4 {{ println(\"left\") }} }}
+  if n == 0 {{ return Node {{ left: None, end: t, item: 1 }} }}
+  let l = node(t, n - 1)
+  Node {{ left: Some(l), end: List.End, item: n }}
+}}
+fn sum(t: Node) -> Int {{
+  let mut k = t.item
+  if let Some(l) = t.left {{ k += sum(l) }}
+  k
+}}
+fn main() effects {{ Console }} {{
+  for d in [99990, 99991] {{
+    let t = node(list(d), 4)
+    println(t.item + sum(t))
+  }}
+}}
+"
+        ),
+        at: "Node { left: Some(l)",
+    }
+}

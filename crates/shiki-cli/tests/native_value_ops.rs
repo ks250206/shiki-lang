@@ -421,9 +421,13 @@ fn split_states_agree_under_sanitizers() {
 const HANDLES: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_fields.shiki");
 const WORKERS: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_workers.shiki");
 
+/// Issue #1262: recursions over nodes with boxes, and with a state without one.
+const TREES: &str = include_str!("../../shiki-interpreter/tests/fixtures/tree_recursion.shiki");
+
 #[test]
 fn split_handles_agree_in_objects() {
     compare(HANDLES, "composite-calls", &["-O2"], true);
+    compare(TREES, "composite-calls", &["-O2"], true);
 }
 
 /// The first recursion has no Slot frame, the second one keeps it for its loop
@@ -491,6 +495,7 @@ fn depth_limits(flags: &[&str]) {
         depths::nested([5, 99_999], "Inner { items: t, k"),
         depths::row(),
         depths::unread(),
+        depths::returned(),
     ]);
     std::thread::scope(|scope| {
         for case in cases {
@@ -521,6 +526,51 @@ fn constructors_without_a_box_stop_under_sanitizers() {
     ]);
 }
 
+#[path = "../../shiki-interpreter/tests/support/decoder.rs"]
+mod decoder;
+
+/// The same with a call of every leaf, and with a loop copy that has none of
+/// them (#1262).
+fn decoders(flags: &[&str]) {
+    let core = decoder::core();
+    let sources = vec![("main.shiki", decoder::SOURCE); core.source_file_count];
+    let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let errors = [("calls", "inline"), ("copy", "")].map(|(name, disable)| {
+        let dir = tmp.path().join(name);
+        emit_without(&dir, &input, ("SHIKI_OPT_DISABLE", disable));
+        let (status, stdout, stderr) = execute(&dir, flags);
+        assert_ne!(status, Some(0), "{name}");
+        assert_eq!(stdout, decoder::OUTPUT, "{name}");
+        balanced(&stderr);
+        // The counters come first.
+        let error = stderr.lines().filter(|l| !l.contains("_count="));
+        let error = error.collect::<Vec<_>>().join("\n");
+        assert!(error.contains(decoder::CODE), "{name}: {error}");
+        for (n, frame) in decoder::FRAMES.iter().enumerate() {
+            let line = format!("\n  {n}: {frame} at ");
+            assert!(error.contains(&line), "{name}: {error}");
+        }
+        error
+    });
+    assert_eq!(errors[0], errors[1]);
+}
+
+#[test]
+fn decoders_agree_in_objects() {
+    decoders(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn decoders_agree_under_sanitizers() {
+    decoders(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
 #[test]
 #[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
 fn split_handles_agree_under_sanitizers() {
@@ -531,6 +581,7 @@ fn split_handles_agree_under_sanitizers() {
     ];
     for passes in ["rc-elision,composite-calls", "reuse", "dce,inline"] {
         compare(HANDLES, passes, &flags, false);
+        compare(TREES, passes, &flags, false);
     }
     compare(WORKERS, "composite-calls", &flags, false);
 }

@@ -433,9 +433,41 @@ fn loop_copies_leave_out_every_depth_check() {
             .count()
     };
     let counts = loop_depth::LOOPS.map(|name| count(named(v.program(), name)));
-    assert_eq!(counts, [4, 3, 3, 3]);
+    assert_eq!(counts, [4, 3, 3, 3, 3]);
     let jit = jit::compile_verified(&v).unwrap();
     assert_eq!(jit.hoisted_checks(), counts.iter().sum::<usize>());
+}
+
+#[path = "support/decoder.rs"]
+mod decoder;
+
+/// Like above, for a loop that converts and pushes characters (#1262).
+/// `decoders_agree_in_objects` of the CLI runs the copy.
+#[test]
+fn loop_copies_decode_characters() {
+    use ir::intrinsic::Intrinsic::CharFrom;
+    let mut p = decoder::core();
+    let v = verify_aot(&mut p, &OptConfig::all()).unwrap();
+    let decode = named(v.program(), "decode");
+    let ops = decode.blocks.iter().flat_map(|b| &b.instructions);
+    let count = |is: fn(&Op) -> bool| ops.clone().filter(|i| is(&i.op)).count();
+    let found = [
+        count(|op| matches!(op, Op::NativeCallCheck(_))),
+        count(|op| matches!(op, Op::Push(..))),
+        count(|op| matches!(op, Op::Intrinsic(CharFrom, _))),
+    ];
+    assert_eq!(found, [1, 1, 1]);
+    assert_eq!(jit::compile_verified(&v).unwrap().hoisted_checks(), 1);
+    let run = jit_run(&v, None);
+    assert_eq!(String::from_utf8(run.output).unwrap(), decoder::OUTPUT);
+    let trap = run.result.unwrap_err();
+    assert_eq!(trap.code, decoder::CODE);
+    let frames = trap.backtrace.unwrap().frames;
+    let names: Vec<_> = frames.iter().map(|f| &*f.function).collect();
+    assert_eq!(names, decoder::FRAMES);
+    let c = &run.counts;
+    assert_eq!(c.alloc_count, c.free_count);
+    assert_eq!(c.alloc_count + c.retain_count, c.release_count);
 }
 
 /// The entry of an `std.ffi` helper is no cancellation point in a task build

@@ -27,8 +27,8 @@ use crate::ir::{
     FieldId,
     core::{BasicBlock, Definition, Edge},
     opt::{
-        clone_program, compact_function, visit_exit_values, visit_exit_values_mut, visit_op_values,
-        visit_op_values_mut,
+        clone_program, compact_function, inline, visit_exit_values, visit_exit_values_mut,
+        visit_op_values, visit_op_values_mut,
     },
 };
 use fields::{Fields, children};
@@ -93,8 +93,10 @@ struct Value {
     /// Some path would build two boxes for one definition. The values behind
     /// this one cannot rely on its saving.
     torn: bool,
-    /// A lent parameter, which some caller has to hold without a box already,
-    /// or a new result, which some caller has to use without one. See [`solve`].
+    /// A parameter that is lent or enters a frame, which some caller has to
+    /// hold without a box already, or a new result, which some caller has to
+    /// use without one. Every call inside a recursion has to do so as well.
+    /// See [`solve`].
     strict: bool,
     /// Connected to the parameter or the result of a direct call.
     useful: bool,
@@ -288,7 +290,10 @@ fn collect(
                 } else {
                     Kind::Join
                 };
-                add(d, kind, (bi, 0), lent);
+                // A box which the callee owns has to be taken apart as well,
+                // and a frame then puts its fields into Slots one by one.
+                let strict = lent || bi == 0 && framed(n);
+                add(d, kind, (bi, 0), strict);
             }
             for (at, i) in b.instructions.iter().enumerate() {
                 let kind = match i.op {
@@ -539,9 +544,30 @@ fn again(f: &Function, at: usize, uses: &BTreeSet<usize>) -> bool {
     false
 }
 
+/// The recursion of each function, named by one of its members.
+fn recursions(p: &Program<Function>, live: &[Vec<usize>]) -> Vec<Option<usize>> {
+    let mut edges = vec![vec![]; p.functions.len()];
+    let mut reverse = edges.clone();
+    for (n, f) in p.functions.iter().enumerate() {
+        let blocks = live[n].iter().map(|&b| &f.blocks[b]);
+        for i in blocks.flat_map(|b| &b.instructions) {
+            if let Op::Call {
+                target: Callee::Direct(id),
+                ..
+            } = i.op
+            {
+                edges[n].push(id.0);
+                reverse[id.0].push(n);
+            }
+        }
+    }
+    inline::cycles(&edges, &reverse).1
+}
+
 /// The greatest solution: leave a box unless some use needs one which the
 /// value cannot build anew.
-fn solve(p: &Program<Function>, values: &mut Values) {
+fn solve(p: &Program<Function>, live: &[Vec<usize>], values: &mut Values) {
+    let recursions = recursions(p, live);
     let keys: Vec<_> = values.keys().copied().collect();
     let mut queue: BTreeSet<Node> = keys.iter().copied().collect();
     while let Some(key) = queue.pop_first() {
@@ -581,22 +607,39 @@ fn solve(p: &Program<Function>, values: &mut Values) {
                 boxed(v) || !fresh && !v.heirs.iter().all(heir)
             }
         };
+        // Whether the other side of a strict crossing is in the same recursion.
+        let inner = |k: &Node| {
+            let all = recursions[key.0];
+            all.is_some() && all == recursions[k.0]
+        };
         let source = match v.kind {
             Kind::Call | Kind::Field => v.producers.iter().all(member) && !v.producers.is_empty(),
             // To take a box with owners apart costs more than to pass it, so
             // some caller has to keep the record unboxed already. Recursive
-            // calls cannot tell, they would only vouch for themselves.
-            Kind::Param if v.strict => v.producers.iter().any(|k| k.0 != key.0 && member(k)),
+            // calls cannot tell, they would only vouch for themselves. But
+            // they outnumber the others: if one of them takes its argument out
+            // of a box, like the walk over a tree does, all of them pay for
+            // the one box that the outermost call saves (#1262).
+            Kind::Param if v.strict => {
+                v.producers.iter().any(|k| k.0 != key.0 && member(k))
+                    && v.producers.iter().all(|k| member(k) || !inner(k))
+            }
             // The frame of the callee can as well build the box which all of
-            // its callers need right away.
-            Kind::Result if v.strict => v.uses.iter().any(|(_, d)| {
-                let Some(d) = d.map(|d| &values[&d]) else {
-                    return false;
+            // its callers need right away, or those inside a recursion do.
+            Kind::Result if v.strict => {
+                let unboxed = |d: &Option<Node>| {
+                    let Some(d) = d.map(|d| &values[&d]) else {
+                        return false;
+                    };
+                    let inside = |u: &Option<Node>| u.is_some_and(|u| member(&u));
+                    let here = |site: &Site| site.0 == d.at.0;
+                    !d.uses.iter().any(|(site, u)| here(site) && !inside(u))
                 };
-                let inside = |u: &Option<Node>| u.is_some_and(|u| member(&u));
-                let here = |site: &Site| site.0 == d.at.0;
-                !d.uses.iter().any(|(site, u)| here(site) && !inside(u))
-            }),
+                v.uses.iter().any(|(_, d)| unboxed(d))
+                    && v.uses
+                        .iter()
+                        .all(|(_, d)| unboxed(d) || !d.as_ref().is_some_and(inner))
+            }
             _ => true,
         };
         let next = v.member && source && (!needs || fresh);
@@ -1148,7 +1191,7 @@ fn attempt(
     let framed = |n: usize| calls[n].as_ref().map_or(true, |c| c.framed.is_some());
     let live = reached(p);
     let mut values = collect(p, plans, &live, &direct, &framed, closed);
-    solve(p, &mut values);
+    solve(p, &live, &mut values);
     let edited: Vec<_> = (0..p.functions.len())
         .filter(|&n| needed(&values, n, framed(n) || !direct(n)))
         .collect();

@@ -14,7 +14,7 @@ mod enum_mask;
 mod escape;
 mod field_hoist;
 pub mod fusion;
-mod inline;
+pub(crate) mod inline;
 pub mod metrics;
 #[cfg(not(target_family = "wasm"))]
 pub mod range;

@@ -498,6 +498,34 @@ fn whole_programs_agree() {
     traps(include_str!("../fixtures/handle_workers.shiki"), "SHK-R002");
 }
 
+/// Issue #1262: a recursion over the nodes of a tree keeps their boxes, although
+/// the outermost caller needs none for the root. To take every node apart and
+/// to build it anew allocates nothing more, but doubles the frames and the
+/// moves. The state of a recursive reader still has no box.
+#[test]
+fn a_recursion_over_boxed_nodes_never_takes_them_apart() {
+    let src = include_str!("../fixtures/tree_recursion.shiki");
+    let runs = [1, 21].map(|n| {
+        let src = src.replace("trees(1,", &format!("trees({n},"));
+        traps(&src, "SHK-R002")
+    });
+    let saved = runs[0].boxed.alloc_count - runs[0].counts.alloc_count;
+    assert!(saved > 15, "{saved}");
+    // What a round over the trees adds.
+    let round = |of: fn(&Run) -> &Counts| {
+        let [few, many] = [0, 1].map(|n| {
+            let c = of(&runs[n]);
+            [c.alloc_count, c.frame_init_bytes, c.opcode_count]
+        });
+        [0, 1, 2].map(|n| (many[n] - few[n]) / 20)
+    };
+    let [allocs, bytes, moves] = round(|r| &r.counts);
+    let boxed = round(|r| &r.boxed);
+    assert_eq!(allocs, boxed[0]);
+    assert!(bytes * 4 < boxed[1] * 5, "{bytes} {boxed:?}");
+    assert!(moves < boxed[2] * 4, "{moves} {boxed:?}");
+}
+
 /// `states::agree` compares the whole diagnostic with the one of the evaluator.
 fn stops(case: &Case) -> Run {
     let run = traps(&case.program, "SHK-R005");
@@ -521,6 +549,7 @@ fn constructors_without_a_box_check_the_depth_of_every_field() {
         }
     });
     assert_eq!(stops(&depths::unread()).output, "3\nend\nend\n");
+    assert_eq!(stops(&depths::returned()).output, "left\n15\nleft\n");
 }
 
 #[test]
