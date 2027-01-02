@@ -2546,7 +2546,11 @@ static RT_NOINLINE RT_HOT U value_general(Context *ctx, Frame *f, const Site *s,
   if (op == 11) {
     Slot *source = &r[s->ids[0]];
     if (loan) {
-      *out = borrow_slot(project(*source, s->imm));
+      // A container around the source keeps the child. The next owner may get
+      // the Slot of a source that dies here, so it must not stay behind.
+      Slot child = borrow_slot(project(*source, s->imm));
+      if (moves && moves[0]) release(f, source);
+      *out = child;
       return 0;
     }
     if (token) {

@@ -257,9 +257,27 @@ impl<'a> Sizes<'a> {
 struct Pass<'a> {
     sizes: Sizes<'a>,
     frame: &'a mut Frame,
+    /// The array of every element that stays in it when it is read.
+    homes: BTreeMap<ValueId, ValueId>,
+    /// Those elements that got no token from their last read. The edge that
+    /// releases one gets none either.
+    spared: BTreeSet<ValueId>,
 }
 
 impl Pass<'_> {
+    /// Whether the array of the element `v` is still in use after step `at` of
+    /// block `b`. It then holds the storage of `v` too, so that the element is
+    /// never the only owner and cannot donate anything.
+    fn housed(&self, v: ValueId, b: usize, at: usize) -> bool {
+        let Some(home) = self.homes.get(&v) else {
+            return false;
+        };
+        let block = &self.frame.blocks[b];
+        let steps = block.steps[at + 1..].iter().flat_map(|s| &s.operands);
+        let exits = block.exits.iter().flat_map(|e| &e.operands);
+        steps.chain(exits).any(|used| used == home)
+    }
+
     /// The loop at `header` if it can carry a token from its entry to its
     /// exits: all of its blocks hold the token, and none may use it. Of the
     /// blocks already `seen`, those in `through` pass it on.
@@ -446,10 +464,8 @@ impl Pass<'_> {
         for i in 0..self.frame.blocks[b].steps.len() {
             let block = &self.frame.blocks[b];
             let step = &block.steps[i];
-            let (true, Op::Field(v, _)) = (
-                step.last_projection,
-                &self.sizes.f.blocks[b].instructions[i].op,
-            ) else {
+            let inst = &self.sizes.f.blocks[b].instructions[i];
+            let (true, Op::Field(v, _)) = (step.last_projection, &inst.op) else {
                 continue;
             };
             let v = *v;
@@ -458,6 +474,11 @@ impl Pass<'_> {
                 .iter()
                 .all(|e| e.cleanup.contains(&Action::Release(v)))
             {
+                continue;
+            }
+            // Without a token the reader of a nested array can borrow it.
+            if matches!(inst.result.ty, IrTy::Array(_)) && self.housed(v, b, i) {
+                self.spared.insert(v);
                 continue;
             }
             let Some(fields) = self.sizes.known(self.frame, v, b) else {
@@ -488,6 +509,7 @@ impl Pass<'_> {
                 .filter_map(|a| match a {
                     Action::Release(v)
                         if !e.operands.contains(v)
+                            && !self.spared.contains(v)
                             && !block
                                 .steps
                                 .iter()
@@ -527,9 +549,19 @@ pub fn plan_reuse(program: &Verified<'_>, plan: &mut Plan) {
         if !frame.rc_elision || frame.declaration || !f.blocks.iter().any(constructs) {
             continue;
         }
+        let steps = f.blocks.iter().zip(&frame.blocks);
+        let homes = steps
+            .flat_map(|(b, plan)| b.instructions.iter().zip(&plan.steps))
+            .filter_map(|(i, step)| match i.op {
+                Op::Index(array, _) if !step.take => Some((i.result.id, array)),
+                _ => None,
+            })
+            .collect();
         let mut pass = Pass {
             sizes: Sizes::new(&shapes, f),
             frame,
+            homes,
+            spared: BTreeSet::new(),
         };
         for b in 0..f.blocks.len() {
             pass.projections(b);

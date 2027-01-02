@@ -357,7 +357,9 @@ impl<M: Module> Slots<'_, '_, M> {
         let trap = self.body.b.create_block();
         self.body.b.set_cold_block(trap);
         for field in deep {
-            let limit = (crate::VALUE_DEPTH_LIMIT - field.levels) as i64;
+            // The option is one level above its owner.
+            let above = field.levels + usize::from(matches!(field.pass, Pass::Niche(_)));
+            let limit = (crate::VALUE_DEPTH_LIMIT - above) as i64;
             let reads = field.reads().iter().map(|i| lanes[field.word + i]);
             let lanes: Vec<_> = reads.collect();
             let b = &mut self.body.b;
@@ -385,6 +387,34 @@ impl<M: Module> Slots<'_, '_, M> {
             }
             self.body.b.switch_to_block(next);
         }
+        self.depth_trap(d, trap, failure)
+    }
+
+    /// The same for `Some(box)`, where `owner` is the box.
+    pub(super) fn check_niche(
+        &mut self,
+        d: &ir::core::Definition,
+        owner: Value,
+        failure: Block,
+    ) -> Result<(), Error> {
+        let depth = self.header_depth(owner);
+        let b = &mut self.body.b;
+        let [trap, next] = [(); 2].map(|()| b.create_block());
+        b.set_cold_block(trap);
+        let limit = crate::VALUE_DEPTH_LIMIT as i64 - 1;
+        let over = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, depth, limit);
+        b.ins().brif(over, trap, &[], next, &[]);
+        b.switch_to_block(next);
+        self.depth_trap(d, trap, failure)
+    }
+
+    /// Fill `trap`, and continue where the code stopped.
+    fn depth_trap(
+        &mut self,
+        d: &ir::core::Definition,
+        trap: Block,
+        failure: Block,
+    ) -> Result<(), Error> {
         let next = self.body.b.current_block().unwrap();
         self.body.b.switch_to_block(trap);
         let message = b"value depth limit exceeded";

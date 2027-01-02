@@ -776,7 +776,124 @@ static void row_key_failures(void) {
   assert(c.alloc_count == c.free_count && c.alloc_count + c.retain_count == c.release_count);
 }
 
+// #1265. A closure over `keys` sorts `xs` without calls. Fail every request
+// in turn: the operands keep their references and nothing leaks.
+static void lookup_sorts(void) {
+  Counts c = {0};
+  Context ctx = {.limit = DEPTH};
+  Frame *f = root(&ctx, &c, 4);
+  Slot *r = f->slots;
+  enum { N = 70 };
+  text(&ctx, f, 0, "a label that does not fit into a word");
+  Site *s = site(3, 2, (U[]){1, 2}, NULL, NULL, 0);
+  for (int layout = 0; layout < 3; ++layout) {
+    Header *ids = simd_packed(f, N, 8, int_lanes), *env = allocate_fixed(f, 2), *keys;
+    assert(ids && env);
+    simd_array(f, &(Site){.dst = 1}, ids, N);
+    for (size_t i = 0; i < N; ++i) ((int64_t *)ids->fields)[i] = (int64_t)(i * 37 % N);
+    Desc d = {.storage = ROWS, .stride = 16, .arity = 2, .static_depth = 1, .alignment = 8,
+              .kinds = {INTEGER, FLOAT64}, .name = ""};
+    if (layout == 2) assert(element_desc(r[0], &d));
+    keys = layout ? new_elements(f, d, N) : simd_packed(f, N, 8, wide_lanes);
+    assert(keys);
+    for (size_t i = 0; i < N; ++i) {
+      int64_t row[2] = {(int64_t)(i % 3), i % 2 ? 0 : INT64_MIN};
+      if (!layout) write_real(keys, i, row[1]);
+      else if (layout == 1) memcpy(element_at(keys, i), row, sizeof row);
+      else write_element(f, keys, i, r[0]);
+      if (layout) ++keys->len;
+    }
+    // Lanes of words count no elements in the header.
+    Slot lookup = {.kind = ARRAY, .owner = keys, .ptr = keys->fields, .u.len = N};
+    env->fields[0] = (Slot){.kind = INTEGER, .word = 5};
+    env->fields[1] = lookup;
+    env->len = 2;
+    env->depth = keys->depth + 1;
+    r[2] = (Slot){.kind = CLOSURE, .owner = env, .ptr = env->fields, .u.len = 2};
+    size_t live = c.alloc_count - c.free_count, refs = r[0].owner->strong;
+    for (size_t n = 0;; ++n) {
+      r[3] = (Slot){.word = 2};
+      fail_at = requests + n;
+      U status = sequence(&ctx, f, s, SEQ_SORTED_BY_LOOKUP);
+      fail_at = SIZE_MAX;
+      if (!status) { assert(n > 2); break; }
+      assert(status == 1 && last_trap == 7 && !r[3].owner);
+      assert(c.alloc_count - c.free_count == live && r[0].owner->strong == refs);
+      assert(unique(ids) && unique(keys) && unique(env));
+    }
+    assert(c.alloc_count - c.free_count == live + 1 && r[0].owner->strong == refs);
+    for (size_t i = 1; i < N; ++i) {
+      int64_t a = array_item(r[3], i - 1).word, b = array_item(r[3], i).word, cmp;
+      assert(value_compare(&c, logical_field(lookup, (size_t)a),
+                           logical_field(lookup, (size_t)b), 1, &cmp));
+      assert(cmp < 0 || (!cmp && a * 53 % N < b * 53 % N)); // 37 * 53 % 70 == 1
+    }
+    release(f, &r[3]);
+    // No descriptor, no headroom for the calls, and an index out of bounds.
+    size_t before = requests;
+    r[3] = (Slot){0};
+    assert(sequence(&ctx, f, s, SEQ_SORTED_BY_LOOKUP) == SIMD_FALLBACK && requests == before);
+    ctx.depth = DEPTH - 1;
+    r[3] = (Slot){.word = 2};
+    assert(sequence(&ctx, f, s, SEQ_SORTED_BY_LOOKUP) == SIMD_FALLBACK && requests == before);
+    ctx.depth = 0;
+    const int64_t bad[] = {-1, N, INT64_MIN};
+    for (size_t i = 0; i < 3; ++i) {
+      ((int64_t *)ids->fields)[N - 1] = bad[i];
+      r[3] = (Slot){.word = 2};
+      assert(sequence(&ctx, f, s, SEQ_SORTED_BY_LOOKUP) == SIMD_FALLBACK);
+      assert(!r[3].owner && !r[3].word && c.alloc_count - c.free_count == live);
+    }
+    release(f, &r[1]);
+    release(f, &r[2]);
+  }
+  finish(f);
+  assert(c.alloc_count == c.free_count && c.alloc_count + c.retain_count == c.release_count);
+}
+
+// #1265. One `[start,end]` of a packet. Anything else stays with the facade.
+static void regex_spans(void) {
+  Counts c = {0};
+  Context ctx = {.limit = DEPTH};
+  Frame *f = root(&ctx, &c, 3);
+  Slot *r = f->slots;
+  Header *bytes = allocate_fixed(f, 1);
+  assert(bytes);
+  bytes->len = 1;
+  r[0] = (Slot){.kind = RECORD, .owner = bytes, .ptr = bytes->fields, .u.len = 1};
+  Site *s = site(2, 2, (U[]){0, 1}, NULL, NULL, 0);
+  static const struct { const char *data; int64_t pos, want[3]; } cases[] = {
+    {"[0,0]", 0, {0, 0, 5}}, {"[[12,345],null]", 1, {12, 345, 9}},
+    {"[16777215,16777216]", 0, {16777215, 16777216, 19}},
+    {"null", 0, {-1}}, {"[1,2", 0, {-1}}, {"[1", 0, {-1}}, {"[,2]", 0, {-1}}, {"[1,]", 0, {-1}},
+    {"[1 ,2]", 0, {-1}}, {"[-1,2]", 0, {-1}}, {"[99999999999,2]", 0, {-1}}, {"[1,2]", 5, {-1}},
+    {"[1,2]", -1, {-1}}, {"", 0, {-1}},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+    bytes->fields[0] = (Slot){.kind = OCTETS, .ptr = cases[i].data, .u.len = strlen(cases[i].data)};
+    r[1] = (Slot){.kind = INTEGER, .word = cases[i].pos};
+    if (cases[i].want[0] < 0) {
+      assert(sequence(&ctx, f, s, SEQ_REGEX_SPAN) == SIMD_FALLBACK && !r[2].owner);
+      continue;
+    }
+    // Later rows take the block that the first one gave back.
+    fail_at = requests;
+    if (!i) assert(sequence(&ctx, f, s, SEQ_REGEX_SPAN) == SIMD_FALLBACK && !r[2].owner);
+    fail_at = SIZE_MAX;
+    assert(!sequence(&ctx, f, s, SEQ_REGEX_SPAN));
+    for (size_t k = 0; k < 3; ++k) {
+      Slot field = project(r[2], k);
+      assert(field.kind == INTEGER && field.word == cases[i].want[k]);
+    }
+    release(f, &r[2]);
+  }
+  finish(f);
+  assert(c.alloc_count == c.free_count && c.alloc_count + c.retain_count == c.release_count);
+}
+
 int main(void) {
+  lookup_sorts();
+  regex_spans();
   row_key_failures();
   map_failures();
   bulk_sequences();

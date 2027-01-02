@@ -433,9 +433,43 @@ fn loop_copies_leave_out_every_depth_check() {
             .count()
     };
     let counts = loop_depth::LOOPS.map(|name| count(named(v.program(), name)));
-    assert_eq!(counts, [4, 3, 3, 3]);
+    assert_eq!(counts, [4, 3, 3, 3, 3]);
     let jit = jit::compile_verified(&v).unwrap();
     assert_eq!(jit.hoisted_checks(), counts.iter().sum::<usize>());
+}
+
+#[path = "support/decoder.rs"]
+mod decoder;
+
+/// Like above, for a loop that converts and pushes characters (#1262).
+/// `decoders_agree_in_objects` of the CLI runs the copy.
+#[test]
+fn loop_copies_decode_characters() {
+    use ir::intrinsic::Intrinsic::CharFrom;
+    let mut p = decoder::core();
+    let v = verify_aot(&mut p, &OptConfig::all()).unwrap();
+    let decode = named(v.program(), "decode");
+    let ops = decode.blocks.iter().flat_map(|b| &b.instructions);
+    let count = |is: fn(&Op) -> bool| ops.clone().filter(|i| is(&i.op)).count();
+    let found = [
+        count(|op| matches!(op, Op::NativeCallCheck(_))),
+        count(|op| matches!(op, Op::Push(..))),
+        count(|op| matches!(op, Op::Intrinsic(CharFrom, _))),
+    ];
+    assert_eq!(found, [1, 1, 1]);
+    let code = jit::compile_verified(&v).unwrap();
+    // The one copy of the loop also keeps the buffer of `codes` (#1264).
+    assert_eq!((code.hoisted_checks(), code.invariant_copies()), (1, 1));
+    let run = jit_run(&v, None);
+    assert_eq!(String::from_utf8(run.output).unwrap(), decoder::OUTPUT);
+    let trap = run.result.unwrap_err();
+    assert_eq!(trap.code, decoder::CODE);
+    let frames = trap.backtrace.unwrap().frames;
+    let names: Vec<_> = frames.iter().map(|f| &*f.function).collect();
+    assert_eq!(names, decoder::FRAMES);
+    let c = &run.counts;
+    assert_eq!(c.alloc_count, c.free_count);
+    assert_eq!(c.alloc_count + c.retain_count, c.release_count);
 }
 
 /// The entry of an `std.ffi` helper is no cancellation point in a task build
@@ -1084,6 +1118,74 @@ fn refused(r: &Value, caller: Option<&str>, reason: &str, looped: bool) -> u64 {
         .filter(|x| x["reason"] == reason && x["loop"] == looped)
         .map(|x| x["count"].as_u64().unwrap())
         .sum()
+}
+
+/// Issue #1269: only an array that comes in as an argument has an owner that
+/// the call passes on. Updates of any other array can be copied.
+#[test]
+fn updates_of_arrays_in_records_expand_into_hot_loops() {
+    let net = "struct Row { x: F64, y: F64 }
+struct Net { rows: Array[Row], n: Int }
+fn write(net: Net, xs: Array[F64], i: Int) -> Net {
+  let mut rows = net.rows
+  let x = xs[i]
+  rows[i] = Row { x, y: rows[i].y }
+  rows[i] = Row { x: rows[i].x, y: x * 2.0 }
+  Net { rows, n: net.n + 1 }
+}
+fn fill(mut ys: Array[F64], i: Int, x: F64) -> Array[F64] {
+  ys[i] = x
+  ys
+}
+fn joined(mut ys: Array[F64], i: Int, x: F64) -> Array[F64] {
+  if i > 1 { ys = ys.push(x) }
+  ys[i] = x
+  ys
+}
+fn train(start: Net, xs: Array[F64], rounds: Int) -> Net {
+  let mut net = start
+  for r in 0..<rounds { for i in 0..<xs.len() { net = write(net, xs, i) } }
+  net
+}
+fn other(xs: Array[F64]) -> Array[F64] {
+  let mut ys = xs
+  for i in 0..<xs.len() { ys = fill(ys, i, 1.0); ys = joined(ys, i, 2.0) }
+  ys
+}
+fn total(rows: Array[Row]) -> F64 {
+  let mut sum = 0.0
+  for i in 0..<rows.len() { sum += rows[i].x * rows[i].y }
+  sum
+}
+";
+    let (r, p) = reported(net, |_| None);
+    assert_eq!(refused(&r, Some("train"), "array-update", true), 0);
+    assert_eq!(calls(named(&p, "train")), 0);
+    assert_eq!(refused(&r, Some("other"), "array-update", true), 2);
+    let loops = |function: &str| -> u64 {
+        let all = r["functions"].as_array().unwrap().iter();
+        all.filter(|f| f["function"] == function)
+            .filter(|f| f["pass"] == "counted-loop" || f["pass"] == "general-loop")
+            .map(|f| f["accepted"].as_u64().unwrap())
+            .sum()
+    };
+    assert_eq!(loops("total"), 1);
+    assert!(loops("train") >= 1, "{r}");
+    let [spent, limit] = program_budget(&r);
+    assert!(spent <= limit);
+    let run = compare(
+        &format!(
+            "{net}fn main() effects {{ Console }} {{
+  let start = Net {{ rows: [Row {{ x: 0.0, y: 0.0 }}, Row {{ x: 0.0, y: 0.0 }}], n: 0 }}
+  let net = train(start, [1.5, 2.0], 3)
+  println((total(net.rows), total(start.rows), net.n, other([3.0, 4.0])))
+  println(train(start, [1.5, 2.0, 3.0], 1).n)
+}}"
+        ),
+        |_| {},
+    );
+    assert_eq!(run.output, b"(12.5, 0, 6, [2, 2])\n");
+    assert_eq!(run.result.unwrap_err().code, "SHK-R007");
 }
 
 fn program_budget(r: &Value) -> [u64; 2] {

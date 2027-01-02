@@ -165,7 +165,8 @@ impl<'a> Facts<'a> {
         facts
     }
 
-    fn resolve(&self, mut v: ValueId) -> ValueId {
+    /// The value behind parameters that only one edge passes.
+    pub fn resolve(&self, mut v: ValueId) -> ValueId {
         while let Some(&arg) = self.aliases.get(&v) {
             v = arg;
         }

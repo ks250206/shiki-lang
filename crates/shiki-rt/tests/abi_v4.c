@@ -243,23 +243,33 @@ static void selected_options(Frame *f) {
 // The sentinels are outside the view, and equal keys must keep their indices.
 static void tuple_order(void) {
   const int64_t limits[] = {INT64_MIN, INT64_MAX, -1, 0, 1};
+  // Both zeros, and NaNs of each sign and kind, which tie after infinity.
+  const int64_t reals[] = {0, INT64_MIN, fmBits(1.5), fmBits(-INFINITY), fmBits(INFINITY),
+                           INT64_C(0x7ff8000000000000), -1, INT64_C(0x7ff0000000000001)};
   int64_t rows[133][2] = {{0}};
   Desc d = {.storage = ROWS, .stride = 16, .arity = 2, .static_depth = 1,
             .kinds = {INTEGER, INTEGER}, .name = ""};
   Header h = {.desc = &d, .fields = (Slot *)(void *)rows, .len = 133};
   Slot xs = {.kind = ARRAY, .owner = &h, .ptr = rows + 1};
-  assert(seq_int_pairs(xs));
+  assert(seq_scalar_pairs(xs));
   d.kinds[1] = FLOAT64;
-  assert(!seq_int_pairs(xs));
+  assert(seq_scalar_pairs(xs));
+  d.kinds[1] = CHARACTER;
+  assert(!seq_scalar_pairs(xs));
   d.kinds[1] = INTEGER;
   d.name = "Row";
-  assert(!seq_int_pairs(xs));
+  assert(!seq_scalar_pairs(xs));
   d.name = "";
+  for (size_t kinds = 0; kinds < 4; ++kinds)
   for (size_t pattern = 0; pattern < 4; ++pattern) {
+    d.kinds[0] = kinds & 1 ? FLOAT64 : INTEGER;
+    d.kinds[1] = kinds & 2 ? FLOAT64 : INTEGER;
     for (size_t i = 1; i <= 131; ++i) {
       rows[i][0] = pattern == 0 ? limits[i % 5] : pattern == 1 ? (int64_t)(i % 3) : 0;
       rows[i][1] = pattern == 0 ? limits[(i / 5) % 5] : pattern == 1 ? (int64_t)(i % 7)
                  : pattern == 2 ? (int64_t)(i / 4) : 0;
+      if (!pattern && kinds & 1) rows[i][0] = reals[i % 8];
+      if (!pattern && kinds & 2) rows[i][1] = reals[i / 8 % 8];
     }
     const size_t sizes[] = {1, 3, 63, 64, 65, 131};
     for (size_t k = 0; k < sizeof sizes / sizeof *sizes; ++k) {

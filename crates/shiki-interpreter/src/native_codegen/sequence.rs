@@ -18,6 +18,10 @@ pub(super) const HEAP_KEY_DIRECTION: u32 = 0x1130;
 /// the layout of the elements in the result scratch word (`reserved_layout`).
 pub(super) const RESERVE_ARRAY: u32 = 0x1137;
 
+/// `xs.sort_by_key(fn(i) { ys[i] })` (issue #1265). Codegen passes the field
+/// of `ys` in the closure, plus one, in the result scratch word.
+pub(super) const SORTED_BY_LOOKUP: u32 = 0x1138;
+
 /// Trim the C runtime for a single AOT object. Use the same signature
 /// checks as code generation, allowing either option layout. A shared
 /// runtime (including the JIT) still builds every kernel by default.
@@ -48,6 +52,8 @@ pub fn sequence_defines(p: &Program<Function>) -> String {
         ("JSON_QUOTE", 0x1134..=0x1134),
         ("REGEX_GROUPS", 0x1135..=0x1135),
         ("RESERVE", 0x1136..=0x1137),
+        ("SORTED_BY_LOOKUP", 0x1138..=0x1138),
+        ("REGEX_SPAN", 0x1139..=0x1139),
     ] {
         if used.range(codes).next().is_none() {
             prefix.push_str(&format!("#define SHIKI_NO_{name} 1\n"));
@@ -155,6 +161,15 @@ pub(super) fn kernel(p: &Program<Function>, f: &Function, option_repr: bool) -> 
     let op = match (name, params.as_slice()) {
         ("array_sorted", [IrTy::Array(_)]) if *params[0] == s.result => 1,
         ("sort_keyed", [IrTy::Array(_), IrTy::Array(_)]) if *params[0] == s.result => 2,
+        // Other closures keep the portable loop, so do not select a kernel
+        // (which also rules out a direct call) for a program without these.
+        ("array_sort_by_key", [IrTy::Array(item), key])
+            if **item == IrTy::Int
+                && *params[0] == s.result
+                && p.functions.iter().any(|g| lookup_key(g, key).is_some()) =>
+        {
+            return Some(SORTED_BY_LOOKUP);
+        }
         ("array_reverse", [IrTy::Array(_)]) if *params[0] == s.result => 3,
         ("array_unique", [IrTy::Array(_)]) if *params[0] == s.result => 41,
         ("unique_keyed", [IrTy::Array(_), IrTy::Array(_)]) if *params[0] == s.result => 42,
@@ -338,6 +353,36 @@ pub(super) fn heap_key(f: &Function, ty: &IrTy) -> Option<i64> {
         },
         _ => None,
     }
+}
+
+/// The captured array of a closure whose whole body is `ys[i]`, as its field
+/// plus one. Like `heap_key`, this is selected by the closure id at run time.
+pub(super) fn lookup_key(f: &Function, ty: &IrTy) -> Option<i64> {
+    use ir::core::{Exit, LiftedKind, Op};
+    let IrTy::Function(args, key, effects) = ty else {
+        return None;
+    };
+    let [b] = f.blocks.as_slice() else {
+        return None;
+    };
+    let ([env, item], [ys, out]) = (b.params.as_slice(), b.instructions.as_slice()) else {
+        return None;
+    };
+    let (Op::Capture(from, field), Op::Index(array, at)) = (&ys.op, &out.op) else {
+        return None;
+    };
+    (f.lifted == Some(LiftedKind::Lambda)
+        && b.unwind.is_none()
+        && f.inline_path(0).is_empty()
+        && args.as_slice() == [IrTy::Int]
+        && item.ty == IrTy::Int
+        && f.signature.result == **key
+        && matches!(&ys.result.ty, IrTy::Array(e) if e == key)
+        && *effects == Default::default()
+        && f.signature.effects == Default::default()
+        && (*from, *array, *at) == (env.id, ys.result.id, item.id)
+        && matches!(b.terminator.as_ref()?.kind, Exit::Return(x) if x == out.result.id))
+    .then_some(i64::try_from(field.0).ok()?.checked_add(1)?)
 }
 
 /// Whether the order of `item`, which the constructors of an unkeyed heap give
@@ -651,6 +696,43 @@ mod tests {
             "let _ = a.k + 1; if a.k < b.k { -1 } else if a.k > b.k { 1 } else { 0 }",
         ] {
             assert_eq!(descriptor(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn lookup_key_accepts_only_an_index_into_a_capture() {
+        let descriptor = |ty: &str, key: &str, body: &str| {
+            let src = format!(
+                "fn key(ys: Array[{ty}], n: Int, zs: Array[{ty}]) -> fn(Int) -> {key} {{ fn(i: Int) {{ {body} }} }}
+                 fn main() {{ let _ = key([], 0, []) }}"
+            );
+            let ast = shiki_syntax::parse(&src).unwrap();
+            let checked = crate::check(&ast).unwrap();
+            let p = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
+            let key = p
+                .functions
+                .iter()
+                .find(|f| f.signature.item.name == "key")
+                .unwrap();
+            let lambda = p.functions.iter().find(|f| f.lifted.is_some()).unwrap();
+            lookup_key(lambda, &key.signature.result)
+        };
+        for ty in ["Int", "F64", "String", "(Int, F64)", "Array[Int]"] {
+            assert_eq!(descriptor(ty, ty, "ys[i]"), Some(1), "{ty}");
+        }
+        for body in [
+            "i",
+            "ys[0]",
+            "ys[n]",
+            "ys[i + 1]",
+            "ys[ys[i]]",
+            "ys[i] + 1",
+            "if i < n { ys[i] } else { zs[i] }",
+            "let _ = zs[i]; ys[i]",
+            "let _ = n / i; ys[i]",
+            "assert i > 0; ys[i]",
+        ] {
+            assert_eq!(descriptor("Int", "Int", body), None, "{body}");
         }
     }
 }

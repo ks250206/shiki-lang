@@ -185,7 +185,9 @@ static int leaf_index(Counts *counts, Hamt *leaf, Slot key, size_t *at) {
 // Column encoding is independent of probing, ordering and HAMT promotion.
 // The hash of a removed row is zero, which no key has. Its bucket keeps the
 // row number, and a new key takes over both.
-enum { FLAT_EMPTY = 128, FLAT_DELETED = 129, FLAT_SLOT = 256 };
+// FLAT_GROUP more control bytes repeat the first ones, in a table of eight
+// twice. A group can then start at every bucket and needs no wrap-around.
+enum { FLAT_EMPTY = 128, FLAT_DELETED = 129, FLAT_SLOT = 256, FLAT_GROUP = 16 };
 typedef struct { Header *owner; const void *ptr; size_t len; } FlatText;
 typedef struct { U kind, stride; unsigned char *data; } FlatColumn;
 typedef struct {
@@ -262,8 +264,9 @@ static Flat *flat_alloc(Counts *counts, size_t cap, U keys, U values) {
   size_t key = (flat_width(keys) + 7) & ~(size_t)7;
   size_t stride = sizeof(uint64_t) + key + (values == BOOLEAN ? 0 : flat_width(values));
   size_t rows = flat_rows(cap);
-  if (rows > (SIZE_MAX - sizeof(Flat)) / (stride + 7)) return NULL;
-  size_t bytes = sizeof(Flat) + rows * stride + cap * (sizeof(U) + 1) + (values == BOOLEAN ? rows : 0);
+  if (rows > (SIZE_MAX - sizeof(Flat) - FLAT_GROUP) / (stride + 7)) return NULL;
+  size_t bytes = sizeof(Flat) + rows * stride + cap * (sizeof(U) + 1) + FLAT_GROUP +
+                 (values == BOOLEAN ? rows : 0);
   Flat *a = rt_malloc(counts, bytes);
   if (!a) return NULL;
   if (counts) counts->payload_bytes += bytes;
@@ -271,20 +274,97 @@ static Flat *flat_alloc(Counts *counts, size_t cap, U keys, U values) {
   unsigned char *data = (unsigned char *)(a + 1);
   a->rows = (U *)(void *)(data + rows * stride);
   a->ctrl = (unsigned char *)(a->rows + cap);
-  memset(a->ctrl, FLAT_EMPTY, cap);
+  memset(a->ctrl, FLAT_EMPTY, cap + FLAT_GROUP);
   a->hashes = (FlatColumn){INTEGER, (U)stride, data};
   a->keys = (FlatColumn){keys, (U)stride, data + sizeof(uint64_t)};
-  a->values = values == BOOLEAN ? (FlatColumn){BOOLEAN, 1, a->ctrl + cap}
+  a->values = values == BOOLEAN ? (FlatColumn){BOOLEAN, 1, a->ctrl + cap + FLAT_GROUP}
                                 : (FlatColumn){values, (U)stride, a->keys.data + key};
   return a;
 }
 
 static unsigned char h2(uint64_t hash) { return (unsigned char)(hash >> 57); }
+// Every write of a control byte also writes its copies after the table.
+static RT_INLINE void flat_mark(Flat *a, size_t i, unsigned char c) {
+  a->ctrl[i] = c;
+  for (; i < FLAT_GROUP; i += a->capacity) a->ctrl[a->capacity + i] = c;
+}
+
+// Sixteen control bytes at once with the baseline ISA: SSE2 on x86, NEON on
+// arm64. Bit k of a mask is about byte k. Other targets, and
+// -DSHIKI_RT_DISABLE_SIMD, visit the same buckets in the same order one by one.
+#if !defined(SHIKI_RT_DISABLE_SIMD)
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLAT_SIMD 1
+typedef __m128i FlatGroup;
+static RT_INLINE FlatGroup group_load(const unsigned char *p) {
+  return _mm_loadu_si128((const __m128i *)(const void *)p);
+}
+static RT_INLINE uint32_t group_match(FlatGroup g, unsigned char c) {
+  return (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(g, _mm_set1_epi8((char)c)));
+}
+// The buckets without an entry. No H2 has the high bit.
+static RT_INLINE uint32_t group_vacant(FlatGroup g) { return (uint32_t)_mm_movemask_epi8(g); }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define FLAT_SIMD 1
+typedef uint8x16_t FlatGroup;
+static RT_INLINE FlatGroup group_load(const unsigned char *p) { return vld1q_u8(p); }
+static RT_INLINE uint32_t group_mask(uint8x16_t lanes) {
+  static const uint8_t weights[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+  uint8x16_t bits = vandq_u8(lanes, vld1q_u8(weights));
+  return (uint32_t)vaddv_u8(vget_low_u8(bits)) | (uint32_t)vaddv_u8(vget_high_u8(bits)) << 8;
+}
+static RT_INLINE uint32_t group_match(FlatGroup g, unsigned char c) {
+  return group_mask(vceqq_u8(g, vdupq_n_u8(c)));
+}
+static RT_INLINE uint32_t group_vacant(FlatGroup g) {
+  return group_mask(vcgeq_u8(g, vdupq_n_u8(FLAT_EMPTY)));
+}
+#endif
+#endif
+#ifdef FLAT_SIMD
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+static RT_INLINE size_t first_lane(uint32_t mask) {
+#if defined(__GNUC__) || defined(__clang__)
+  return (size_t)__builtin_ctz(mask);
+#elif defined(_MSC_VER)
+  unsigned long k;
+  _BitScanForward(&k, mask);
+  return k;
+#else
+  size_t k = 0;
+  while (!(mask >> k & 1)) ++k;
+  return k;
+#endif
+}
+#endif
 
 // Never place an entry at displacement >= this limit, even while rebuilding.
 // A lookup can then report a miss at the bound without mutating a snapshot.
 // A writer that runs out of probes switches to the persistent trie.
 enum { FLAT_PROBES = 1024 };
+
+// Whether bucket `i`, which has the right H2, holds the key. Negative if the
+// comparison fails. Only the two common kinds of key stay in the probe loop.
+static RT_NOINLINE int flat_compare(Counts *counts, const Flat *a, const Slot *key, size_t row) {
+  int64_t cmp;
+  if (!equal_key(counts, flat_read(a->keys, row), *key, &cmp)) return -1;
+  return !cmp;
+}
+static RT_INLINE int flat_holds(Counts *counts, const Flat *a, uint64_t hash, const Slot *key, size_t i) {
+  size_t row = a->rows[i];
+  if (flat_hash(a, row) != hash) return 0;
+  const void *p = flat_cell(a->keys, row);
+  if (a->keys.kind == INTEGER && key->kind == INTEGER) return *(const int64_t *)p == key->word;
+  if (a->keys.kind == TEXT && key->kind == TEXT) {
+    const FlatText *s = p;
+    return s->len == key->u.len && equal_text(s->ptr, key->ptr, s->len);
+  }
+  return flat_compare(counts, a, key, row);
+}
 
 // Reusing the first tombstone before checking the rest of the cluster
 // would insert duplicate keys.
@@ -292,6 +372,33 @@ enum { FLAT_PROBES = 1024 };
 static int flat_find(Counts *counts, const Flat *a, uint64_t hash, const Slot *key, size_t *at) {
   size_t mask = a->capacity - 1, deleted = SIZE_MAX, i = hash & mask;
   const unsigned char tag = h2(hash);
+#ifdef FLAT_SIMD
+  // FLAT_PROBES is a multiple of a group, so both loops stop at the same
+  // bucket. A table always has an empty one, and nothing after the first of
+  // them counts. Thus a table of eight never reaches its own copies.
+  for (size_t n = 0; n < FLAT_PROBES; i = (i + FLAT_GROUP) & mask, n += FLAT_GROUP) {
+    FlatGroup g = group_load(a->ctrl + i);
+    uint32_t match = group_match(g, tag), vacant = group_vacant(g), empty = 0;
+    if (vacant) {
+      empty = group_match(g, FLAT_EMPTY);
+      uint32_t before = (empty & (0u - empty)) - 1; // all lanes without one
+      match &= before;
+      vacant &= before;
+    }
+    for (; match; match &= match - 1) {
+      size_t j = (i + first_lane(match)) & mask;
+      int found = flat_holds(counts, a, hash, key, j);
+      if (!found) continue;
+      if (found > 0) *at = j;
+      return found;
+    }
+    if (vacant && deleted == SIZE_MAX) deleted = (i + first_lane(vacant)) & mask;
+    if (empty) {
+      *at = deleted == SIZE_MAX ? (i + first_lane(empty)) & mask : deleted;
+      return 0;
+    }
+  }
+#else
   for (size_t n = 0; n < FLAT_PROBES; i = (i + 1) & mask, ++n) {
     unsigned char c = a->ctrl[i];
     if (c == FLAT_EMPTY) {
@@ -299,34 +406,34 @@ static int flat_find(Counts *counts, const Flat *a, uint64_t hash, const Slot *k
       return 0;
     }
     if (c == FLAT_DELETED && deleted == SIZE_MAX) deleted = i;
-    if (c != tag || flat_hash(a, a->rows[i]) != hash) continue;
-    const void *p = flat_cell(a->keys, a->rows[i]);
-    if (a->keys.kind == INTEGER && key->kind == INTEGER) {
-      if (*(const int64_t *)p != key->word) continue;
-    } else if (a->keys.kind == TEXT && key->kind == TEXT) {
-      const FlatText *s = p;
-      if (s->len != key->u.len || !equal_text(s->ptr, key->ptr, s->len)) continue;
-    } else {
-      int64_t cmp;
-      if (!equal_key(counts, flat_read(a->keys, a->rows[i]), *key, &cmp)) return -1;
-      if (cmp) continue;
-    }
-    *at = i;
-    return 1;
+    if (c != tag) continue;
+    int found = flat_holds(counts, a, hash, key, i);
+    if (!found) continue;
+    if (found > 0) *at = i;
+    return found;
   }
+#endif
   *at = SIZE_MAX;
   return 0;
 }
 static size_t flat_empty(Flat *a, uint64_t hash) {
   size_t mask = a->capacity - 1, i = hash & mask;
+#ifdef FLAT_SIMD
+  for (size_t n = 0; n < FLAT_PROBES; n += FLAT_GROUP, i = (i + FLAT_GROUP) & mask) {
+    uint32_t vacant = group_vacant(group_load(a->ctrl + i));
+    if (vacant) return (i + first_lane(vacant)) & mask;
+  }
+#else
   for (size_t n = 0; n < FLAT_PROBES; ++n, i = (i + 1) & mask)
     if (a->ctrl[i] >= FLAT_EMPTY) return i;
+#endif
   return SIZE_MAX;
 }
+typedef char check_flat_group[FLAT_PROBES % FLAT_GROUP == 0 ? 1 : -1];
 // Returns the row for the value.
 static size_t flat_insert(Flat *a, size_t i, uint64_t hash, Slot key) {
   if (a->ctrl[i] == FLAT_EMPTY) a->rows[i] = (U)a->used++;
-  a->ctrl[i] = h2(hash);
+  flat_mark(a, i, h2(hash));
   size_t row = a->rows[i];
   *(uint64_t *)flat_cell(a->hashes, row) = hash;
   flat_write(a->keys, row, key);
@@ -395,7 +502,7 @@ static MAP_RARE Flat *flat_rebuild(Counts *counts, Flat *a, size_t cap, U keys, 
   b->depths = a->depths;
   int same = keys == a->keys.kind && values == a->values.kind;
   if (!rehash) {
-    memcpy(b->ctrl, a->ctrl, cap);
+    memcpy(b->ctrl, a->ctrl, cap + FLAT_GROUP);
     memcpy(b->rows, a->rows, cap * sizeof(U));
   }
   for (size_t i = 0; i < a->used; ++i) {
@@ -408,7 +515,7 @@ static MAP_RARE Flat *flat_rebuild(Counts *counts, Flat *a, size_t cap, U keys, 
         free(b); // Entries and depths still belong to a.
         return NULL;
       }
-      b->ctrl[j] = h2(hash);
+      flat_mark(b, j, h2(hash));
       b->rows[j] = (U)b->used;
     }
     size_t row = b->used++;
@@ -522,7 +629,7 @@ static RT_HOT int flat_edit(Frame *f, Table *t, uint64_t hash, const Slot *key, 
   Slot old = found ? flat_read(a->values, row) : (Slot){0};
   if (remove) {
     Slot stored = flat_read(a->keys, row);
-    a->ctrl[i] = FLAT_DELETED;
+    flat_mark(a, i, FLAT_DELETED);
     *(uint64_t *)flat_cell(a->hashes, row) = 0;
     --t->count;
     refresh_ends(f->counts, t, row);
@@ -1327,8 +1434,9 @@ static int get_general(Frame *f, Slot *source, int taken, Slot key, int repr, Sl
 
 // Scalars in a flat table: nothing to retain, move or measure.
 static RT_HOT int get_probed(Frame *f, Slot *source, int taken, const Slot *key, int repr, Slot *probe, Slot *out) {
-  if (repr == 64 + 32 || repr == 64 + 35 || repr == 64 + 36) {
-    const Slot *root = source->owner->fields;
+  int through = repr >= 64, form = repr - 64 * through;
+  if (form == 32 || form == 35 || form == 36) {
+    const Slot *root = through ? source->owner->fields : source;
     Flat *a = hashed(*root) && !root->ptr ? flat_of((Table *)root->owner) : NULL;
     if (a && a->values.kind != FLAT_SLOT) {
       uint64_t hash;
@@ -1342,14 +1450,14 @@ static RT_HOT int get_probed(Frame *f, Slot *source, int taken, const Slot *key,
       }
       if (found < 0) return 0;
       Slot value = found ? flat_read(a->values, a->rows[at]) : (Slot){0};
-      if (repr == 64 + 36) {
+      if (form == 36) {
         *out = value;
         return found ? 1 : 2; // The caller supplies the default only on a miss.
       }
-      *out = repr == 64 + 35 ? (Slot){.kind = BOOLEAN, .word = found}
-                             : (Slot){.kind = found ? INLINE : TAG, .word = found,
-                                      .ptr = found ? "Some" : "None", .inner = value.kind,
-                                      .u.len = (size_t)value.word};
+      *out = form == 35 ? (Slot){.kind = BOOLEAN, .word = found}
+                        : (Slot){.kind = found ? INLINE : TAG, .word = found,
+                                 .ptr = found ? "Some" : "None", .inner = value.kind,
+                                 .u.len = (size_t)value.word};
       return 1;
     }
   }

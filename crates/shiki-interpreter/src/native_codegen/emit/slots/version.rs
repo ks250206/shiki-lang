@@ -244,7 +244,7 @@ const MAX_BLOCKS: usize = 8;
 const MAX_JOINS: usize = 2;
 const MAX_OPS: usize = 96;
 const MAX_BUFFERS: usize = 8;
-pub(super) const MAX_COPIES: usize = 6;
+pub(super) const MAX_COPIES: usize = 8;
 pub(super) const FUNCTION_BUDGET: usize = 256;
 
 /// What one copy takes from [`FUNCTION_BUDGET`], for either kind of loop:
@@ -612,7 +612,7 @@ fn candidate(
         let exit = &f.blocks[next].terminator.as_ref().unwrap().kind;
         let Exit::Jump(edge) = exit else {
             // Enum switches use the exclusive, unit-stride length proof.
-            // Inclusive loops need the Bool-specific guards below.
+            // The guards of an inclusive bound are only in the loops below.
             return match exit {
                 Exit::Switch { .. } => (proofs.enabled
                     && matches!(cmp.op, Op::Compare(ir::core::Compare::Lt, ..)))
@@ -968,13 +968,6 @@ fn candidate(
     {
         return Err("boxed-loop-state");
     }
-    if arrays.inclusive_stride.is_some()
-        && (targets.len() != 1
-            || arrays.lanes.len() != 1
-            || !matches!(arrays.lanes.values().next(), Some(Lane::Bool)))
-    {
-        return Err("inclusive-bound");
-    }
     let original = targets.is_empty()
         && arrays.lanes.len() == 1
         && l.array.is_some_and(|a| arrays.lanes.contains_key(&a));
@@ -1157,6 +1150,9 @@ pub(super) struct Buffer {
 #[derive(Clone, Default)]
 pub(super) struct Promotion {
     pub buffers: BTreeMap<ValueId, Buffer>,
+    /// Each read takes the data pointer and the length from the array itself. The
+    /// guards then only vouch for the layout, see [`invariant`].
+    pub reload: bool,
     /// Names of an array whose reference stays in the Slot of another value
     /// throughout this copy (see [`general`]).
     pub names: BTreeMap<ValueId, ValueId>,

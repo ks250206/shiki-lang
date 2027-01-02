@@ -189,6 +189,35 @@ pub(crate) fn accept_in(pass: Pass, id: usize) {
     accept(pass);
 }
 
+/// Return to one site in function `id` that `pass` refused before, and forget
+/// this refusal. All of it has to match: other sites may have the same subject.
+pub(crate) fn overturn(pass: Pass, id: usize, reason: Reason, looped: bool, subject: &str) {
+    with(|r| {
+        r.current.insert(pass, id);
+    });
+    update(pass, |e| {
+        let site = (reason, subject.to_owned(), looped);
+        debug_assert!(e.refused.contains_key(&site), "{site:?}");
+        if let Some(n) = e.refused.get_mut(&site) {
+            *n -= 1;
+            if *n == 0 {
+                e.refused.remove(&site);
+            }
+        }
+    });
+}
+
+/// Return to function `id`, and forget what `pass` refused there for the
+/// chosen subjects.
+pub(crate) fn retract(pass: Pass, id: usize, chosen: impl Fn(&str) -> bool) {
+    with(|r| {
+        r.current.insert(pass, id);
+    });
+    update(pass, |e| {
+        e.refused.retain(|(_, subject, _), _| !chosen(subject))
+    });
+}
+
 /// Forget what succeeded in all functions, because `pass` starts over.
 pub(crate) fn withdraw(pass: Pass) {
     with(|r| {
@@ -753,6 +782,89 @@ fn main() { assert turn(Pair { a: 1, b: 2 }, 3).a == 2 }
         let site = site.flat_map(|f| f["refusals"].as_array().unwrap());
         let site = site.clone().find(|r| r["reason"] == "forward-branch");
         assert_eq!(site.unwrap()["loop"], true);
+    }
+
+    /// An inclusive bound takes any number and kind of arrays (#1264).
+    #[test]
+    fn inclusive_loops_have_counted_copies() {
+        for (body, step, copied) in [
+            ("a[m] = 0", "step", true),
+            ("s += a[m]", "step", true),
+            ("a[m] = b[m] + s", "step", true),
+            ("x[m] = x[m] + 0.5", "2", true),
+            // The bound and the step have to stay the same.
+            ("a[m] = 0", "s", false),
+        ] {
+            let src = format!(
+                "fn run(mut a: Array[Int], b: Array[Int], mut x: Array[F64], n: Int, step: Int) -> Int {{
+                    let mut s = 1
+                    let mut m = 0
+                    while m <= n {{
+                        {body}
+                        m += {step}
+                        s = s ^ m
+                    }}
+                    s + a.len() + b.len() + x.len()
+                }}
+                fn main() {{ assert run([1, 2], [3, 4], [0.5, 1.5], 1, 1) > 0 }}"
+            );
+            let r = report(&src);
+            let found = accepted(&r, "counted-loop", "run");
+            assert_eq!(found, u64::from(copied), "{body}: {r}");
+            assert_eq!(count(&r, "counted-loop", "run", "inclusive-bound"), 0);
+        }
+    }
+
+    /// A loop with a String, a call or a push keeps the arrays it only reads. The
+    /// refusals of the rest do not change.
+    #[test]
+    fn a_loop_with_boxed_state_has_a_copy_for_its_invariant_arrays() {
+        let run = |body: &str| {
+            let src = format!(
+                "fn run(a: Array[Int], mut w: Array[Int], f: fn(Int) -> Int) -> String {{
+                    let mut log = \"\"
+                    let mut i = 0
+                    while i < 4 {{
+                        {body}
+                        i += f(i)
+                    }}
+                    log + w.len().to_string()
+                }}
+                fn main() {{ assert run([1, 2, 3, 4], [5, 6, 7, 8], fn(i) {{ 1 }}) != \"\" }}"
+            );
+            let r = report(&src);
+            let all = r["functions"].as_array().unwrap().iter();
+            let all = all.filter(|f| f["pass"] == "general-loop" && f["function"] == "run");
+            let all = all.flat_map(|f| f["refusals"].as_array().unwrap());
+            let all = all.map(|r| r["reason"].as_str().unwrap().to_owned());
+            (accepted(&r, "general-loop", "run"), all.collect::<Vec<_>>())
+        };
+        let refused = |reason: &str| (0, vec![reason.to_owned()]);
+        assert_eq!(run("log += a[i].to_string()"), (1, vec![]));
+        assert_eq!(run("log += a[i].to_string()\n w[i] = 0"), (1, vec![]));
+        assert_eq!(run("log += a[i].to_string()\n w = w.push(i)"), (1, vec![]));
+        // No copy keeps an array that the loop changes.
+        let changed = "log += w[i].to_string()\n w[i] = 0";
+        assert_eq!(run(changed), refused("boxed-loop-state"));
+        let pushed = "log += w[i].to_string()\n w = w.push(i)";
+        assert_eq!(run(pushed), refused("boxed-loop-state"));
+    }
+
+    /// Eight loops of one function may have a copy (#1264).
+    #[test]
+    fn a_function_has_a_limited_number_of_copies() {
+        let one = "for i in 0..<a.len() { s = (s * 3 + a[i]) % 997 }\n";
+        for (loops, accept) in [(7, 7), (8, 8), (10, 8)] {
+            let src = format!(
+                "fn run(a: Array[Int]) -> Int {{ let mut s = 0\n {} s }}
+                fn main() {{ assert run([1, 2]) > 0 }}",
+                one.repeat(loops)
+            );
+            let r = report(&src);
+            assert_eq!(accepted(&r, "counted-loop", "run"), accept, "{r}");
+            let refused = count(&r, "counted-loop", "run", "copy-limit");
+            assert_eq!(refused, loops as u64 - accept, "{r}");
+        }
     }
 
     /// A loop over `names` with `arms` conditional stores and `ops` additions.

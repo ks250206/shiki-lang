@@ -5,6 +5,7 @@
 //! and again after each individual enabled pass. Passes preserve evaluation
 //! order, untaken-branch non-preemption, `MayTrap(Semantic)` failures and
 //! spans, and `Effectful` operations (ADR 0258).
+mod accumulate;
 pub mod bounds;
 pub mod const_fold;
 pub(crate) mod cse;
@@ -14,7 +15,7 @@ mod enum_mask;
 mod escape;
 mod field_hoist;
 pub mod fusion;
-mod inline;
+pub(crate) mod inline;
 pub mod metrics;
 #[cfg(not(target_family = "wasm"))]
 pub mod range;
@@ -23,6 +24,7 @@ mod row_hoist;
 mod rows;
 mod scalar_calls;
 mod sroa;
+mod store_fuse;
 mod tco;
 
 pub use const_fold::fold_constants;
@@ -448,6 +450,7 @@ pub fn verify_jit<'p>(
     scalar_calls::run(program);
     verify_native(program, config)?;
     if config.rc_elision {
+        store_fuse::run(program);
         row_hoist::run(program);
         cse::run(program);
     }
@@ -611,6 +614,9 @@ fn expand_and_verify<'p>(
     let (_, folded) = verify_native_counted(program, &remaining)?;
     for f in &mut program.functions {
         sroa::native::run(f, &program.adts);
+    }
+    if config.rc_elision && store_fuse::run(program) {
+        verify(program)?;
     }
     // Only the ownership passes of the native plan make a row exclusive.
     if config.rc_elision && row_hoist::run(program) {
@@ -997,6 +1003,7 @@ pub(crate) fn visit_exit_values_mut(exit: &mut Exit, mut f: impl FnMut(&mut Valu
 pub(crate) struct FunctionMeta {
     pub signature: crate::ir::Signature,
     direct_lambda: bool,
+    tail_calls: bool,
     inline_paths: Vec<Vec<crate::ir::FnId>>,
     pub lifted: Option<core::LiftedKind>,
     pub declaration: Option<(crate::ir::TraitId, usize)>,
@@ -1009,6 +1016,7 @@ impl FunctionMeta {
         Self {
             signature: function.signature.clone(),
             direct_lambda: function.direct_lambda,
+            tail_calls: function.tail_calls,
             inline_paths: function.inline_paths.clone(),
             lifted: function.lifted,
             declaration: function.declaration,
@@ -1021,6 +1029,7 @@ impl FunctionMeta {
 pub(crate) fn rebuild_function(meta: FunctionMeta, blocks: Vec<BasicBlock>) -> core::Function {
     let mut out = core::Function::new(meta.signature);
     out.direct_lambda = meta.direct_lambda;
+    out.tail_calls = meta.tail_calls;
     out.inline_paths = meta.inline_paths;
     out.lifted = meta.lifted;
     out.declaration = meta.declaration;

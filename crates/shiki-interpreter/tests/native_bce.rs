@@ -252,7 +252,8 @@ fn cleanup_paths_run_with_proven_loops() {
     let (legacy, shapes) = parity(ok);
     assert!(legacy.is_none());
     let [(_, elided), _] = &shapes;
-    assert_eq!(*elided, (1, 1), "{shapes:?}");
+    // The loop has a copy with a buffer in registers (#1264), proven like it.
+    assert_eq!(*elided, (2, 2), "{shapes:?}");
     let bad = "fn run(a: Array[Int], b: Array[Int]) -> Int effects { Console } { let mut s = 0\n for i in 0..<a.len() { defer { println(i) }\n s = s + b[i] }\n s }\nfn main() effects { Console } { println(run([1, 2, 3], [4])) }\n";
     let (legacy, shapes) = parity(bad);
     assert_eq!(legacy.unwrap().code, "SHK-R007");
@@ -742,12 +743,13 @@ fn string_bytes_keep_their_check_beside_a_proven_index() {
             }
             assert_eq!(
                 jit.elided_checks(),
-                if disable == "none" { (1, 1) } else { (0, 0) }
+                if disable == "none" { (2, 2) } else { (0, 0) }
             );
             shapes.push(shape(jit.clif()));
         }
-        // The byte read keeps its comparison, the Index loses its own.
-        assert_eq!(shapes[0].ops["icmp uge"], 1);
+        // The byte read keeps its comparison, the Index loses its own. So it is
+        // in the copy for the read-only array (#1264), which `bce` also makes.
+        assert_eq!(shapes[0].ops["icmp uge"], 2);
         assert_eq!(shapes[1].ops["icmp uge"], 2);
     }
 }
@@ -767,10 +769,8 @@ fn byte_length_covers_utf8_bytes_only() {
                 jit.call(jit.function("main").unwrap(), None).unwrap(),
                 Literal::Int(text.len() as i64)
             );
-            assert_eq!(
-                shape(jit.clif()).ops["icmp uge"],
-                if mode == "none" { 1 } else { 2 }
-            );
+            // One in the loop and one in its copy, or both checks of the loop.
+            assert_eq!(shape(jit.clif()).ops["icmp uge"], 2);
         }
     }
 }

@@ -30,6 +30,10 @@ pub struct Function {
     /// block. Empty for unexpanded functions. Never accepted from a bridge.
     #[serde(skip)]
     pub(crate) inline_paths: Vec<Vec<FnId>>,
+    /// Native emitters only (ADR 0281, #1266). Direct calls without effects
+    /// may remain beside the tail edge. Never accepted from a bridge.
+    #[serde(skip)]
+    pub(crate) tail_calls: bool,
     next_value: usize,
 }
 
@@ -399,6 +403,7 @@ impl Function {
             declaration: None,
             next_value: 0,
             inline_paths: Vec::new(),
+            tail_calls: false,
             direct_lambda: false,
             lifted: None,
             captures: vec![],

@@ -188,6 +188,70 @@ pub(super) fn analyze(
     stores
 }
 
+/// The elements whose references go back unchanged to where they came from, in
+/// an update of their scalars. `a[i].x = v` reads every other field of `a[i]`
+/// for the new element, so that the update can neither free nor copy what the
+/// references show. Such an element needs no reference of its own: the array
+/// holds it until the update.
+pub(super) fn returned(p: &Program<Function>, f: &Function) -> BTreeSet<ValueId> {
+    let all = || f.blocks.iter().flat_map(|b| &b.instructions);
+    let mut out = BTreeSet::new();
+    let sites = f.blocks.iter().flat_map(|b| b.instructions.windows(2));
+    let sites: Vec<_> = sites
+        .filter_map(|pair| match (&pair[0].op, &pair[1].op) {
+            (
+                Op::Record(fields),
+                &Op::Update {
+                    source,
+                    index,
+                    value,
+                },
+            ) if value == pair[0].result.id => {
+                let row = Row::layout(p, &pair[0].result.ty, true)?;
+                (row.refs != 0).then_some((row, fields, source, index, value))
+            }
+            _ => None,
+        })
+        .collect();
+    if sites.is_empty() {
+        return out;
+    }
+    let defs: BTreeMap<_, _> = all().map(|i| (i.result.id, &i.op)).collect();
+    let mut uses = BTreeMap::new();
+    // Something other than a projection sees these.
+    let mut whole = BTreeSet::new();
+    for b in &f.blocks {
+        let operands = b.instructions.iter().flat_map(|i| {
+            let field = matches!(i.op, Op::Field(..));
+            let used = ir::seq::operands(&i.op);
+            used.into_iter().map(move |v| (v, field))
+        });
+        let exits = ir::seq::exit_uses(&b.terminator.as_ref().unwrap().kind);
+        for (v, field) in operands.chain(exits.into_iter().map(|v| (v, false))) {
+            *uses.entry(v).or_insert(0usize) += 1;
+            if !field {
+                whole.insert(v);
+            }
+        }
+    }
+    for (row, fields, source, index, value) in sites {
+        let owners = fields.iter().filter(|(k, _)| row.owns(k.0));
+        let mut homes = owners.map(|&(k, v)| match defs.get(&v) {
+            Some(&&Op::Field(x, from)) if from == k && uses[&v] == 1 => Some(x),
+            _ => None,
+        });
+        if let Some(Some(x)) = homes.next()
+            && homes.all(|home| home == Some(x))
+            && uses[&value] == 1
+            && !whole.contains(&x)
+            && matches!(defs.get(&x), Some(&&Op::Index(a, at)) if (a, at) == (source, index))
+        {
+            out.insert(x);
+        }
+    }
+    out
+}
+
 /// The registers of a row without owners, tuples included. Such an element
 /// needs no reference count and has the same depth as every other one.
 fn append(

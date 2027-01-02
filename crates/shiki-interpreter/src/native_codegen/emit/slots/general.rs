@@ -135,7 +135,8 @@ pub(super) struct Context<'a> {
 
 /// `budget` is what the `counted` copies have left, `module` what the large
 /// copies of earlier functions have left, and `taken` holds the blocks of the
-/// loops which are already specialized.
+/// loops which are already specialized. The second result tells why each other
+/// loop has no copy.
 pub(super) fn analyze(
     x: &Context<'_>,
     b: &mut FunctionBuilder<'_>,
@@ -144,8 +145,9 @@ pub(super) fn analyze(
     counted: usize,
     taken: impl Fn(usize) -> bool,
     need: impl Fn(&BTreeSet<usize>) -> Option<hoist::Need>,
-) -> BTreeMap<usize, Region> {
+) -> (BTreeMap<usize, Region>, BTreeMap<usize, Reason>) {
     let mut found = BTreeMap::new();
+    let refused = std::cell::RefCell::new(BTreeMap::new());
     let indexed = |i: &Instruction| matches!(i.op, Op::Index(..) | Op::Update { .. });
     if !x
         .f
@@ -154,7 +156,7 @@ pub(super) fn analyze(
         .any(|b| b.instructions.iter().any(indexed))
     {
         version::refuse_all(x.f, Pass::GeneralLoop, "no-array-access", &taken);
-        return found;
+        return Default::default();
     }
     // Core may keep blocks that no path reaches, with edges into a loop. They
     // never run, and the walk in `candidate` does not visit them.
@@ -163,7 +165,9 @@ pub(super) fn analyze(
     for from in &mut preds {
         from.retain(|b| reachable.contains(b));
     }
-    let refuse = |header, reason| version::refuse(x.f, Pass::GeneralLoop, header, reason);
+    let refuse = |header, reason| {
+        refused.borrow_mut().insert(header, reason);
+    };
     let mut loops = natural_loops(&preds, x.polled, MAX_LOOP, refuse);
     // Prefer the outermost loop: its guard runs least often. Two natural
     // loops are nested or disjoint, so an accepted one covers all inside.
@@ -180,9 +184,6 @@ pub(super) fn analyze(
             continue;
         }
         if counted + found.len() == version::MAX_COPIES {
-            if !refusal::enabled() {
-                break;
-            }
             refuse(header, "copy-limit");
             continue;
         }
@@ -282,7 +283,7 @@ pub(super) fn analyze(
             },
         );
     }
-    found
+    (found, refused.into_inner())
 }
 
 /// The natural loops of at most `most` blocks, by header. `refuse` learns why
@@ -371,18 +372,27 @@ fn select(
         if !body.contains(&header) {
             return Err(reason);
         }
-        let next = |b: usize| crate::ir::successors(&x.f.blocks[b]).into_iter();
-        let entered = within(&body, [header], |b| next(b).map(|t| t.0).collect());
-        let latches = preds[header].iter().copied();
-        let latches: Vec<_> = latches.filter(|b| entered.contains(b)).collect();
-        if latches.is_empty() {
-            return Err(reason);
-        }
-        body = within(&entered, latches, |b| {
+        body = around(&body, header, &x.f.blocks, preds).ok_or(reason)?;
+    }
+}
+
+/// The blocks of `body` on a way from the header of a loop back to it.
+pub(super) fn around(
+    body: &BTreeSet<usize>,
+    header: usize,
+    blocks: &[ir::core::BasicBlock],
+    preds: &[Vec<usize>],
+) -> Option<BTreeSet<usize>> {
+    let next = |b: usize| crate::ir::successors(&blocks[b]).into_iter();
+    let entered = within(body, [header], |b| next(b).map(|t| t.0).collect());
+    let latches = preds[header].iter().copied();
+    let latches: Vec<_> = latches.filter(|b| entered.contains(b)).collect();
+    (!latches.is_empty()).then(|| {
+        within(&entered, latches, |b| {
             let inner = b != header;
             preds[b].iter().copied().filter(|_| inner).collect()
-        });
-    }
+        })
+    })
 }
 
 /// The blocks of `body` on the paths from `start` along `next`.

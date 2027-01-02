@@ -90,6 +90,8 @@ pub(in crate::native_codegen) struct SlotMap {
     /// Further Slots for the owners of virtual records (#1245), by the Slot
     /// of the first owner. Records in one Slot never hold owners at a time.
     extras: BTreeMap<SlotId, std::ops::Range<u32>>,
+    /// Edge staging beyond [`Facts::staging`], for those owners (#1263).
+    staged: usize,
     /// Slots in the frame, without the extra result of a fused kernel.
     pub size: usize,
 }
@@ -125,6 +127,8 @@ pub(super) struct Copies {
     pub loads: Vec<(ValueId, usize)>,
     /// (parameter, argument) pairs that stay in registers.
     pub regs: Vec<(ValueId, ValueId)>,
+    /// The further owners of virtual records: source, destination and move.
+    pub further: Vec<(SlotId, SlotId, u8)>,
 }
 
 impl Copies {
@@ -145,6 +149,7 @@ impl Copies {
             fields: vec![],
             loads: vec![],
             regs: vec![],
+            further: vec![],
         };
         for (k, d) in params[..payload].iter().enumerate() {
             // reuse_edge may take all fields out of a dying selector. Its
@@ -196,6 +201,21 @@ impl Copies {
         kept
     }
 
+    /// Let the other owners of every record follow the first one (#1263). Each
+    /// of them has a Slot, and the edge treats it like that of any owner: it
+    /// stages all sources, drops what dies, and only then fills the targets.
+    /// Two records in one Slot also share these, so [`Self::keep_in_place`]
+    /// goes first. `owners` counts those of a parameter.
+    pub fn add_further(&mut self, map: &SlotMap, owners: impl Fn(ValueId) -> usize) {
+        for i in self.fields.len()..self.src.len() {
+            let (src, dst) = (self.src[i], self.dst[i]);
+            for n in 1..owners(dst) {
+                let pair = (map.extra(src, n), map.extra(dst, n), self.moves[i]);
+                self.further.push(pair);
+            }
+        }
+    }
+
     /// Drop the copy of one parameter. Report whether it was a move.
     pub fn discard(&mut self, param: ValueId) -> Option<bool> {
         let n = self.fields.len();
@@ -209,6 +229,7 @@ impl Copies {
     /// owned projection by original field index. Dense prefixes (including
     /// every reuse edge) retain their existing encoding.
     pub fn encode_fields(&mut self) -> Result<(), Error> {
+        self.moves.extend(self.further.iter().map(|&(.., m)| m));
         let n = self.fields.len();
         if self.fields.iter().copied().ne(0..n) {
             self.moves[..n].fill(4);
@@ -819,6 +840,7 @@ impl SlotMap {
             held: None,
             written: None,
             extras: BTreeMap::new(),
+            staged: 0,
             size: values + usize::from(x.scratch.is_some()) + staging,
         }
     }
@@ -858,6 +880,7 @@ impl SlotMap {
             held: Some(held),
             written: Some(written.collect()),
             extras: BTreeMap::new(),
+            staged: 0,
             size,
         };
         map.verify(x, &immediates, [owners, others, spilled])?;
@@ -884,8 +907,12 @@ impl SlotMap {
     /// Keep `n` owners of each of these values, in front of the edge staging
     /// area that the runtime finds from the end of the frame.
     pub fn reserve(&mut self, x: &Facts<'_>, values: impl Iterator<Item = (ValueId, usize)>) {
+        let owners: BTreeMap<_, _> = values.filter(|&(_, n)| n > 1).collect();
+        if owners.is_empty() {
+            return;
+        }
         let mut widths = BTreeMap::<SlotId, usize>::new();
-        for (v, n) in values.filter(|&(_, n)| n > 1) {
+        for (&v, n) in &owners {
             let width = widths.entry(self.slot(v)).or_default();
             *width = (*width).max(n - 1);
         }
@@ -895,6 +922,21 @@ impl SlotMap {
             next += n;
             self.size += n;
         }
+        // An edge stages the further owners of its records as well.
+        let mut most = 0;
+        for (block, plan) in x.f.blocks.iter().zip(&x.plan.blocks) {
+            let kind = &block.terminator.as_ref().unwrap().kind;
+            for ((e, selector), transfer) in edges(kind).into_iter().zip(&plan.exits) {
+                let copies = Copies::new(x.f, e, selector, transfer, x.regs, x.payloads);
+                let further = copies.dst.iter().filter_map(|d| owners.get(d));
+                let further: usize = further.map(|n| n - 1).sum();
+                if further > 0 {
+                    most = most.max(copies.src.len() + further);
+                }
+            }
+        }
+        self.staged = most.saturating_sub(self.stage(x));
+        self.size += self.staged;
     }
 
     /// The Slot for the owner `n` of a virtual record.
@@ -1154,7 +1196,7 @@ impl SlotMap {
                 .len()
         };
         let scratch = usize::from(x.scratch.is_some());
-        let staging = self.stage(x);
+        let staging = self.stage(x) + self.staged;
         let (mut edge_moves, mut kept_moves) = (0, 0);
         for (block, plan) in x.f.blocks.iter().zip(&x.plan.blocks) {
             let kind = &block.terminator.as_ref().unwrap().kind;

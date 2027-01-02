@@ -26,6 +26,8 @@ mod depths;
 mod handles;
 #[path = "native_cases/states.rs"]
 mod states;
+#[path = "native_cases/updates.rs"]
+mod updates;
 
 struct Run {
     output: String,
@@ -227,6 +229,63 @@ fn main() effects { Console } {
     }
     // 3 iterations: int 6 times, bool and unit twice, the others once.
     assert_eq!(new.saved(&old), 3 * (6 - 1 + 2 + 2 + 3));
+}
+
+/// Issue #1269: a callee may end the last owner of the net, or write to it,
+/// while the caller still reads an array inside one of its rows.
+#[test]
+fn nested_arrays_survive_a_callee_that_takes_their_parent() {
+    let rows = include_str!("support/nested_rows.shiki");
+    let src = format!(
+        "{rows}
+fn end(net: Net) -> Int {{ net.nodes.len() }}
+fn clear(net: Net, n: Int) -> Net {{
+  let mut nodes = net.nodes
+  nodes[n] = Node {{ value: 9.0, ins: [], outs: [n] }}
+  Net {{ nodes, edges: net.edges }}
+}}
+fn read(net: Net, s: Int) -> Int {{ net.nodes[s].ins[1] * 10 + net.edges[s].to }}
+fn only_read(net: Net) -> Int {{
+  let mut sum = 0
+  for n in 0..<net.nodes.len() {{ for s in net.nodes[n].ins {{ sum += read(net, s) + s }} }}
+  sum
+}}
+fn taken(net: Net) -> Int {{
+  let ins = net.nodes[1].ins
+  let mut sum = end(net)
+  for s in ins {{ sum += s * 10 }}
+  sum
+}}
+fn cleared(start: Net) -> Int {{
+  let mut net = start
+  let mut sum = 0
+  for n in 0..<net.nodes.len() {{
+    for s in net.nodes[n].ins {{ net = clear(net, n); sum += s * 10 + net.nodes[n].ins.len() }}
+  }}
+  sum
+}}
+fn main() effects {{ Console }} {{
+  println((only_read(net(4)), taken(net(4)), cleared(net(4))))
+  let a = net(5)
+  println((only_read(a), taken(a), cleared(a)))
+  println((a.nodes[1].ins, a.nodes[4].outs))
+}}
+"
+    );
+    on_big_stack(|| {
+        let ast = parse(&src).unwrap();
+        let checked = check(&ast).unwrap();
+        let mut out = vec![];
+        checked.run(&mut out).unwrap();
+        for disable in ["none", "inline", "inline,composite-calls", "inline,reuse"] {
+            let run = native(&checked, disable, NativeOptConfig::all(), true, None);
+            assert!(run.result.is_ok(), "{disable}: {:?}", run.result);
+            assert_eq!(run.output, String::from_utf8_lossy(&out), "{disable}");
+            let c = &run.counts;
+            assert_eq!(c.alloc_count, c.free_count, "{disable}: {c:?}");
+            assert_eq!(c.alloc_count + c.retain_count, c.release_count, "{disable}");
+        }
+    });
 }
 
 #[test]
@@ -1693,6 +1752,82 @@ fn joins_keep_every_owner_of_their_records() {
     });
 }
 
+/// #1263: one use that needs the box of a state, or one join of states, boxes
+/// neither the methods of that state nor their calls.
+#[test]
+fn framed_methods_hand_on_every_array_of_a_state() {
+    let src = include_str!("fixtures/framed_states.shiki");
+    let (new, old) = mixed(src);
+    assert_eq!(new.result.as_ref().unwrap_err().code, "SHK-R002");
+    let built = |run: &Run| run.counts.alloc_count + run.counts.reuse_hit_count;
+    assert!(built(&new) < built(&old));
+    // The rounds hardly build a state, in its old storage or not. Most of what
+    // remains are the nodes that an update stores.
+    let rounds = |n: usize| {
+        let more = src.replace("run(first, 5, 20)", &format!("run(first, {n}, 2000)"));
+        assert_ne!(more, src);
+        let (new, old) = mixed(&more);
+        (built(&new), built(&old))
+    };
+    let (few, many) = (rounds(5), rounds(15));
+    let (new, old) = (many.0 - few.0, many.1 - few.1);
+    assert!(2 * new < old, "{new} {old}");
+}
+
+/// The order of the declarations decides neither which states leave their boxes
+/// nor where the other ones get them: here a call forwards to the constructor.
+#[test]
+fn unboxed_states_do_not_depend_on_the_order_of_functions() {
+    let functions = [
+        "fn run(s: S, n: Int) -> S effects { Console } {
+  let mut t = s
+  for r in 0..<n { for k in 0..<n { t = wrap(t, k) } }
+  println(t)
+  t
+}
+",
+        "fn wrap(s: S, k: Int) -> S { turn(s, k) }
+",
+        "fn turn(s: S, k: Int) -> S { S { a: s.b, b: s.a, n: s.n + k } }
+",
+    ];
+    let decide = |order: [usize; 3]| {
+        let src = format!(
+            "struct S {{ a: Array[Int], b: Array[Int], n: Int }}
+{}fn main() effects {{ Console }} {{
+  let s = S {{ a: [1], b: [2], n: 0 }}
+  let states = [s]
+  println(run(states[0], 100).n)
+  println(s.n)
+}}
+",
+            order.map(|k| functions[k]).concat()
+        );
+        on_big_stack(|| {
+            let ast = parse(&src).unwrap();
+            let checked = check(&ast).unwrap();
+            let mut run = native(&checked, "inline", NativeOptConfig::all(), true, None);
+            assert!(run.result.is_ok());
+            run.frames.sort_by(|a, b| a.function.cmp(&b.function));
+            (run.output, format!("{:?}", run.counts), run.frames)
+        })
+    };
+    let first = decide([0, 1, 2]);
+    for order in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        assert_eq!(decide(order), first, "{order:?}");
+    }
+}
+
+/// The same boundary carries plain arrays past the Slots of both frames.
+#[test]
+fn framed_functions_take_plain_arrays_in_registers() {
+    let (new, old) = mixed(include_str!("fixtures/framed_arrays.shiki"));
+    assert_eq!(new.result.as_ref().unwrap_err().code, "SHK-R002");
+    let (new, old) = (&new.counts, &old.counts);
+    assert_eq!(new.cow_count, old.cow_count);
+    assert!(new.copy_bytes <= old.copy_bytes);
+}
+
 #[test]
 fn mixed_state_needs_no_box_in_a_loop_or_a_call() {
     // Each element takes one call with a mixed argument and a mixed result.
@@ -1920,4 +2055,70 @@ fn loop_exits_pass_the_last_state_to_a_virtual_join() {
             );
         }
     });
+}
+
+/// #1266: an option of a box is the owner of that box, or null. It needs no
+/// Slot, neither in a field nor across a call, a join or a tail edge.
+#[test]
+fn options_of_boxes_need_no_frame() {
+    let src = |last: &str| {
+        format!(
+            r#"
+struct Tree {{ left: Option[Tree], right: Option[Tree], item: Int }}
+enum Shape {{ Dot, Line(Int, String), Pair(Shape, Shape) }}
+struct Plain {{ name: String, n: Int }}
+fn tree(item: Int, depth: Int) -> Tree {{
+  if depth > 0 {{
+    Tree {{ left: Some(tree(item - depth, depth - 1)), right: if item % 3 == 0 {{ None }} else {{ Some(tree(item + 1, depth - 1)) }}, item: item }}
+  }} else {{ Tree {{ left: None, right: None, item: item }} }}
+}}
+fn sum(t: Tree) -> Int {{
+  let mut total = t.item
+  if let Some(l) = t.left {{ total = total + sum(l) }}
+  if let Some(r) = t.right {{ total = total + sum(r) }}
+  total
+}}
+fn child(t: Tree, right: Bool) -> Option[Tree] {{ if right {{ t.right }} else {{ t.left }} }}
+fn first(a: Option[Tree], b: Option[Tree]) -> Option[Tree] {{ match a {{ Some(_) => a, None => b }} }}
+fn item(o: Option[Tree]) -> Int {{ match o {{ Some(t) => 100 / t.item, None => -1 }} }}
+fn shape(n: Int) -> Option[Shape] {{
+  if n == 0 {{ None }} else if n == 1 {{ Some(Shape.Dot) }} else {{ Some(Shape.Pair(Shape.Line(n, "l" + n.to_string()), Shape.Dot)) }}
+}}
+fn size(o: Option[Shape]) -> Int {{
+  match o {{ Some(s) => match s {{ Dot => 1, Line(n, t) => n + t.byte_len(), Pair(a, b) => size(Some(a)) + size(Some(b)) }}, None => 0 }}
+}}
+// A record of plain fields can be a row of an array, so this one keeps a Slot.
+fn plain(o: Option[Plain]) -> Int {{ match o {{ Some(p) => p.n, None => 0 }} }}
+fn main() effects {{ Console }} {{
+  let t = tree(4, 5)
+  println(sum(t))
+  println((item(child(t, true)), item(child(t, false)), item(first(None, child(t, true)))))
+  println(item(first(child(tree(3, 1), true), None)))
+  let kept = [child(t, true), None, first(child(t, false), None)]
+  for o in kept {{ println(match o {{ Some(x) => sum(x), None => 0 }}) }}
+  for n in 0..<3 {{ println((shape(n), size(shape(n)))) }}
+  let rows = [Plain {{ name: "a" + "b", n: 1 }}, Plain {{ name: "c", n: 2 }}]
+  println((plain(Some(rows[1])), plain(None)))
+  println(item(Some(Tree {{ left: child(t, true), right: None, item: {last} }})))
+}}
+"#
+        )
+    };
+    for last in ["7", "0"] {
+        let src = src(last);
+        let run = states::agree(&src);
+        assert_eq!(run.code, (last == "0").then_some("SHK-R002"));
+        on_big_stack(|| {
+            let ast = parse(&src).unwrap();
+            let checked = check(&ast).unwrap();
+            let all = NativeOptConfig::all();
+            let new = native(&checked, "inline", all, true, None);
+            for name in ["tree", "sum", "child", "first", "item", "shape", "size"] {
+                assert!(new.of(name).frameless, "{name}");
+            }
+            // The callers keep each tree alive, so walking one counts nothing.
+            let old = native(&checked, "inline,composite-calls", all, true, None);
+            assert!(new.counts.retain_count * 4 < old.counts.retain_count);
+        });
+    }
 }

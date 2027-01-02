@@ -80,6 +80,23 @@ fn on_a_deep_stack(test: impl FnOnce() + Send + 'static) {
 /// Compare every configuration with the evaluator and with the generic path.
 /// Returns the runs of optimized Core.
 fn agree(src: &str) -> [Seen; 4] {
+    agree_on(src, |c, generic| {
+        // An optimized path performs the same reference operations, except for
+        // those of a child that its container keeps alive (#1269).
+        let data = |c: &Counts| (c.alloc_count, c.copy_bytes);
+        data(c) == data(generic) && c.retain_count <= generic.retain_count
+    })
+}
+
+/// [`agree`] for updates of rows, which write only what changes.
+fn agree_on_stores(src: &str) -> [Seen; 4] {
+    agree_on(src, |c, generic| {
+        let work = |c: &Counts| [c.alloc_count, c.copy_bytes, c.retain_count];
+        work(c).iter().zip(work(generic)).all(|(c, g)| *c <= g)
+    })
+}
+
+fn agree_on(src: &str, traffic: impl Fn(&Counts, &Counts) -> bool) -> [Seen; 4] {
     let ast = parse(src).unwrap();
     let mut output = vec![];
     let legacy = check(&ast).unwrap().run(&mut output).err();
@@ -93,9 +110,8 @@ fn agree(src: &str) -> [Seen; 4] {
             };
             assert_eq!(key(&s.error), key(&legacy), "config {i}: {src}");
             assert_eq!(s.output, output, "config {i}: {src}");
-            // An optimized path performs the same reference operations.
-            let refs = |c: &Counts| (c.alloc_count, c.retain_count, c.release_count, c.copy_bytes);
-            assert_eq!(refs(&s.counts), refs(&seen[0].counts), "config {i}: {src}");
+            let [c, generic] = [&s.counts, &seen[0].counts];
+            assert!(traffic(c, generic), "config {i}: {c:?} {generic:?} {src}");
         }
         seen
     });
@@ -1228,6 +1244,11 @@ fn a_dispatch_is_one_jump_and_a_literal_needs_no_call() {
 // These methods live in the linked prelude. Exercise both its original
 // calls and the expansions left by the native inliner.
 fn prelude_runs(src: &str) -> [Seen; 2] {
+    prelude_runs_until(src, false)
+}
+
+/// The same for a program that ends with a trap if `traps`.
+fn prelude_runs_until(src: &str, traps: bool) -> [Seen; 2] {
     use shiki_interpreter::ir::{self, prelude};
     let ast = shiki_syntax::load_package_with(
         src,
@@ -1238,14 +1259,16 @@ fn prelude_runs(src: &str) -> [Seen; 2] {
     .unwrap();
     let checked = check(&ast).unwrap();
     let mut expected = vec![];
-    checked.run(&mut expected).unwrap();
+    let error = checked.run(&mut expected).err();
+    assert_eq!(error.is_some(), traps, "{error:?}");
     let core = ir::lower_checked_to_core_with(&checked, ir::Extensions::NATIVE).unwrap();
     let raw = ir::verify(&core).unwrap();
     let a = jit::compile_verified_with_opt(&raw, BOTH, &ir::opt::OptConfig::none()).unwrap();
     let b = jit::compile_with_config(&checked, BOTH).unwrap();
     [a, b].map(|jit| {
         let seen = run(&jit);
-        assert!(seen.error.is_none(), "{:?}", seen.error);
+        let key = |d: &Option<Diagnostic>| d.as_ref().map(|d| (d.code, d.span, d.message.clone()));
+        assert_eq!(key(&seen.error), key(&error));
         assert_eq!(seen.output.as_bytes(), expected);
         seen
     })
@@ -1273,6 +1296,16 @@ fn main() effects { Console } {
     for result in seen {
         assert!(result.output.starts_with("[0, 6, 12, 18, "));
         assert!(result.output.contains("\n96\ntrue\ntrue\nfalse\n"));
+    }
+}
+
+#[path = "support/tuple_sort_program.rs"]
+mod tuple_sort_program;
+
+#[test]
+fn scalar_pair_keys_sort_like_the_evaluator() {
+    for seen in prelude_runs_until(&tuple_sort_program::sorts(), true) {
+        assert_eq!(seen.error.unwrap().code, "SHK-R007");
     }
 }
 
@@ -1390,9 +1423,10 @@ fn compact_row_stores_skip_rebuilds_and_preserve_children() {
         }
     }
     let [slow, fast] = [SYNC, BOTH].map(|config| run(&compile(src, config)).counts);
-    assert!(fast.copy_bytes < slow.copy_bytes, "{fast:?} vs {slow:?}");
+    // Both write a joined pair of updates once (#1269).
+    assert!(fast.copy_bytes <= slow.copy_bytes, "{fast:?} vs {slow:?}");
     assert!(
-        fast.retain_count < slow.retain_count,
+        fast.retain_count < slow.retain_count && fast.opcode_count < slow.opcode_count,
         "{fast:?} vs {slow:?}"
     );
 }
@@ -1864,5 +1898,253 @@ fn main() effects { Console } {
         );
         assert!(seen.error.is_none(), "{disable}: {:?}", seen.error);
         assert_eq!(seen.output, "(7, 9)\n");
+    }
+}
+
+/// Issue #1269: `a[i].x = v; a[i].y = w` as the front end writes it.
+const ROWS: &str = include_str!("support/nested_rows.shiki");
+
+#[test]
+fn joined_stores_agree_with_separate_ones() {
+    let src = format!(
+        "{ROWS}fn main() effects {{ Console }} {{
+  let mut xs = [cell(1), cell(2), cell(3)]
+  let snap = xs
+  for k in 0..<6 {{ xs = four(xs, k % 3, k) }}
+  for x in xs {{ println((x.a, x.b, x.c, x.d, x.tags, x.name)) }}
+  for x in snap {{ println((x.a, x.b, x.c, x.d, x.tags, x.name)) }}
+  let mut ys = [flat(1), flat(2)]
+  let old = ys
+  ys = twice(ys, 1, 7)
+  ys = divided(ys, 0, 5)
+  println((show(ys[0]), show(ys[1]), show(old[0]), show(old[1])))
+}}
+"
+    );
+    for seen in agree_on_stores(&src) {
+        assert!(seen.error.is_none());
+        assert!(
+            seen.output.ends_with("(7011, 8722, 1111, 2222)\n"),
+            "{}",
+            seen.output
+        );
+    }
+}
+
+#[test]
+fn joined_stores_fail_like_separate_ones() {
+    // The array outlives the failure in the handler of the caller, which
+    // must not see the first store.
+    for (call, code, place) in [
+        ("divided(xs, 1, 0)", "SHK-R002", "100 / v"),
+        ("blind(xs, 1, 0)", "SHK-R002", "100 / v"),
+        // The index comes first, although the division fails too.
+        ("blind(xs, 9, 0)", "SHK-R007", "i] = Flat { a: v, b: 1"),
+        ("blind(xs, -1, 3)", "SHK-R007", "i] = Flat { a: v, b: 1"),
+        (
+            "divided(xs, 2, 1)",
+            "SHK-R007",
+            "i] = Flat { a: v, b: xs[i].b",
+        ),
+    ] {
+        let src = format!(
+            "{ROWS}fn main() effects {{ Console }} {{
+  let xs = [flat(4), flat(5)]
+  defer {{ println((show(xs[0]), show(xs[1]))) }}
+  let ys = {call}
+  println(show(ys[0]))
+}}
+"
+        );
+        for seen in agree_on_stores(&src) {
+            let error = seen.error.unwrap();
+            assert_eq!(error.code, code, "{call}");
+            let text = &src[error.span.start..];
+            assert!(text.starts_with(place), "{call}: {}", &text[..40]);
+            assert_eq!(seen.output, "(4444, 5555)\n", "{call}");
+        }
+    }
+}
+
+#[test]
+fn derivatives_through_joined_stores_are_unchanged() {
+    let src = r#"
+struct W { a: F64, b: F64, tag: Array[Int] }
+fn loss(x: F64) -> F64 {
+  let mut ws = [W { a: x, b: 1.0, tag: [1] }, W { a: 2.0, b: x, tag: [2] }]
+  for i in 0..<2 {
+    ws[i] = W { a: ws[i].a * x, b: ws[i].b, tag: ws[i].tag }
+    ws[i] = W { a: ws[i].a, b: ws[i].a + ws[i].b * x, tag: ws[i].tag }
+  }
+  let mut sum = 0.0
+  for w in ws { for t in w.tag { sum += w.b * w.a * t.to_f64() } }
+  sum
+}
+fn main() effects { Console } { println((loss(2.0), 2.0.grad(loss), 2.0.hvp(loss, 3.0))) }
+"#;
+    for seen in agree_on_stores(src) {
+        assert!(seen.error.is_none());
+    }
+}
+
+fn nested(body: &str, main: &str) -> [Seen; 4] {
+    agree_on_stores(&format!(
+        "{ROWS}{body}fn main() effects {{ Console }} {{ {main} }}\n"
+    ))
+}
+
+#[test]
+fn a_nested_array_is_borrowed_while_its_parent_lives() {
+    let count = |rounds: usize| {
+        let main = format!(
+            "let a = net(4); let b = sweep(a, {rounds})
+  for e in b.edges {{ println((e.w, e.prev)) }}
+  println(a.edges[0].w)"
+        );
+        nested("", &main).map(|s| {
+            assert!(s.error.is_none());
+            assert!(s.output.ends_with("0.5\n"), "{}", s.output);
+            s.counts.retain_count
+        })
+    };
+    let [few, many] = [10, 50].map(count);
+    // Without the dedicated paths each visit keeps its array, twice per node.
+    assert!(many[0] - few[0] >= 40 * 8, "{few:?} {many:?}");
+    assert_eq!(many[3], few[3], "{few:?} {many:?}");
+}
+
+#[test]
+fn a_nested_array_outlives_a_change_of_its_parent() {
+    // The loop must go on with the array that it started with.
+    let replaced = r#"
+fn walk(start: Net) -> Int effects { Console } {
+  let mut net = start
+  let mut sum = 0
+  for n in 0..<net.nodes.len() {
+    for s in net.nodes[n].ins {
+      let mut nodes = net.nodes
+      nodes[n] = Node { value: 0.0, ins: [s + 10, 7, 8], outs: [] }
+      net = Net { nodes, edges: net.edges }
+      sum += s * (n + 1)
+    }
+    println(net.nodes[n].ins)
+  }
+  sum
+}
+"#;
+    // The parent goes away in the loop.
+    let dropped = r#"
+fn walk(start: Net) -> Int effects { Console } {
+  let mut net = start
+  let mut sum = 0
+  for s in net.nodes[1].ins {
+    net = Net { nodes: [], edges: [] }
+    sum += s + net.nodes.len()
+  }
+  println(net.nodes.len())
+  sum
+}
+"#;
+    // The array itself changes in the loop.
+    let child = r#"
+fn walk(start: Net) -> Int effects { Console } {
+  let mut mine = start.nodes[2].ins
+  for s in start.nodes[2].ins { mine[0] = mine[0] + s; mine = mine.push(s) }
+  println((mine, start.nodes[2].ins))
+  mine.len()
+}
+"#;
+    // The array is returned, and the net is not.
+    let returned = r#"
+fn pick(net: Net, k: Int) -> Array[Int] { net.nodes[k].ins }
+fn walk(start: Net) -> Int effects { Console } {
+  let xs = pick(start, 3)
+  println(xs)
+  xs.len()
+}
+"#;
+    for (body, output) in [
+        (
+            replaced,
+            "[11, 7, 8]\n[12, 7, 8]\n[13, 7, 8]\n[10, 7, 8]\n34\n",
+        ),
+        (dropped, "0\n3\n"),
+        (child, "([7, 3, 2, 3], [2, 3])\n4\n"),
+        (returned, "[3, 0]\n2\n"),
+    ] {
+        for shared in [false, true] {
+            let (main, rest) = if shared {
+                (
+                    "let a = net(3 + 1); println(walk(a)); println(a.nodes[0].ins)",
+                    "[0, 1]\n",
+                )
+            } else {
+                ("println(walk(net(3 + 1)))", "")
+            };
+            for s in nested(body, main) {
+                assert!(s.error.is_none(), "{:?}", s.error);
+                assert_eq!(s.output, format!("{output}{rest}"));
+            }
+        }
+    }
+}
+
+/// A borrowed field which only the generic operation can read, because its type
+/// has no compact layout. The record dies with this read, so the next owner
+/// gets its Slot, which has to be empty by then.
+#[test]
+fn a_borrowed_boxed_field_leaves_no_owner_in_the_slot_of_its_record() {
+    let fields = include_str!("support/boxed_fields.shiki");
+    for (call, output) in [
+        ("closures(o, s, k % 3)", "76\n35\n34\n76\n"),
+        (
+            "texts(o, s, k % 3)",
+            "7abcd-0abcd-333\nnoneabcd-1abcd-333\nemptyabcd-2abcd-333\n7abcd-0abcd-333\n",
+        ),
+    ] {
+        let src = format!(
+            "{fields}fn main() effects {{ Console }} {{
+  let o = outer(); let s = \"ab\" + \"cd\"
+  for k in 0..<4 {{ println({call}) }}
+}}
+"
+        );
+        let seen = agree(&src);
+        for s in &seen {
+            assert!(s.error.is_none(), "{:?}", s.error);
+            assert_eq!(s.output, output);
+        }
+        // The record and its field were borrowed.
+        let [generic, .., both] = seen.map(|s| s.counts.retain_count);
+        assert!(both < generic, "{call}: {both} {generic}");
+    }
+}
+
+#[test]
+fn a_borrowed_nested_array_is_released_once_on_every_way_out() {
+    for (stop, divisor, code) in [
+        (9, 9, None),
+        (1, 9, None),
+        (2, 9, None),
+        (9, 2, Some("SHK-R002")),
+        (9, 0, Some("SHK-R002")),
+    ] {
+        let main = format!(
+            "let a = net(4); defer {{ println(a.nodes[3].ins) }}; println(leave(a, {stop}, {divisor}))"
+        );
+        for s in nested("", &main) {
+            assert_eq!(s.error.map(|e| e.code), code, "{stop} {divisor}");
+            assert!(s.output.ends_with("[3, 0]\n"));
+        }
+    }
+    let outside = r#"
+fn walk(net: Net) -> Int {
+  let mut sum = 0
+  for n in 0..<9 { for s in net.nodes[n].ins { sum += net.edges[s].to } }
+  sum
+}
+"#;
+    for s in nested(outside, "println(walk(net(4)))") {
+        assert_eq!(s.error.unwrap().code, "SHK-R007");
     }
 }

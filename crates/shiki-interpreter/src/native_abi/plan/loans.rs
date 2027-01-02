@@ -5,10 +5,15 @@ use super::*;
 impl Frame {
     /// The two predicates describe the actual synchronous call kernels
     /// selected by the backend. Ordinary calls are ownership boundaries.
+    /// With `nested`, a child of a borrowed container may outlive it (#1269).
+    /// The elements in `returned` give up nothing until the write, although the
+    /// plan says so: their references only go back to where they came from.
     pub(crate) fn local_borrows(
         &self,
         f: &core::Function,
         chains: &BTreeMap<ValueId, Set>,
+        nested: bool,
+        returned: &Set,
         projects: impl Fn(ValueId) -> bool,
         reads: impl Fn(ValueId, usize) -> bool,
     ) -> Set {
@@ -18,6 +23,8 @@ impl Frame {
         let mut parents = BTreeMap::new();
         let mut escapes = Set::new();
         let mut staged = Set::new();
+        // Children which end their container, or may outlive it.
+        let mut children = BTreeMap::new();
         // An element which its container gives up until the write. A loan of
         // it would keep the container's reference to a field that is taken
         // next, and the update of that field would copy (ADR 0486).
@@ -53,6 +60,17 @@ impl Frame {
                 {
                     parents.insert(d, args[0]);
                 }
+                if nested
+                    && self.values[&d].mode(false) == PassMode::Own
+                    && step.acquire.is_none()
+                    && let Some(x) = match i.op {
+                        Op::Field(x, _) if !step.take => Some(x),
+                        Op::Index(x, _) => Some(x),
+                        _ => None,
+                    }
+                {
+                    children.insert(d, x);
+                }
                 for (k, v) in args.into_iter().enumerate() {
                     let read = match &i.op {
                         Op::Length(_)
@@ -87,7 +105,9 @@ impl Frame {
                         _ => false,
                     };
                     let emptied = step.take && matches!(i.op, Op::Field(..)) && given.contains(&v);
-                    if !read || step.acquire.is_some() || emptied {
+                    // A borrowed token is an empty one.
+                    let spent = (step.acquire.is_some() || emptied) && !returned.contains(&v);
+                    if !read || spent {
                         escapes.insert(v);
                     }
                 }
@@ -105,7 +125,9 @@ impl Frame {
                 escapes.extend(seq::exit_uses(&b.terminator.as_ref().unwrap().kind));
             }
         }
-        parents.retain(|d, _| !escapes.contains(d) && !staged.contains(d));
+        let local = |d: &ValueId| !escapes.contains(d) && !staged.contains(d);
+        parents.retain(|d, _| local(d));
+        children.retain(|d, _| local(d));
         let mut groups = BTreeMap::new();
         for (&source, members) in chains {
             if let Some(&root) = parents.get(&source)
@@ -120,6 +142,65 @@ impl Frame {
         if parents.is_empty() {
             return Set::new();
         }
+        let rejected = self.uncovered(f, &parents);
+        // A moved argument preserves its Slot marker. If even one segment
+        // lost the pin, keep the complete chain on the owned path.
+        let bad_groups: Set = rejected
+            .iter()
+            .filter_map(|d| groups.get(d).copied())
+            .collect();
+        parents.retain(|d, _| {
+            !rejected.contains(d) && groups.get(d).is_none_or(|g| !bad_groups.contains(g))
+        });
+        children.retain(|d, x| !parents.contains_key(d) && !groups.contains_key(x));
+        self.outlive(f, &mut parents, children);
+        parents.into_keys().collect()
+    }
+
+    /// `for s in net.nodes[n].links` keeps `links` for longer than the element
+    /// and the array that it was read from. But `net` holds the array, the array
+    /// holds the element, and the element holds `links`. So while nobody moves or
+    /// empties `net`, each of them needs no more than its container does, which
+    /// is a loan already.
+    fn outlive(
+        &self,
+        f: &core::Function,
+        loans: &mut BTreeMap<ValueId, ValueId>,
+        mut children: BTreeMap<ValueId, ValueId>,
+    ) {
+        /// Containers inside each other.
+        const LEVELS: usize = 4;
+        for _ in 0..LEVELS {
+            // The nearest container behind each child that may cover it.
+            let mut next: BTreeMap<_, _> = children
+                .iter()
+                .filter_map(|(&d, x)| Some((d, *loans.get(x)?)))
+                .collect();
+            let found = loans.len();
+            for _ in 0..LEVELS {
+                if next.is_empty() {
+                    break;
+                }
+                let rejected = self.uncovered(f, &next);
+                let mut outer = BTreeMap::new();
+                for (d, root) in next {
+                    if !rejected.contains(&d) {
+                        loans.insert(d, root);
+                        children.remove(&d);
+                    } else if let Some(&root) = loans.get(&root) {
+                        outer.insert(d, root);
+                    }
+                }
+                next = outer;
+            }
+            if loans.len() == found {
+                break;
+            }
+        }
+    }
+
+    /// The values of `parents` which are not covered by their parent.
+    fn uncovered(&self, f: &core::Function, parents: &BTreeMap<ValueId, ValueId>) -> Set {
         // Each live segment must be covered by the SAME dominating parent.
         // An implicit input is carried unchanged, unlike a block parameter
         // (even one with the same ID at the head of a loop).
@@ -189,17 +270,6 @@ impl Frame {
                 }
             }
         }
-        // A moved argument preserves its Slot marker. If even one segment
-        // lost the pin, keep the complete chain on the owned path.
-        let bad_groups: Set = rejected
-            .iter()
-            .filter_map(|d| groups.get(d).copied())
-            .collect();
-        parents
-            .into_keys()
-            .filter(|d| {
-                !rejected.contains(d) && groups.get(d).is_none_or(|g| !bad_groups.contains(g))
-            })
-            .collect()
+        rejected
     }
 }

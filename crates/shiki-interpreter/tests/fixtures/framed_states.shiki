@@ -1,0 +1,98 @@
+// #1263: methods `state -> state` with a Slot frame for their loops, over a
+// state with several arrays. It is joined, copied, kept by handlers, returned
+// early and captured by closures. The last round divides by zero.
+struct Node { links: Array[Int], name: String, out: F64, err: F64 }
+struct Link { weight: F64, last: F64, from: Int }
+struct Net { nodes: Array[Node], links: Array[Link], order: Array[Int], marks: Array[Int], log: Array[String] }
+
+fn build(n: Int) -> Net {
+  let mut nodes: Array[Node] = []
+  let mut links: Array[Link] = []
+  let mut order: Array[Int] = []
+  for i in 0..<n {
+    let mut into: Array[Int] = []
+    for j in 0..<i % 3 {
+      into = into.push(links.len())
+      links = links.push(Link { weight: (i - j).to_f64() * 0.25, last: 0.0, from: j })
+    }
+    nodes = nodes.push(Node { links: into, name: "n" + i.to_string(), out: 0.5, err: 0.0 })
+    if i > 1 { order = order.push(i) }
+  }
+  Net { nodes: nodes, links: links, order: order, marks: [0, 0, 0, 0, 0, 0], log: [] }
+}
+fn fire(net: Net, n: Int) -> Net {
+  let node = net.nodes[n]
+  let mut sum = 0.0
+  for l in node.links { sum = sum + net.links[l].weight * net.nodes[net.links[l].from].out }
+  let mut nodes = net.nodes
+  nodes[n] = Node { links: node.links, name: node.name, out: sum / (1.0 + sum * sum), err: node.err }
+  Net { nodes: nodes, links: net.links, order: net.order, marks: net.marks, log: net.log }
+}
+// Three ways out: the state as it came, a join of two states, and a new one.
+fn feed(net: Net, xs: Array[F64]) -> Net {
+  if xs.len() == 0 { return net }
+  let mut nn = net
+  for i in 0..<xs.len() {
+    let old = nn.nodes[i]
+    let mut nodes = nn.nodes
+    nodes[i] = Node { links: old.links, name: old.name, out: xs[i], err: old.err }
+    nn = Net { nodes: nodes, links: nn.links, order: nn.order, marks: nn.marks, log: nn.log }
+  }
+  for n in nn.order {
+    nn = if n % 2 == 0 { fire(nn, n) } else { fire(net, n) }
+    if nn.marks[0] > 90 { return net }
+  }
+  nn
+}
+fn adjust(net: Net, n: Int, rate: F64, by: Int) -> Net {
+  let mut links = net.links
+  for l in net.nodes[n].links {
+    let old = links[l]
+    links[l] = Link { weight: old.weight + rate * net.nodes[old.from].out, last: old.weight, from: old.from }
+  }
+  let mut marks = net.marks
+  marks[n] = marks[n] + 12 / by
+  Net { nodes: net.nodes, links: links, order: net.order, marks: marks, log: net.log }
+}
+fn train(net: Net, xs: Array[F64], limit: Int) -> Net effects { Console } {
+  let before = net
+  let mut nn = feed(net, xs)
+  let fed = nn
+  defer { println(("train", before.marks, fed.marks, fed.log.len(), before.nodes[2].out)) }
+  for n in nn.order {
+    if nn.marks[n] > 30 {
+      // The arrays of two states in one.
+      return Net { nodes: nn.nodes, links: before.links, order: nn.order, marks: before.marks, log: nn.log.push("stop " + n.to_string()) }
+    }
+    nn = adjust(nn, n, 0.125, limit - n)
+  }
+  nn
+}
+// Only this box is left, outside of the loops.
+fn outputs(net: Net) -> Array[F64] {
+  let read = fn(n: Int) { net.nodes[n].out + net.marks[n].to_f64() }
+  let mut out: Array[F64] = []
+  for n in net.order { out = out.push(read(n)) }
+  out
+}
+fn run(start: Net, rounds: Int, limit: Int) -> Net effects { Console } {
+  let mut net = start
+  let mut kept = start
+  defer { println(("kept", kept.marks, kept.log, kept.links[1].weight)) }
+  for r in 0..<rounds {
+    for k in 0..<2 {
+      net = train(net, [r.to_f64() * 0.5, 1.0], limit)
+      if k == r % 3 { kept = net }
+    }
+    net = train(net, [], limit + 1)
+  }
+  println(outputs(net))
+  Net { nodes: kept.nodes, links: net.links, order: kept.order, marks: net.marks, log: net.log }
+}
+fn main() effects { Console } {
+  let first = build(6)
+  let last = run(first, 5, 20)
+  println(last)
+  println((first.marks, first.log, first.nodes[2].out, first.links[1].weight))
+  println(run(last, 2, 5).marks)
+}

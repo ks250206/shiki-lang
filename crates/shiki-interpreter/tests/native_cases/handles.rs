@@ -498,6 +498,34 @@ fn whole_programs_agree() {
     traps(include_str!("../fixtures/handle_workers.shiki"), "SHK-R002");
 }
 
+/// Issue #1262: a recursion over the nodes of a tree keeps their boxes, although
+/// the outermost caller needs none for the root. To take every node apart and
+/// to build it anew allocates nothing more, but doubles the frames and the
+/// moves. The state of a recursive reader still has no box.
+#[test]
+fn a_recursion_over_boxed_nodes_never_takes_them_apart() {
+    let src = include_str!("../fixtures/tree_recursion.shiki");
+    let runs = [1, 21].map(|n| {
+        let src = src.replace("trees(1,", &format!("trees({n},"));
+        traps(&src, "SHK-R002")
+    });
+    let saved = runs[0].boxed.alloc_count - runs[0].counts.alloc_count;
+    assert!(saved > 15, "{saved}");
+    // What a round over the trees adds.
+    let round = |of: fn(&Run) -> &Counts| {
+        let [few, many] = [0, 1].map(|n| {
+            let c = of(&runs[n]);
+            [c.alloc_count, c.frame_init_bytes, c.opcode_count]
+        });
+        [0, 1, 2].map(|n| (many[n] - few[n]) / 20)
+    };
+    let [allocs, bytes, moves] = round(|r| &r.counts);
+    let boxed = round(|r| &r.boxed);
+    assert_eq!(allocs, boxed[0]);
+    assert!(bytes * 4 < boxed[1] * 5, "{bytes} {boxed:?}");
+    assert!(moves < boxed[2] * 4, "{moves} {boxed:?}");
+}
+
 /// `states::agree` compares the whole diagnostic with the one of the evaluator.
 fn stops(case: &Case) -> Run {
     let run = traps(&case.program, "SHK-R005");
@@ -521,6 +549,9 @@ fn constructors_without_a_box_check_the_depth_of_every_field() {
         }
     });
     assert_eq!(stops(&depths::unread()).output, "3\nend\nend\n");
+    assert_eq!(stops(&depths::returned()).output, "left\n15\nleft\n");
+    let run = stops(&depths::niche());
+    assert!(run.output.ends_with("end\n9\nend\n"), "{}", run.output);
 }
 
 #[test]
@@ -534,6 +565,9 @@ fn nested_records_without_a_box_count_every_level() {
     let run = stops(&depths::nested([5, 99_999], "Inner { items: t, k"));
     assert!(run.output.ends_with("3\n"), "{}", run.output);
     assert_eq!(stops(&depths::row()).output, "1\nmade\n2\n5\n1\n2\n");
+    let left = "(\"left\", [1, 2], 5)\n";
+    let output = stops(&depths::joined()).output;
+    assert_eq!(output, format!("[9]\n{left}3\n[9]\n{left}"));
 }
 
 #[test]
@@ -553,8 +587,12 @@ fn private_calls_pass_every_lane_of_a_depth_check() {
 /// call of a private boundary hold every word of the other arguments.
 #[test]
 fn wide_arguments_of_a_recursion_fit_the_native_stack() {
-    for options in [1, 2, 4, 10] {
-        let src = depths::wide(options, 1_000_000);
+    let wide = [1, 2, 4, 10].map(|options| depths::wide(options, 1_000_000));
+    let states = [(2, 0), (5, 1), (5, 6), (1, 9), (3, 6), (12, 2), (1, 20)];
+    let states = states.map(|(arrays, plain)| depths::states(arrays, plain, 1_000_000));
+    let kept = [(18, false), (18, true)];
+    let kept = kept.map(|(records, callee)| depths::kept(records, callee, 1_000_000));
+    for src in wide.into_iter().chain(states).chain(kept) {
         let ast = shiki_syntax::parse(&src).unwrap();
         let checked = crate::on_big_stack(|| shiki_interpreter::check(&ast).unwrap());
         let mut output = vec![];
@@ -566,8 +604,22 @@ fn wide_arguments_of_a_recursion_fit_the_native_stack() {
             let trap = run.result.unwrap_err();
             assert_eq!((trap.code, trap.span), ("SHK-R005", error.span));
             assert_eq!(run.output.as_bytes(), output);
-            assert_eq!(run.counts.alloc_count, run.counts.free_count);
+            let c = &run.counts;
+            assert_eq!(c.alloc_count, c.free_count);
+            assert_eq!(c.alloc_count + c.retain_count, c.release_count);
         }
+    }
+}
+
+/// A caller without the stack for the results of a private call finds them in
+/// its own frame, and no exit takes them for owners of that frame.
+#[test]
+fn a_framed_recursion_owns_the_results_of_private_calls() {
+    for arrays in [2, 5, 7, 9, 13] {
+        completes(&depths::caller(arrays, 40, 1_000_000));
+        // The second round fails below frames that hold such results.
+        let run = traps(&depths::caller(arrays, 40, 7), "SHK-R002");
+        assert_eq!(run.output.lines().count(), 1);
     }
 }
 

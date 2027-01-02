@@ -204,6 +204,19 @@ impl<M: Module> Slots<'_, '_, M> {
                 b.ins().store(flags, borrowed, out, scalar::BORROWED);
             }
             (Route::Project, &(Op::Field(x, k) | Op::Capture(x, k))) => {
+                // A container around the record keeps its child. See
+                // `local_borrows`.
+                if self.loans.contains(&d)
+                    && step.last_projection
+                    && let Some(pass) = Route::child(p, plan, i)
+                {
+                    let lanes = self.heap_field(x, k.0, pass);
+                    self.forget(x);
+                    let out = self.address(d);
+                    self.materialize(out, pass, &lanes)?;
+                    self.mark_loan(d, out);
+                    return Ok(true);
+                }
                 if !step.last_projection
                     && matches!(i.op, Op::Field(..))
                     && let Some(pass @ (direct::Pass::View(3 | 15) | direct::Pass::Boxed(5))) =

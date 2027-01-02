@@ -31,6 +31,16 @@ fn main() effects { Console } {
   println(regex.replace_all_with("{{(.*?)}}", "x{{a}}{{b}}!", fn(row: Array[Option[String]]) {
     row[1].unwrap()
   }).unwrap())
+  // Patterns between literals, next to ones that need the whole engine.
+  let delimited = "{{a}}{{}}{{ é\n}} {{{{b}}}}<<式>{{x\n{{y}} A(.)b a\nb"
+  for p in ["{{(.*?)}}", "{{(.+?)}}", "(?s){{(.*?)}}", "(?i)a(.*?)B", "(?m)^{{(.*?)}}$", "<(.*?)>", "a(.*?)b|{{", "{{(.*)}}", "}(.*?){", "<(.*?)>|(é)"] {
+    println(regex.captures(p, delimited).unwrap())
+    println(regex.captures_all(p, delimited).unwrap())
+    println(regex.find_all_spans(p, delimited).unwrap().len())
+    println(regex.replace_all_with(p, delimited, fn(row: Array[Option[String]]) {
+      "[" + row[1].unwrap_or("-") + "]"
+    }).unwrap())
+  }
   println(regex.split(",", ",é,,式,").unwrap())
   println(regex.split("", "é式").unwrap())
   println(regex.capture(pattern, "", 3).is_err())

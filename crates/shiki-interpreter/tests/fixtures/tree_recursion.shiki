@@ -1,0 +1,83 @@
+// #1262: recursions over records that the outermost caller never boxes. The
+// nodes of the trees need their boxes, the state of the reader does not. The
+// last walk divides by zero in the middle of a tree.
+struct Node { left: Option[Node], right: Option[Node], item: Int }
+struct Reader { text: Array[Int], at: Int, seen: Array[String] }
+fn grow(item: Int, step: Int) -> Node {
+  if step > 0 {
+    Node { left: Some(grow(item - step, step / 2)), right: Some(grow(item + step, step / 2)), item: item }
+  } else {
+    Node { left: None, right: None, item: item }
+  }
+}
+fn total(t: Node) -> Int {
+  let mut sum = (t.item + 1) & 1048575
+  if let Some(l) = t.left { sum = (sum + total(l)) & 1048575 }
+  if let Some(r) = t.right { sum = (sum + total(r)) & 1048575 }
+  sum
+}
+// The same walk in two functions.
+fn even(t: Node) -> Int {
+  let mut sum = t.item & 255
+  if let Some(l) = t.left { sum += odd(l) }
+  if let Some(r) = t.right { sum += odd(r) }
+  sum
+}
+fn odd(t: Node) -> Int {
+  let mut sum = 1
+  if let Some(l) = t.left { sum += even(l) }
+  if let Some(r) = t.right { sum -= even(r) }
+  sum
+}
+// A new tree with a shared part of the old one.
+fn turn(t: Node, by: Int) -> Node {
+  let left = match t.right { Some(r) => Some(turn(r, by)), None => None }
+  Node { left: left, right: t.left, item: t.item + by }
+}
+fn split(t: Node, by: Int) -> Int effects { Console } {
+  defer { if t.item == 0 { println(("left", by)) } }
+  let mut sum = 840 / (t.item - by)
+  if let Some(l) = t.left { sum += split(l, by) }
+  if let Some(r) = t.right { sum += split(r, by) }
+  sum
+}
+// Every call gets and returns the state without a box.
+fn expr(r: Reader, depth: Int) -> (Int, Reader) {
+  let first = term(r, depth)
+  let mut sum = first.0
+  let mut s = first.1
+  while s.text[s.at] == 1 {
+    let (v, next) = term(Reader { text: s.text, at: s.at + 1, seen: s.seen }, depth)
+    sum += v
+    s = next
+  }
+  (sum, s)
+}
+fn term(r: Reader, depth: Int) -> (Int, Reader) {
+  let c = r.text[r.at]
+  if c == 2 {
+    let (v, s) = expr(Reader { text: r.text, at: r.at + 1, seen: r.seen.push("d" + depth.to_string()) }, depth + 1)
+    (v * 2, Reader { text: s.text, at: s.at + 1, seen: s.seen })
+  } else {
+    (c, Reader { text: r.text, at: r.at + 1, seen: r.seen })
+  }
+}
+fn trees(n: Int, step: Int) -> Int {
+  let mut sum = 0
+  for i in 0..<n {
+    let root = grow(i, step)
+    sum = (sum + root.item + total(root) + even(root)) & 1048575
+    let other = turn(root, i)
+    sum = (sum + other.item + total(other) + total(root)) & 1048575
+  }
+  sum
+}
+fn main() effects { Console } {
+  println(trees(1, 32))
+  let (v, r) = expr(Reader { text: [2, 5, 1, 2, 7, 1, 9, 3, 3, 1, 8, 0], at: 0, seen: [] }, 0)
+  println((v, r.at, r.seen))
+  let t = grow(0, 4)
+  println(turn(t, 100))
+  println(split(t, 9))
+  println(split(t, 5))
+}

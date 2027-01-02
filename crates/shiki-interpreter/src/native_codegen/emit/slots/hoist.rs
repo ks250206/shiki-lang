@@ -10,9 +10,9 @@
 //!   second check runs at its own place or right after the first. One test
 //!   selects the cold path, which makes every check in the original order, each
 //!   from its own call site. The first one to fail reports as before.
-//! * [`Need`]: whether there is room never changes during an activation. So the
-//!   guard in front of a loop copy can ask for it, and the copy has neither
-//!   checks nor virtual frames to enter and leave. If there is no room, the
+//! * [`Need`]: whether there is room only changes at a tail edge. So the guard
+//!   in front of a loop copy can ask for it, and the copy has neither checks
+//!   nor virtual frames to enter and leave. If there is no room, the
 //!   original loop makes every check at its original place. A trap in the copy
 //!   still enters the frames around it before its report.
 //!
@@ -151,7 +151,8 @@ pub(super) enum Need {
 }
 
 /// None if `blocks` have neither a check nor a virtual frame, or if this
-/// activation has no test that holds until its end.
+/// activation has no test that holds until its end. A tail edge makes the
+/// activation deeper, so no copy around one can rely on a test before it.
 pub(super) fn need(
     f: &Function,
     frames: Option<&frames::Plan>,
@@ -161,6 +162,12 @@ pub(super) fn need(
     let mut level = None;
     let mut framed = false;
     for b in blocks {
+        if matches!(
+            f.blocks[b].terminator.as_ref().unwrap().kind,
+            Exit::TailJump(_)
+        ) {
+            return None;
+        }
         let mut ops = f.blocks[b].instructions.iter();
         let depth = f.inline_path(b).len();
         if ops.any(|i| matches!(i.op, Op::NativeCallCheck(_))) {
@@ -178,11 +185,31 @@ pub(super) fn need(
 /// A loop without array guards, and its copy for an activation with room.
 pub(super) struct Copy {
     pub header: usize,
-    /// Every edge from outside the loop arrives here.
+    /// Every edge from outside the loop arrives here, or every edge from its
+    /// original latches, see [`Copy::late`].
     pub entry: Block,
     pub blocks: BTreeMap<usize, Block>,
     pub chunks: BTreeMap<usize, chunks::Chunk>,
-    pub need: Need,
+    pub need: Option<Need>,
+    /// The arrays whose buffers this copy keeps in registers, see [`invariant`].
+    pub arrays: Vec<invariant::Array>,
+    /// Whether each read takes their data pointer and length from memory.
+    pub reload: bool,
+    /// The blocks of a loop that runs its first iteration before it asks the
+    /// guards. Empty if the guards come before it.
+    pub late: BTreeSet<usize>,
+}
+
+impl Copy {
+    /// Whether the edge from the original block `from` to the header leads to
+    /// the guards, like [`general::Region::retried`].
+    pub fn retried(&self, from: usize) -> bool {
+        if self.late.is_empty() {
+            !self.blocks.contains_key(&from)
+        } else {
+            self.late.contains(&from)
+        }
+    }
 }
 
 // The copy has the same work as the original, which then is cold.
@@ -240,7 +267,10 @@ pub(super) fn analyze(
                 entry: b.create_block(),
                 blocks: body.into_iter().map(|i| (i, b.create_block())).collect(),
                 chunks,
-                need,
+                need: Some(need),
+                arrays: vec![],
+                reload: false,
+                late: BTreeSet::new(),
             },
         );
     }
@@ -253,7 +283,7 @@ impl<M: Module> Slots<'_, '_, M> {
     pub(super) fn require_room(&mut self, need: Option<Need>, fallback: Block) -> bool {
         let Some(need) = need else { return false };
         let test = match need {
-            Need::Room => self.room.unwrap(),
+            Need::Room => self.current_room().unwrap(),
             Need::Level(n) => self.tests[&n],
         };
         self.require(test, fallback);

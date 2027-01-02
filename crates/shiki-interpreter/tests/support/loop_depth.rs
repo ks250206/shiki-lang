@@ -1,12 +1,12 @@
-//! Issue #1241: loops with inlined leaf calls, close to the depth limit. Only
-//! an object publishes a limit, so the CLI runs these. The JIT tests look at
-//! the code they get.
+//! Issue #1241: loops with inlined leaf calls, close to the depth limit. The
+//! last one fills an array, like a decoder (#1262). Only an object publishes a
+//! limit, so the CLI runs these. The JIT tests look at the code they get.
 
 /// `main` is the first level, and `down(n, _)` has `n + 1` of them. A loop is
 /// one more, `low` the next, and `low` inside `twice` the last.
 pub const LEVELS: usize = 5;
 
-pub const LOOPS: [&str; 4] = ["framed", "frameless", "stored", "scanned"];
+pub const LOOPS: [&str; 5] = ["framed", "frameless", "stored", "scanned", "pushed"];
 
 /// Call the loop called `name` below `depth` levels of recursion.
 pub fn program(name: &str, depth: usize) -> String {
@@ -60,5 +60,15 @@ fn scanned(seed: Int) -> Int {
     i += 1
   }
   x
+}
+fn pushed(seed: Int) -> Int {
+  let mut out = [seed]
+  let mut x = seed
+  for i in 0..<9 {
+    x = low(x + i, 1)
+    out = out.push(x)
+    if i > 4 { x = twice(x) }
+  }
+  x + out[9]
 }
 ";

@@ -434,6 +434,42 @@ pub fn option_unwrap_or_default(o: Option[Int]) -> Int {
         assert_eq!(paired, 6);
     }
 
+    /// #1268: the closure of an update runs between the read and the write.
+    #[test]
+    fn an_expanded_update_shares_the_probe_of_its_read() {
+        for (body, sites) in [
+            ("m.upsert(k, 1, fn(c: Int) { c + 1 })", 3),
+            (
+                "m.upsert(k, t, fn(c: Int) { if c < t { c * t } else { c } })",
+                3,
+            ),
+            ("m.update(k, fn(c: Int) { c + 1 })", 2),
+        ] {
+            let source = format!(
+                "fn edit(m: Map[Int, Int], k: Int, t: Int) -> Map[Int, Int] {{ {body} }}
+fn main() effects {{ Console }} {{
+  let a: Map[Int, Int] = Map.new()
+  println(edit(a, 2, 6))
+}}"
+            );
+            let ast = shiki_syntax::load_package_with(
+                &source,
+                &[prelude::MODULE.into()],
+                |_, name| (0, name.into()),
+                |_, _, _| Ok(prelude::stage0().into()),
+            )
+            .unwrap();
+            let checked = check(&ast).unwrap();
+            let mut p = ir::lower_checked_to_core_with(&checked, Extensions::NATIVE).unwrap();
+            let v = ir::opt::verify_aot(&mut p, &ir::opt::OptConfig::all()).unwrap();
+            let plan = abi::lower(&v).unwrap();
+            let edit = |f: &Function| f.signature.item.name == "edit";
+            let n = p.functions.iter().position(edit).unwrap();
+            let found = paired_sites(&p, &p.functions[n], &plan.functions[n]);
+            assert_eq!(found, sites, "{body}");
+        }
+    }
+
     fn pairs(body: &str) -> usize {
         let source = format!(
             r#"

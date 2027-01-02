@@ -1,0 +1,89 @@
+// #1266: self calls that continue in the same frame, with an accumulator for
+// what the caller would have added. The last call overflows in a leaf.
+struct Tree { left: Option[Tree], right: Option[Tree], item: Int }
+struct Node { item: Int, left: Int, right: Int }
+struct Bag { names: Array[String], n: Int }
+enum Expr { Lit(Int), Add(Expr, Expr), Neg(Expr), Seq(Expr, Expr) }
+fn u32(x: Int) -> Int { x & 4294967295 }
+fn tree(item: Int, depth: Int) -> Tree {
+  if depth > 0 {
+    Tree { left: Some(tree(item - depth, depth - 1)), right: Some(tree(item + depth, depth - 1)), item: item }
+  } else { Tree { left: None, right: None, item: item } }
+}
+fn spine(n: Int) -> Tree {
+  let mut t = Tree { left: None, right: None, item: 1 }
+  for i in 0..<n { t = Tree { left: None, right: Some(t), item: i } }
+  t
+}
+// One checked addition is left, which a large item overflows.
+fn sum_obj(t: Tree) -> Int {
+  let mut total = u32(t.item + 1)
+  if let Some(l) = t.left { total = u32(total + sum_obj(l)) }
+  if let Some(r) = t.right { total = u32(total + sum_obj(r)) }
+  total
+}
+fn sum_arena(nodes: Array[Node], idx: Int) -> Int {
+  let node = nodes[idx]
+  let mut total = u32(node.item + 1)
+  if node.left >= 0 { total = u32(total + sum_arena(nodes, node.left)) }
+  if node.right >= 0 { total = u32(total + sum_arena(nodes, node.right)) }
+  total
+}
+fn bits_or(t: Tree, seen: Int) -> Int {
+  if t.item == 99 { return 64 }
+  let l = match t.left { Some(l) => bits_or(l, seen), None => 0 }
+  match t.right { Some(r) => t.item | l | bits_or(r, seen + 1), None => seen | l }
+}
+fn bits_xor(t: Tree) -> Int {
+  let l = match t.left { Some(l) => bits_xor(l), None => 5 }
+  match t.right { Some(r) => bits_xor(r) ^ (l ^ t.item), None => l }
+}
+fn bits_and(t: Tree) -> Int {
+  let l = match t.left { Some(l) => bits_and(l), None => -2 }
+  match t.right { Some(r) => (t.item | 1023) & bits_and(r) & l, None => l | 4095 }
+}
+fn eval(e: Expr, sign: Int) -> Int {
+  match e {
+    Lit(n) => u32(n * sign),
+    Add(a, b) => u32(eval(a, sign) + eval(b, sign)),
+    Neg(a) => eval(a, 0 - sign),
+    Seq(a, b) => if eval(a, sign) == 0 { 7 } else { eval(b, sign) }
+  }
+}
+// Owned arguments change on every edge, and the call before it borrows them.
+fn names(b: Bag, tail: String, n: Int) -> Int {
+  if n == 0 { return u32(b.names.len() + tail.byte_len()) }
+  if b.n > 5 { return 1 }
+  let inner = names(Bag { names: [tail], n: 9 }, tail + "x", n - 1)
+  u32(names(Bag { names: b.names.push(tail + n.to_string()), n: b.n }, tail + "y", n - 1) + inner)
+}
+fn lift(t: Tree, k: Int) -> Option[Tree] { if k > 0 { Some(t) } else { None } }
+fn rightmost(o: Option[Tree], best: Tree) -> Tree {
+  match o {
+    Some(t) => if count(t.left) > 100 { best } else { rightmost(t.right, t) },
+    None => best
+  }
+}
+fn count(o: Option[Tree]) -> Int {
+  match o { Some(t) => 1023 & (count(t.left) + 1023 & 1 + count(t.right)), None => 0 }
+}
+fn work(t: Tree, k: Int) -> Int effects { Console } {
+  let label = "k" + k.to_string()
+  defer { println(label) }
+  let o = lift(t, k)
+  println((sum_obj(t), bits_or(t, 1), bits_xor(t), bits_and(t), count(o)))
+  println(rightmost(o, t).item)
+  sum_obj(t)
+}
+fn main() effects { Console } {
+  let nodes = [Node { item: 1, left: 1, right: 2 }, Node { item: 4294967295, left: -1, right: 3 }, Node { item: -9, left: -1, right: -1 }, Node { item: 5, left: 2, right: -1 }]
+  println((sum_arena(nodes, 0), sum_arena(nodes, 2)))
+  let e = Expr.Seq(Expr.Lit(1), Expr.Add(Expr.Neg(Expr.Lit(3)), Expr.Add(Expr.Lit(4), Expr.Neg(Expr.Add(Expr.Lit(5), Expr.Lit(6))))))
+  println((eval(e, 1), eval(e, -1), eval(Expr.Seq(Expr.Lit(0), e), 1)))
+  println(names(Bag { names: ["a", "b"], n: 1 }, "t", 6))
+  for k in 0..<3 { println(work(tree(k, 4 + k), k)) }
+  println(work(spine(700), 1))
+  let far = Tree { left: None, right: None, item: 9223372036854775807 }
+  let bad = Tree { left: Some(tree(3, 2)), right: Some(Tree { left: None, right: Some(far), item: 2 }), item: 1 }
+  println(work(bad, 4))
+}

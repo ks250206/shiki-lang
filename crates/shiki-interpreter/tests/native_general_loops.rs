@@ -7,6 +7,8 @@
 mod array_clif;
 #[path = "native_general_loops/diamonds.rs"]
 mod diamonds;
+#[path = "native_general_loops/invariant.rs"]
+mod invariant;
 #[path = "native_general_loops/proofs.rs"]
 mod proofs;
 #[path = "native_general_loops/regions.rs"]
@@ -604,7 +606,7 @@ fn main() {
 }
 
 #[test]
-fn a_call_a_write_a_capture_or_another_root_keeps_the_original() {
+fn a_write_or_another_root_keeps_the_original() {
     let clif = parity(
         r#"
 fn call(a: Array[Int], f: fn(Int) -> Int) -> Int {
@@ -644,9 +646,12 @@ fn main() {
 }
 "#,
     );
-    for n in 0..4 {
+    // A call and a capture leave the array alone (#1264). No other loop keeps the
+    // buffer of an array that it changes.
+    for (n, copies) in [(0, 1), (1, 0), (2, 0), (3, 1)] {
         let all = cycles(&clif, n);
-        assert_eq!((all.len(), promoted(&all).len()), (1, 0), "{n}: {clif}");
+        let found = (all.len(), promoted(&all).len());
+        assert_eq!(found, (1 + copies, copies), "{n}: {clif}");
     }
 }
 

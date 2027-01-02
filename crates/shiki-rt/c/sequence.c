@@ -13,7 +13,8 @@ enum { SEQ_SORTED = 1, SEQ_KEYED, SEQ_REVERSE, SEQ_RANGE, SEQ_KEYS, SEQ_VALUES,
        SEQ_HEAP_DIRECTION, SEQ_HEAP_RISE, SEQ_HEAP_SINK, SEQ_HEAP_SORTED,
        SEQ_HEAP_KEY_DIRECTION, SEQ_HEAP_PUSH_KEYED, SEQ_CHECKED_ARRAY,
        SEQ_JSON_DOM, SEQ_JSON_QUOTE, SEQ_REGEX_GROUPS,
-       SEQ_RESERVE_TEXT, SEQ_RESERVE_ARRAY };
+       SEQ_RESERVE_TEXT, SEQ_RESERVE_ARRAY, SEQ_SORTED_BY_LOOKUP,
+       SEQ_REGEX_SPAN };
 
 typedef struct { uint64_t key, at; } SeqKey;
 
@@ -65,29 +66,33 @@ static SeqKey *seq_radix(Counts *counts, SeqKey *src, SeqKey *tmp, size_t n) {
 }
 
 // Tuples have the empty display name. Exclude named rows, enum schemas,
-// complex lanes and any layout with references or non-integer words.
-static int seq_int_pairs(Slot xs) {
+// complex lanes and any layout with references or words that are neither
+// Int nor F64. seq_key orders both as value_compare does.
+static int seq_scalar_pairs(Slot xs) {
   const Desc *d = description(xs.owner);
   return xs.kind == ARRAY && d && d->storage == ROWS && d->name && !*d->name &&
          d->arity == 2 && !d->refs && d->stride == 16 &&
-         d->kinds[0] == INTEGER && d->kinds[1] == INTEGER;
+         (d->kinds[0] == INTEGER || d->kinds[0] == FLOAT64) &&
+         (d->kinds[1] == INTEGER || d->kinds[1] == FLOAT64);
 }
 
 static SeqKey *seq_pair_order(Counts *counts, Slot xs, SeqKey *src, SeqKey *tmp, size_t n) {
   size_t(*digits)[256] = rt_calloc(counts, 8, sizeof *digits);
   if (!digits) return NULL;
+  const Desc *d = description(xs.owner);
+  int first = d->kinds[0] == FLOAT64, second = d->kinds[1] == FLOAT64;
   // Stable secondary order becomes the input order for equal primaries.
   // Read from the view, which can start in the middle of its owner.
   for (size_t i = 0; i < n; ++i) {
     int64_t word;
     memcpy(&word, (const char *)xs.ptr + 16 * i + 8, 8);
-    src[i] = (SeqKey){seq_key(word, 0), i};
+    src[i] = (SeqKey){seq_key(word, second), i};
   }
   SeqKey *order = seq_digits(src, tmp, n, digits);
   for (size_t i = 0; i < n; ++i) {
     int64_t word;
     memcpy(&word, (const char *)xs.ptr + 16 * order[i].at, 8);
-    order[i].key = seq_key(word, 0);
+    order[i].key = seq_key(word, first);
   }
   memset(digits, 0, 8 * sizeof *digits);
   order = seq_digits(order, order == src ? tmp : src, n, digits);
@@ -142,7 +147,7 @@ static SeqKey *seq_order(Counts *counts, Slot xs, size_t n, SeqKey **block) {
   SeqKey *src = *block = rt_malloc(counts, 2 * n * sizeof(SeqKey)), *tmp;
   if (!src) return NULL;
   tmp = src + n;
-  if (n >= 64 && seq_int_pairs(xs)) return seq_pair_order(counts, xs, src, tmp, n);
+  if (n >= 64 && seq_scalar_pairs(xs)) return seq_pair_order(counts, xs, src, tmp, n);
   U kind = logical_field(xs, 0).kind;
   int real = kind == FLOAT64, text = kind == TEXT;
   if (!real && !text && kind != INTEGER) {
@@ -1679,6 +1684,36 @@ static int seq_covers(Slot v) {
   return v.kind == ARRAY && v.owner && !pair_storage(v) && storage(v.owner) != f32_lanes;
 }
 
+#ifndef SHIKI_NO_SORTED_BY_LOOKUP
+/* `xs.sort_by_key(fn(i) { ys[i] })`, where the closure holds `ys` in field
+   `column - 1` (native_codegen/sequence.rs). Take the keys from `ys` at once,
+   without a call and a boxed key for each item. An index out of bounds is
+   left to the portable body, which traps in the closure. */
+static int seq_sorted_by_lookup(Frame *f, const Site *s, Slot xs, Slot closure, int64_t column) {
+  size_t n = xs.u.len;
+  if (!column || closure.kind != CLOSURE || !seq_covers(xs)) return 0;
+  Slot ys = project(closure, (size_t)column - 1);
+  if (!seq_covers(ys) || n > SIZE_MAX / sizeof(SeqKey)) return 0;
+  if (n < 2) {
+    if (n && (uint64_t)array_item(xs, 0).word >= ys.u.len) return 0;
+    f->slots[s->dst] = retain(f, xs);
+    return 1;
+  }
+  SeqKey *at = rt_malloc(f->counts, n * sizeof *at);
+  if (!at) return -1;
+  for (size_t i = 0; i < n; ++i) {
+    uint64_t k = (uint64_t)array_item(xs, i).word;
+    if (k >= ys.u.len) { free(at); return 0; }
+    at[i].at = (size_t)k;
+  }
+  if (seq_permute(f, s, ys, at, n, at) < 0) return -1;
+  Slot keys = take(&f->slots[s->dst]);
+  int ok = seq_sort(f, s, xs, keys);
+  release(f, &keys);
+  return ok;
+}
+#endif
+
 #if !defined(SHIKI_NO_SORT_BY) || !defined(SHIKI_NO_PAR_CALLBACK)
 // The caller pins the closure and source for the whole invocation. A
 // non-leaf callback can still request owned arguments in shiki_rt_frame.
@@ -1989,7 +2024,8 @@ done:
 // regex.shiki then runs from the start and alone words every diagnostic.
 // The bootstrap compiler has no parse_f64 and leaves json_dom out.
 #if !defined(SHIKI_NO_CHECKED_ARRAY) || !defined(SHIKI_NO_JSON_QUOTE) || \
-    !defined(SHIKI_NO_REGEX_GROUPS) || \
+    !defined(SHIKI_NO_REGEX_GROUPS) || !defined(SHIKI_NO_REGEX_SPAN) || \
+    !defined(SHIKI_NO_SORTED_BY_LOOKUP) || \
     (!defined(SHIKI_NO_JSON_DOM) && !defined(SHIKI_COMPILER_NUMBERS))
 #ifdef SHIKI_TASKS
 static int seq_can_pack(const Context *ctx);
@@ -2001,6 +2037,7 @@ static int seq_can_pack(const Context *ctx) {
 #endif
 
 #if !defined(SHIKI_NO_JSON_QUOTE) || !defined(SHIKI_NO_REGEX_GROUPS) || \
+    !defined(SHIKI_NO_REGEX_SPAN) || !defined(SHIKI_NO_SORTED_BY_LOOKUP) || \
     (!defined(SHIKI_NO_JSON_DOM) && !defined(SHIKI_COMPILER_NUMBERS))
 // Whether the calls of the portable body, `frames` deep, could not trap.
 static int format_headroom(const Context *ctx, const Frame *f, U frames) {
@@ -2438,7 +2475,7 @@ static U json_quote(Context *ctx, Frame *f, const Site *s) {
 }
 #endif
 
-#ifndef SHIKI_NO_REGEX_GROUPS
+#if !defined(SHIKI_NO_REGEX_GROUPS) || !defined(SHIKI_NO_REGEX_SPAN)
 // One decimal offset of a span, followed by `stop`.
 static int span_offset(const unsigned char *p, size_t n, size_t *at, unsigned char stop, size_t *out) {
   size_t i = *at, x = 0;
@@ -2451,6 +2488,38 @@ static int span_offset(const unsigned char *p, size_t n, size_t *at, unsigned ch
   *out = x;
   return 1;
 }
+#endif
+
+#ifndef SHIKI_NO_REGEX_SPAN
+// std.regex::span. The offsets of `[start,end]` at `pos`, and the position
+// after it (#1265). Every match of a facade loop reads one.
+static U regex_span(Context *ctx, Frame *f, const Site *s) {
+  static const struct { Desc d; char name[8]; } triple = {
+    {.storage = TYPED, .stride = 24, .arity = 3, .static_depth = 1, .alignment = 8,
+     .kinds = {INTEGER, INTEGER, INTEGER}}, ""
+  };
+  if (s->n != 2 || !format_headroom(ctx, f, 16)) return SIMD_FALLBACK;
+  Slot data = f->slots[s->ids[0]];
+  int64_t pos = f->slots[s->ids[1]].word;
+  if (data.kind != RECORD || data.u.len != 1) return SIMD_FALLBACK;
+  data = project(data, 0);
+  if (data.kind != OCTETS || pos < 0 || (uint64_t)pos >= data.u.len) return SIMD_FALLBACK;
+  const unsigned char *p = data.ptr;
+  size_t at = (size_t)pos + 1, start, end;
+  if (p[pos] != '[' || !span_offset(p, data.u.len, &at, ',', &start) ||
+      !span_offset(p, data.u.len, &at, ']', &end)) return SIMD_FALLBACK;
+  Header *row = allocate_shape(f, &triple.d, NULL);
+  if (!row) return SIMD_FALLBACK;
+  const int64_t fields[3] = {(int64_t)start, (int64_t)end, (int64_t)at};
+  memcpy(row->fields, fields, sizeof fields);
+  row->len = 3;
+  row->depth = 1;
+  f->slots[s->dst] = (Slot){.kind = VARIANT, .owner = row, .ptr = row->fields, .u.len = 3};
+  return 0;
+}
+#endif
+
+#ifndef SHIKI_NO_REGEX_GROUPS
 // std.regex::groups. The groups of one match from its compact JSON row
 // `[[start,end],null,...]`, and the position after the row.
 static U regex_groups(Context *ctx, Frame *f, const Site *s) {
@@ -2622,8 +2691,20 @@ static U sequence(Context *ctx, Frame *f, const Site *s, U op) {
 #ifndef SHIKI_NO_REGEX_GROUPS
   if (op == SEQ_REGEX_GROUPS) return regex_groups(ctx, f, s);
 #endif
+#ifndef SHIKI_NO_REGEX_SPAN
+  if (op == SEQ_REGEX_SPAN) return regex_span(ctx, f, s);
+#endif
   size_t n;
   int ok = 0;
+#ifndef SHIKI_NO_SORTED_BY_LOOKUP
+  if (op == SEQ_SORTED_BY_LOOKUP) {
+    int64_t column = f->slots[s->dst].word;
+    f->slots[s->dst] = (Slot){0};
+    if (s->n != 2 || !format_headroom(ctx, f, 16)) return SIMD_FALLBACK;
+    ok = seq_sorted_by_lookup(f, s, a, f->slots[s->ids[1]], column);
+    return ok > 0 ? 0 : ok < 0 ? report(ctx, s, 7, "allocation failed") : SIMD_FALLBACK;
+  }
+#endif
 #ifndef SHIKI_NO_RESERVE
   if (op == SEQ_RESERVE_TEXT || op == SEQ_RESERVE_ARRAY) {
     // Zero needs no buffer, and the prelude has rejected everything else.

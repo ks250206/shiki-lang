@@ -1,0 +1,67 @@
+struct Cell { a: Int, b: Int, c: Int, d: F64, tags: Array[Int], name: String }
+struct Flat { a: Int, b: Int, c: Int, d: Int }
+fn four(mut xs: Array[Cell], i: Int, v: Int) -> Array[Cell] {
+  xs[i] = Cell { a: xs[i].a + v, b: xs[i].b, c: xs[i].c, d: xs[i].d, tags: xs[i].tags, name: xs[i].name }
+  xs[i] = Cell { a: xs[i].a, b: xs[i].a * 2, c: xs[i].c, d: xs[i].d, tags: xs[i].tags, name: xs[i].name }
+  xs[i] = Cell { a: xs[i].a, b: xs[i].b, c: xs[i].b - xs[i].a, d: xs[i].d, tags: xs[i].tags, name: xs[i].name }
+  xs[i] = Cell { a: xs[i].a, b: xs[i].b, c: xs[i].c, d: xs[i].d + 0.5, tags: xs[i].tags, name: xs[i].name }
+  xs
+}
+fn twice(mut xs: Array[Flat], i: Int, v: Int) -> Array[Flat] {
+  xs[i] = Flat { a: v, b: xs[i].b, c: xs[i].c, d: xs[i].d }
+  xs[i] = Flat { a: v + 1, b: xs[i].a, c: xs[i].c, d: xs[i].d }
+  xs
+}
+fn divided(mut xs: Array[Flat], i: Int, v: Int) -> Array[Flat] {
+  xs[i] = Flat { a: v, b: xs[i].b, c: xs[i].c, d: xs[i].d }
+  xs[i] = Flat { a: xs[i].a, b: 100 / v, c: xs[i].c, d: xs[i].d }
+  xs
+}
+fn blind(mut xs: Array[Flat], i: Int, v: Int) -> Array[Flat] {
+  xs[i] = Flat { a: v, b: 1, c: 2, d: 3 }
+  xs[i] = Flat { a: xs[i].a, b: 100 / v, c: 2, d: 3 }
+  xs
+}
+fn cell(n: Int) -> Cell { Cell { a: n, b: n, c: n, d: 1.0, tags: [n, n], name: "n" + n.to_string() } }
+fn flat(n: Int) -> Flat { Flat { a: n, b: n, c: n, d: n } }
+fn show(x: Flat) -> Int { x.a * 1000 + x.b * 100 + x.c * 10 + x.d }
+struct Node { value: F64, ins: Array[Int], outs: Array[Int] }
+struct Edge { from: Int, to: Int, w: F64, prev: F64 }
+struct Net { nodes: Array[Node], edges: Array[Edge] }
+fn net(n: Int) -> Net {
+  let mut nodes: Array[Node] = []
+  let mut edges: Array[Edge] = []
+  for i in 0..<n {
+    nodes = nodes.push(Node { value: i.to_f64(), ins: [i, (i + 1) % n], outs: [(i + 2) % n] })
+    edges = edges.push(Edge { from: i, to: (i + 1) % n, w: 0.5, prev: 0.0 })
+  }
+  Net { nodes, edges }
+}
+fn sweep(net: Net, rounds: Int) -> Net {
+  let mut edges = net.edges
+  for _ in 0..<rounds {
+    for n in 0..<net.nodes.len() {
+      for s in net.nodes[n].ins {
+        edges[s] = Edge { from: edges[s].from, to: edges[s].to, w: edges[s].w + net.nodes[n].value, prev: edges[s].prev }
+        edges[s] = Edge { from: edges[s].from, to: edges[s].to, w: edges[s].w, prev: edges[s].w }
+      }
+      for s in net.nodes[n].outs {
+        edges[s] = Edge { from: edges[s].from, to: edges[s].to, w: edges[s].w * 0.5, prev: edges[s].prev }
+      }
+    }
+  }
+  Net { nodes: net.nodes, edges }
+}
+fn leave(net: Net, stop: Int, divisor: Int) -> Int effects { Console } {
+  let mut sum = 0
+  for n in 0..<net.nodes.len() {
+    for s in net.nodes[n].ins {
+      defer { println(s) }
+      if s == stop { break }
+      if s == stop + 1 { return sum }
+      sum += 12 / (divisor - s) + net.edges[s].to
+    }
+    println(net.nodes[n].outs)
+  }
+  sum
+}

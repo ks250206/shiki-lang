@@ -195,6 +195,109 @@ fn main() effects {{ Console }} {{
         .collect()
 }
 
+/// Framed joins of records with two owners, whose depth is checked behind the
+/// loop only: on the edge itself nothing is constructed (#1263).
+pub fn joined() -> Case {
+    Case {
+        name: "joined owners",
+        program: format!(
+            "{TYPES}
+struct State {{ items: List, marks: Array[Int], n: Int }}
+struct Outer {{ a: State, k: Int }}
+fn turn(s: State, r: Int) -> State {{
+  let mut marks = s.marks
+  for i in 0..<marks.len() {{ marks[i] = marks[i] + r }}
+  State {{ items: s.items, marks: marks, n: s.n + r }}
+}}
+fn work(s: State, other: State) -> Int effects {{ Console }} {{
+  let mut t = s
+  defer {{ println((\"left\", s.marks, other.n)) }}
+  for r in 0..<4 {{
+    t = if r % 2 == 0 {{ turn(t, r) }} else {{ State {{ items: t.items, marks: other.marks, n: t.n }} }}
+  }}
+  println(t.marks)
+  let o = Outer {{ a: t, k: 1 }}
+  o.a.n + o.k
+}}
+fn main() effects {{ Console }} {{
+  let other = State {{ items: List.End, marks: [9], n: 5 }}
+  for d in [99997, 99998] {{ println(work(State {{ items: list(d), marks: [1, 2], n: 0 }}, other)) }}
+}}
+"
+        ),
+        at: "Outer { a: t",
+    }
+}
+
+/// A recursion with a Slot frame, which joins states of `arrays` arrays and
+/// passes `plain` more next to them (#1263).
+pub fn states(arrays: usize, plain: usize, rounds: usize) -> String {
+    let each = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>();
+    let fields = each(arrays, &|k| format!("a{k}: Array[Int]")).join(", ");
+    let turned = each(arrays, &|k| format!("a{k}: t.a{}", (k + 1) % arrays)).join(", ");
+    let fresh = each(arrays, &|k| format!("a{k}: [{k}, 1]")).join(", ");
+    let params = each(plain, &|k| format!(", p{k}: Array[Int]")).concat();
+    let args = each(plain, &|k| format!(", p{}", (k + 1) % plain)).concat();
+    let given = each(plain, &|k| format!(", [{k}]")).concat();
+    let read = each(plain, &|k| format!(" + p{k}[0]")).concat();
+    format!(
+        "struct State {{ {fields}, n: Int }}
+fn down(s: State, n: Int{params}) -> State {{
+  if n == 0 {{ return s }}
+  let mut t = s
+  for r in 0..<n % 3 {{ t = if r == 1 {{ s }} else {{ State {{ {turned}, n: t.n % 1009 + r{read} }} }} }}
+  let r = down(t, n - 1{args})
+  if r.n % 7 == 0 {{ r }} else {{ t }}
+}}
+fn main() effects {{ Console }} {{
+  let s = State {{ {fresh}, n: 1 }}
+  for n in [5, {rounds}] {{
+    let r = down(s, n{given})
+    println((r.a0, r.n))
+  }}
+}}
+"
+    )
+}
+
+/// A recursion that the effect of its cell keeps in a Slot frame without a
+/// private boundary of its own. It calls `turn` across one, as far as its stack
+/// has room (#1263). `limit` makes a call of `turn` fail.
+pub fn caller(arrays: usize, rounds: usize, limit: usize) -> String {
+    let each = |f: &dyn Fn(usize) -> String| (0..arrays).map(f).collect::<Vec<_>>().join(", ");
+    let fields = each(&|k| format!("a{k}: Array[Int]"));
+    let turned = each(&|k| {
+        if k == 0 {
+            "a0: xs".into()
+        } else {
+            format!("a{k}: s.a{}", (k + 1) % arrays)
+        }
+    });
+    let fresh = each(&|k| format!("a{k}: [{k}, n]"));
+    format!(
+        "struct State {{ {fields}, n: Int }}
+fn turn(s: State, k: Int, ys: Array[Int]) -> State {{
+  let mut xs = s.a0
+  for i in 0..<xs.len() {{ xs[i] = xs[i] + ys[i] % (k - {limit}) }}
+  State {{ {turned}, n: s.n % 1009 + k }}
+}}
+fn down(c: Cell[Int], n: Int) -> Int effects {{ State }} {{
+  if n == 0 {{ return c.get() }}
+  let mut s = State {{ {fresh}, n: n }}
+  let kept = s
+  for r in 0..<n % 3 {{ s = turn(s, n - r, if r == 0 {{ s.a1 }} else {{ kept.a0 }}) }}
+  c.set((c.get() + s.a0[1]) % 1009)
+  let below = down(c, n - 1)
+  (below + s.n + s.a1[0] + kept.a0[0]) % 1009
+}}
+fn main() effects {{ Console, State }} {{
+  let c = Cell.new(0)
+  for n in [5, {rounds}] {{ println(down(c, n)) }}
+}}
+"
+    )
+}
+
 /// An array with the greatest depth shows an element of one level less. Only
 /// the element counts for the record around it, and not the array behind it.
 pub fn row() -> Case {
@@ -221,6 +324,38 @@ fn main() effects {{ Console }} {{
 "
         ),
         at: "Outer { a: i",
+    }
+}
+
+/// An option of a box, which is that box or null outside a Slot, is one level
+/// deeper than the box. Nothing else here could notice the depth.
+pub fn niche() -> Case {
+    Case {
+        name: "niche",
+        program: format!(
+            "{TYPES}
+struct Tree {{ left: Option[Tree], right: Option[Tree], item: List }}
+fn lift(t: List, k: Int) -> Option[List] {{ if k > 0 {{ Some(t) }} else {{ None }} }}
+fn head(o: Option[List]) -> Int {{
+  match o {{ Some(t) => match t {{ End => 0, More(v, rest) => v + head(lift(rest, v - 5)) }}, None => 9 }}
+}}
+fn grow(t: Tree, n: Int) -> Tree {{
+  if n == 0 {{ t }} else {{ grow(Tree {{ left: None, right: Some(t), item: List.End }}, n - 1) }}
+}}
+fn main() effects {{ Console }} {{
+  let leaf = Tree {{ left: None, right: None, item: list(9) }}
+  let big = grow(leaf, 300)
+  println(match big.right {{ Some(t) => match t.left {{ Some(_) => 1, None => 2 }}, None => 3 }})
+  for d in [99_998, 99_999] {{
+    let t = list(d)
+    defer {{ println(\"end\") }}
+    println(head(lift(t, 0 - d)))
+    println(head(lift(t, d)))
+  }}
+}}
+"
+        ),
+        at: "Some(t) } else",
     }
 }
 
@@ -282,6 +417,70 @@ fn main() effects {{ Console }} {{
     println((r.a, r.b))
   }}
   show({given})
+}}
+"
+    )
+}
+
+/// A recursion that returns the record to itself, which puts it into the next
+/// one (#1262). Only the outermost caller reads it without a box, and one of
+/// the inner constructors stops.
+pub fn returned() -> Case {
+    Case {
+        name: "returned",
+        program: format!(
+            "{TYPES}
+struct Node {{ left: Option[Node], end: List, item: Int }}
+fn node(t: List, n: Int) -> Node effects {{ Console }} {{
+  defer {{ if n == 4 {{ println(\"left\") }} }}
+  if n == 0 {{ return Node {{ left: None, end: t, item: 1 }} }}
+  let l = node(t, n - 1)
+  Node {{ left: Some(l), end: List.End, item: n }}
+}}
+fn sum(t: Node) -> Int {{
+  let mut k = t.item
+  if let Some(l) = t.left {{ k += sum(l) }}
+  k
+}}
+fn main() effects {{ Console }} {{
+  for d in [99990, 99991] {{
+    let t = node(list(d), 4)
+    println(t.item + sum(t))
+  }}
+}}
+"
+        ),
+        at: "Node { left: Some(l)",
+    }
+}
+
+/// A recursion that keeps `records` states of two arrays and a list across its
+/// own call, and has no private boundary to give up for them (#1263). Each comes
+/// out of a join of its own, or from a `callee` without a frame.
+pub fn kept(records: usize, callee: bool, rounds: usize) -> String {
+    let each = |f: &dyn Fn(usize) -> String| (0..records).map(f).collect::<String>();
+    let made = each(&|k| {
+        if callee {
+            return format!("  let t{k} = make(l, n, {k})\n");
+        }
+        let odd = format!("State {{ tag: l, a: [n, {k}], b: [{k}, n] }}");
+        let even = format!("State {{ tag: l, a: [{k}, n], b: [n, {k}] }}");
+        let m = k + 2;
+        format!("  let t{k} = if n % {m} == 1 {{ {odd} }} else {{ {even} }}\n")
+    });
+    let read = each(&|k| format!(" + t{k}.a[r % 2] + t{k}.b[r % 2]"));
+    format!(
+        "enum List {{ End, More(Int, List) }}
+struct State {{ a: Array[Int], b: Array[Int], tag: List }}
+fn make(l: List, n: Int, k: Int) -> State {{ State {{ tag: l, a: [n, k], b: [k, n] }} }}
+fn down(n: Int, l: List) -> Int {{
+  if n == 0 {{ return 0 }}
+  for q in [1, 2] {{ if q > n + 1 {{ return q }} }}
+{made}  let r = down(n - 1, l)
+  (r{read}) % 1009
+}}
+fn main() effects {{ Console }} {{
+  for n in [5, {rounds}] {{ println(down(n, List.End)) }}
 }}
 "
     )

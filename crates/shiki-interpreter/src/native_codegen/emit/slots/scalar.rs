@@ -574,6 +574,11 @@ impl<M: Module> Slots<'_, '_, M> {
         if let Some(tag) = self.pair_tag(id) {
             return tag;
         }
+        if let Some(owner) = self.niche(id) {
+            let b = &mut self.body.b;
+            let some = b.ins().icmp_imm_s(IntCC::NotEqual, owner, 0);
+            return b.ins().uextend(I64, some);
+        }
         if repr == Repr::NicheOption {
             let inner = self.load(id, INNER, I32);
             let some = self.body.b.ins().icmp_imm_s(IntCC::NotEqual, inner, 0);
@@ -1175,9 +1180,25 @@ impl<M: Module> Slots<'_, '_, M> {
 
     fn sequence_len(&mut self, source: ValueId) -> Value {
         match self.promoted.buffers.get(&source) {
-            Some(buffer) => buffer.len,
-            None => self.load(self.promoted.root(source), LEN, I64),
+            Some(buffer) if !self.promoted.reload => buffer.len,
+            _ => self.load(self.promoted.root(source), LEN, I64),
         }
+    }
+
+    pub(super) fn array_lanes(&mut self, v: ValueId) -> [Value; 3] {
+        [OWNER, PTR, LEN].map(|at| self.load(v, at, I64))
+    }
+
+    /// Whether an array starts at the first element of its owner, which has the
+    /// lanes of its type.
+    pub(super) fn whole_buffer(&mut self, v: version::Buffer) -> Value {
+        let b = &mut self.body.b;
+        let flags = MemFlagsData::trusted();
+        let base = b.ins().load(I64, flags, v.owner, FIELDS);
+        let whole = b.ins().icmp(IntCC::Equal, v.data, base);
+        let width = b.ins().uload16(I64, flags, v.owner, LANE_WIDTH);
+        let dense = b.ins().icmp_imm_s(IntCC::Equal, width, v.lane.width());
+        b.ins().band(whole, dense)
     }
 
     /// Emit the guards of a general loop into its entry block. `original` is
@@ -1222,7 +1243,7 @@ impl<M: Module> Slots<'_, '_, M> {
             let [owner, data, len] = if let Some(&(record, k)) = r.views.get(&root) {
                 self.array_field(record, k)
             } else {
-                [(OWNER, I64), (PTR, I64), (LEN, I64)].map(|(at, ty)| self.load(root, at, ty))
+                self.array_lanes(root)
             };
             // The loop may start with an empty array, which has no Header.
             self.require(owner, original);
@@ -1467,7 +1488,10 @@ impl<M: Module> Slots<'_, '_, M> {
     ) -> Result<Value, Error> {
         let bytes = matches!(i.op, Op::Intrinsic(Intrinsic::StrByte, _));
         let at = self.checked_index(i, source, index, bytes, failure)?;
-        if let Some(&version::Buffer { lane, data, .. }) = self.promoted.buffers.get(&source) {
+        if let Some(&version::Buffer { lane, mut data, .. }) = self.promoted.buffers.get(&source) {
+            if self.promoted.reload {
+                data = self.load(source, PTR, I64);
+            }
             let b = &mut self.body.b;
             let flags = MemFlagsData::trusted();
             let off = b.ins().imul_imm_s(at, lane.width());

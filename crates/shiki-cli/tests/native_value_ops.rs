@@ -417,13 +417,241 @@ fn split_states_agree_under_sanitizers() {
     }
 }
 
+/// Issue #1265: radix sorts by pairs of scalars, and keys taken from an array.
+#[path = "../../shiki-interpreter/tests/support/tuple_sort_program.rs"]
+mod tuple_sort_program;
+use tuple_sort_program::sorts;
+
+#[test]
+fn scalar_pair_sorts_agree_in_objects() {
+    compare(&sorts(), "inline", &["-O2"], false);
+}
+
+/// Keys of an indexed array need neither a call nor a box for each item.
+#[test]
+fn indexed_sort_keys_do_not_allocate_per_item() {
+    let allocations = |key: &str| {
+        let src = format!(
+            "fn main() effects {{ Console }} {{
+  let mut ks = Array.filled(1000, (0, 0.0))
+  let mut xs = Array.filled(1000, 0)
+  for i in 0..<1000 {{ ks[i] = (i * 7 % 13, 0.5) }}
+  for i in 0..<1000 {{ xs[i] = 999 - i }}
+  println(xs.sort_by_key(fn(i: Int) {{ {key} }}))
+  println(xs[1000])
+}}"
+        );
+        balanced(&compare(&src, "inline", &["-O2"], false))
+    };
+    let calls = allocations("if i < 0 { ks[0] } else { ks[i] }");
+    let lookups = allocations("ks[i]");
+    assert!(lookups + 900 < calls, "{lookups} and {calls}");
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn scalar_pair_sorts_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    compare(&sorts(), "inline", &flags, false);
+}
+
+/// Issue #1266: the last self call is a loop with an accumulator.
+const TAILS: &str = include_str!("../../shiki-interpreter/tests/fixtures/tail_accumulators.shiki");
+
+/// The object with the loops, and the one with every call. Returns the
+/// relocations of each to functions of the program.
+fn tails(src: &str, flags: &[&str]) -> [usize; 2] {
+    let core = cells::Seed::new(src).core();
+    let sources = vec![("main.shiki", src); core.source_file_count];
+    let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut seen = vec![];
+    let all = [("calls", "tail-rec"), ("loops", "")].map(|(name, disable)| {
+        let dir = tmp.path().join(name);
+        emit_without(&dir, &input, ("SHIKI_OPT_DISABLE", disable));
+        let (status, stdout, stderr) = execute(&dir, flags);
+        assert!(!stderr.contains("runtime error"), "{stderr}");
+        assert!(!stderr.contains("AddressSanitizer"), "{stderr}");
+        balanced(&stderr);
+        // Everything but the counters, so the whole backtrace too.
+        let report = stderr.lines().filter(|l| !l.contains("_count="));
+        let report: Vec<_> = report.map(str::to_owned).collect();
+        seen.push((status, stdout, report));
+        let object = fs::read(dir.join("program.o")).unwrap();
+        (0..core.functions.len())
+            .map(|n| calls(&object, &format!("shiki_fn_{n}")))
+            .sum()
+    });
+    assert_eq!(seen[0], seen[1]);
+    all
+}
+
+/// The runtime publishes its depth limit here, so inlined calls have virtual
+/// frames, and a tail edge has to ask for their room again.
+fn tail_loops(flags: &[&str]) {
+    compare(TAILS, "rc-elision,composite-calls", flags, false);
+    let [calls, loops] = tails(TAILS, flags);
+    // One call less in each of the eight functions with a loop.
+    assert_eq!(calls - loops, 8);
+    let rest = TAILS.split("fn main()").next().unwrap();
+    std::thread::scope(|scope| {
+        for spine in [9994, 9995, 9996, 9997, 12_000] {
+            scope.spawn(move || {
+                let main = format!(
+                    "fn main() effects {{ Console }} {{
+  defer {{ println(\"end\") }}
+  let t = Tree {{ left: Some(spine(3)), right: Some(spine({spine})), item: 1 }}
+  println((sum_obj(t), bits_or(t, 0), bits_xor(t), bits_and(t)))
+  println(rightmost(Some(t), t).item)
+  println(sum_obj(Tree {{ left: Some(t), right: None, item: 1 }}))
+}}
+"
+                );
+                tails(&format!("{rest}{main}"), flags);
+            });
+        }
+    });
+}
+
+#[test]
+fn tail_loops_agree_in_objects() {
+    tail_loops(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn tail_loops_agree_under_sanitizers() {
+    tail_loops(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
+/// Issue #1269: joined stores into one row, and arrays inside rows which a
+/// loop borrows. Every way out of the loops releases what it took.
+const ROWS: &str = include_str!("../../shiki-interpreter/tests/support/nested_rows.shiki");
+
+fn nested_rows(flags: &[&str]) {
+    let show = "  for x in xs { println((x.a, x.b, x.c, x.d, x.tags, x.name)) }
+  for x in snap { println((x.a, x.b, x.c, x.d, x.tags, x.name)) }
+";
+    let stores = format!(
+        "let mut xs = [cell(1), cell(2), cell(3)]
+  let snap = xs
+  for k in 0..<6 {{ xs = four(xs, k % 3, k) }}
+{show}  println(four(xs, 3, 1).len())"
+    );
+    let sweeps = "let a = net(4); let b = sweep(a, 5)
+  for e in b.edges { println((e.w, e.prev)) }
+  println((a.edges[0].w, a.nodes[2].ins))
+  println(leave(a, 1, 9)); println(leave(b, 2, 9))
+  println(leave(b, 9, 2))";
+    for main in [
+        stores.as_str(),
+        "let xs = [flat(4), flat(5)]; defer { println(show(xs[1])) }; println(show(divided(xs, 1, 0)[1]))",
+        "let xs = [flat(4), flat(5)]; defer { println(show(xs[1])) }; println(show(blind(xs, 2, 0)[1]))",
+        "println(show(twice([flat(4), flat(5)], -1, 0)[1]))",
+        sweeps,
+        // The loop itself fails, with and without another owner of the net.
+        "println(leave(net(4), 9, 0))",
+        "let a = net(3); println(leave(Net { nodes: a.nodes, edges: [] }, 9, 9))",
+    ] {
+        let src = format!("{ROWS}fn main() effects {{ Console }} {{ {main} }}\n");
+        compare(&src, "rc-elision", flags, false);
+        if main == sweeps {
+            compare(&src, "inline,escape-analysis,reuse", flags, false);
+        }
+    }
+}
+
+#[test]
+fn nested_rows_agree_in_objects() {
+    nested_rows(&["-O1"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn nested_rows_agree_under_sanitizers() {
+    nested_rows(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
+/// Issue #1269: the record of a borrowed field dies, and its Slot is used again.
+fn boxed_fields(flags: &[&str]) {
+    let fields = include_str!("../../shiki-interpreter/tests/support/boxed_fields.shiki");
+    let src = format!(
+        "{fields}fn main() effects {{ Console }} {{
+  let o = outer(); let s = \"ab\" + \"cd\"
+  for k in 0..<7 {{ println(closures(o, s, k % 3)); println(texts(o, s, k % 3)) }}
+  println(closures(o, s, 3))
+}}
+"
+    );
+    compare(&src, "rc-elision", flags, false);
+}
+
+#[test]
+fn boxed_fields_agree_in_objects() {
+    boxed_fields(&["-O1"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn boxed_fields_agree_under_sanitizers() {
+    boxed_fields(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
 /// Issue #1254: containers, cells and boxed values in records without a box.
 const HANDLES: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_fields.shiki");
 const WORKERS: &str = include_str!("../../shiki-interpreter/tests/fixtures/handle_workers.shiki");
 
+/// Issue #1262: recursions over nodes with boxes, and with a state without one.
+const TREES: &str = include_str!("../../shiki-interpreter/tests/fixtures/tree_recursion.shiki");
+
 #[test]
 fn split_handles_agree_in_objects() {
     compare(HANDLES, "composite-calls", &["-O2"], true);
+    compare(TREES, "composite-calls", &["-O2"], true);
+}
+
+/// Issue #1268: updates of map entries with the closure in the caller.
+const UPDATES: &str = include_str!("../../shiki-interpreter/tests/fixtures/map_updates.shiki");
+
+#[test]
+fn map_updates_agree_in_objects() {
+    map_updates(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn map_updates_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    map_updates(&flags);
+    map_updates(&[&flags[..], &["-DSHIKI_RT_DISABLE_SIMD"]].concat());
+}
+
+fn map_updates(flags: &[&str]) {
+    let stderr = compare(UPDATES, "inline", flags, true);
+    // The expanded bodies keep their frames in the trace.
+    for frame in ["<closure>", "map_upsert", "pick", "main"] {
+        assert!(stderr.contains(frame), "{frame}: {stderr}");
+    }
 }
 
 /// The first recursion has no Slot frame, the second one keeps it for its loop
@@ -482,6 +710,58 @@ fn deep_recursion_with_wide_arguments_fits_the_native_stack() {
     });
 }
 
+/// #1263: the same for joins of states with many arrays and for plain arrays.
+#[test]
+fn deep_recursion_with_joined_states_fits_the_native_stack() {
+    std::thread::scope(|scope| {
+        let states = [(2, 0), (5, 1), (5, 6), (1, 9), (3, 6), (12, 2), (1, 20)];
+        let states = states.map(|(arrays, plain)| depths::states(arrays, plain, 1_000_000));
+        let callers = [2, 5, 7, 9, 13].map(|n| depths::caller(n, 1_000_000, 2_000_000));
+        let kept = [(18, false), (18, true)];
+        let kept = kept.map(|(records, callee)| depths::kept(records, callee, 1_000_000));
+        for program in states.into_iter().chain(callers).chain(kept) {
+            let front = std::thread::Builder::new().stack_size(256 << 20);
+            let run = move || {
+                compare(&program, "composite-calls", &["-O2"], false);
+            };
+            front.spawn_scoped(scope, run).unwrap();
+        }
+    });
+}
+
+/// Issue #1263: states with several arrays, joined in front of framed methods,
+/// and plain arrays at the same boundary.
+const FRAMED: [&str; 2] = [
+    include_str!("../../shiki-interpreter/tests/fixtures/framed_states.shiki"),
+    include_str!("../../shiki-interpreter/tests/fixtures/framed_arrays.shiki"),
+];
+
+#[test]
+fn framed_boundaries_agree_in_objects() {
+    for src in FRAMED {
+        compare(src, "composite-calls", &["-O2"], false);
+    }
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn framed_boundaries_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    for src in FRAMED {
+        for passes in ["composite-calls", "inline", "inline,escape-analysis"] {
+            compare(src, passes, &flags, false);
+        }
+    }
+    for arrays in [5, 9] {
+        let program = depths::caller(arrays, 40, 7);
+        compare(&program, "composite-calls", &flags, false);
+    }
+}
+
 /// The evaluator, the boxed and the unboxed program stop at one constructor.
 fn depth_limits(flags: &[&str]) {
     let mut cases = depths::fields();
@@ -491,6 +771,9 @@ fn depth_limits(flags: &[&str]) {
         depths::nested([5, 99_999], "Inner { items: t, k"),
         depths::row(),
         depths::unread(),
+        depths::returned(),
+        depths::joined(),
+        depths::niche(),
     ]);
     std::thread::scope(|scope| {
         for case in cases {
@@ -521,6 +804,51 @@ fn constructors_without_a_box_stop_under_sanitizers() {
     ]);
 }
 
+#[path = "../../shiki-interpreter/tests/support/decoder.rs"]
+mod decoder;
+
+/// The same with a call of every leaf, and with a loop copy that has none of
+/// them (#1262).
+fn decoders(flags: &[&str]) {
+    let core = decoder::core();
+    let sources = vec![("main.shiki", decoder::SOURCE); core.source_file_count];
+    let input = serde_json::json!({ "abi": 4, "sources": sources, "core": core }).to_string();
+    let tmp = tempfile::tempdir().unwrap();
+    let errors = [("calls", "inline"), ("copy", "")].map(|(name, disable)| {
+        let dir = tmp.path().join(name);
+        emit_without(&dir, &input, ("SHIKI_OPT_DISABLE", disable));
+        let (status, stdout, stderr) = execute(&dir, flags);
+        assert_ne!(status, Some(0), "{name}");
+        assert_eq!(stdout, decoder::OUTPUT, "{name}");
+        balanced(&stderr);
+        // The counters come first.
+        let error = stderr.lines().filter(|l| !l.contains("_count="));
+        let error = error.collect::<Vec<_>>().join("\n");
+        assert!(error.contains(decoder::CODE), "{name}: {error}");
+        for (n, frame) in decoder::FRAMES.iter().enumerate() {
+            let line = format!("\n  {n}: {frame} at ");
+            assert!(error.contains(&line), "{name}: {error}");
+        }
+        error
+    });
+    assert_eq!(errors[0], errors[1]);
+}
+
+#[test]
+fn decoders_agree_in_objects() {
+    decoders(&["-O2"]);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn decoders_agree_under_sanitizers() {
+    decoders(&[
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ]);
+}
+
 #[test]
 #[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
 fn split_handles_agree_under_sanitizers() {
@@ -531,6 +859,7 @@ fn split_handles_agree_under_sanitizers() {
     ];
     for passes in ["rc-elision,composite-calls", "reuse", "dce,inline"] {
         compare(HANDLES, passes, &flags, false);
+        compare(TREES, passes, &flags, false);
     }
     compare(WORKERS, "composite-calls", &flags, false);
 }
@@ -641,6 +970,125 @@ fn loop_regions_agree_under_sanitizers() {
     }
 }
 
+/// Issue #1264: loops up to and including a bound, and loops that keep the
+/// buffers of the arrays they only read while they edit Strings, maps, heaps and
+/// other arrays, call, defer and return early. The last call reads past the end.
+const SCANS: &str = r#"
+struct Edge { to: Int, cost: Int }
+struct Graph { first: Array[Int], edges: Array[Edge], names: Array[String] }
+fn sieve(n: Int) -> Array[Int] {
+  let mut flags: Array[Int] = []
+  for _ in 0..=n { flags = flags.push(1) }
+  let mut p = 2
+  while p * p <= n {
+    if flags[p] == 1 {
+      let mut m = p * p
+      while m <= n {
+        flags[m] = 0
+        m += p
+      }
+    }
+    p += 1
+  }
+  flags
+}
+fn paths(g: Graph, from: Int) -> (Array[Int], String) effects { Console } {
+  let queue: BinaryHeap[Int] = BinaryHeap.min()
+  let mut queue = queue.push(from)
+  let mut best: Map[Int, Int] = Map.new().insert(from, 0)
+  let mut out: Array[Int] = []
+  let mut log = ""
+  defer { println(log) }
+  while true {
+    let (key, rest) = match queue.pop() {
+      Some(top) => top,
+      None => { break },
+    }
+    queue = rest
+    let at = key % 16
+    if key / 16 > best.get(at).unwrap_or(1000) { continue }
+    defer { log += "." }
+    log += g.names[at]
+    out = out.push(key)
+    let mut e = g.first[at]
+    while e < g.first[at + 1] {
+      let cost = key / 16 + g.edges[e].cost
+      let to = g.edges[e].to
+      if cost < best.get(to).unwrap_or(1000) {
+        best = best.insert(to, cost)
+        queue = queue.push(cost * 16 + to)
+      }
+      e += 1
+    }
+  }
+  (out, log)
+}
+fn code(c: Int) -> String { if c > 9 { "<" + c.to_string() + ">" } else { c.to_string() } }
+fn scan(codes: Array[Int], stop: Int) -> (String, Map[String, Int]) effects { Console } {
+  let mut out = ""
+  let mut seen: Map[String, Int] = Map.new()
+  let mut i = 0
+  defer { println((i, seen)) }
+  while i < 100 {
+    let text = code(codes[i])
+    defer { out += "," }
+    if codes[i] == stop { return (out + text, seen) }
+    seen = seen.insert(text, seen.get(text).unwrap_or(0) + codes[i])
+    out += text
+    i += 1
+  }
+  (out, seen)
+}
+// The loop changes the array that it reads, next to a call.
+fn mark(codes: Array[Int], mut own: Array[Int]) -> (String, Array[Int]) {
+  let mut out = ""
+  let mut i = 0
+  while i < codes.len() {
+    own[i] = codes[i] + own[(i + 1) % own.len()]
+    out += code(own[i])
+    i += 1
+  }
+  (out, own)
+}
+fn main() effects { Console } {
+  println(sieve(30))
+  println(sieve(4))
+  println(sieve(0))
+  let edge = fn(to: Int, cost: Int) { Edge { to, cost } }
+  let g = Graph {
+    first: [0, 2, 4, 5, 5], names: ["a", "b", "c", "d"],
+    edges: [edge(1, 7), edge(2, 2), edge(3, 1), edge(0, 1), edge(1, 3)]
+  }
+  println(paths(g, 0))
+  println(paths(g, 3))
+  let codes = [3, 12, 3, 40, 12, 5]
+  println(mark(codes, codes))
+  println(mark(codes, [1, 2, 3, 4, 5, 6]))
+  println(codes)
+  println(scan(codes, 5))
+  println(scan(codes, 3))
+  println(scan(codes, 6))
+}
+"#;
+
+#[test]
+fn scans_agree_in_objects() {
+    compare(SCANS, "bce", &["-O2"], false);
+}
+
+#[test]
+#[ignore = "requires a C compiler with AddressSanitizer and UBSan"]
+fn scans_agree_under_sanitizers() {
+    let flags = [
+        "-O1",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+    ];
+    for passes in ["bce", "rc-elision", "heap-calls,composite-calls"] {
+        compare(SCANS, passes, &flags, false);
+    }
+}
+
 fn agree(flags: &[&str]) {
     let ast = shiki_syntax::parse(PROGRAM).unwrap();
     let checked = check(&ast).unwrap();
@@ -671,10 +1119,19 @@ fn agree(flags: &[&str]) {
         stderr.contains("index 4 out of bounds for length 4"),
         "{stderr}"
     );
-    balanced(stderr);
+    // The dedicated paths borrow a child that its container keeps (#1269).
+    // Everything else is the same, down to the trace.
+    let refs = balanced(stderr) + count(stderr, "retain_count=");
     for (_, _, run) in &seen[1..] {
-        assert_eq!(run, &seen[0].2);
+        let rest = |text: &str| {
+            let lines = text.lines().filter(|l| !l.starts_with("retain_count="));
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!((run.0, &run.1), (*status, stdout));
+        assert_eq!(rest(&run.2), rest(stderr));
+        assert!(balanced(&run.2) + count(&run.2, "retain_count=") <= refs);
     }
+    assert_eq!(seen[1].2, seen[0].2);
     assert_eq!((seen[1].0, seen[1].1), (*generic, 0));
     for (fewer, direct, _) in &seen[2..] {
         assert!(fewer < generic && *direct > 0, "{fewer} {generic} {direct}");

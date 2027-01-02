@@ -578,6 +578,11 @@ impl Jit {
         self.generated.hoisted_call_checks
     }
 
+    /// Loops with a copy that only keeps the buffers of read-only arrays (#1264).
+    pub fn invariant_copies(&self) -> usize {
+        self.generated.invariant_copies
+    }
+
     /// General loops with a copy, maybe of only some blocks (Issue #1255).
     pub fn general_copies(&self) -> usize {
         self.generated.general_copies
